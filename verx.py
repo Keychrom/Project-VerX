@@ -1,0 +1,4847 @@
+import sys
+import json
+import os
+import ast
+import random
+import string
+import base64
+import hashlib
+import uuid
+import html
+from functools import partial
+from datetime import datetime
+from urllib.parse import quote_plus, unquote_plus
+
+import qtawesome as qta
+from PySide6 import __version__ as PySide6Version
+from PySide6.QtCore import QUrl, QSize, Qt, QStandardPaths, Signal, QTimer, QPropertyAnimation, QRect, QEvent
+from PySide6.QtWidgets import (QApplication, QMainWindow, QToolBar,
+                               QLineEdit, QTabWidget, QVBoxLayout, QWidget,
+                               QDialog, QDialogButtonBox, QFormLayout, QMenu, QFileDialog,
+                               QHBoxLayout, QPushButton, QLabel, QTextEdit, QTableWidget,
+                               QTableWidgetItem, QHeaderView, QMessageBox, QSizePolicy, QToolButton,
+                               QCheckBox, QGroupBox, QScrollArea, QFrame, QSplitter,
+                               QSpinBox, QComboBox, QProgressBar, QListWidget, QListWidgetItem,
+                               QDockWidget, QSlider, QStatusBar, QRadioButton, QButtonGroup, QStackedWidget,
+                               QInputDialog, QColorDialog)
+from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineUrlRequestInterceptor
+from PySide6.QtWebEngineWidgets import QWebEngineView
+from PySide6.QtGui import QAction, QKeySequence, QColor, QPalette, QFont, QIcon
+from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
+
+SETTINGS_FILE = "settings.json"
+BOOKMARKS_FILE = "bookmarks.json"
+HISTORY_FILE = "history.json"
+SESSION_FILE = "session.json"
+NOTES_FILE = "notes.json"
+SNAPSHOTS_FILE = "snapshots.json"
+WORKSPACES_FILE = "workspaces.json"
+DEFAULT_URL = "https://www.google.com"
+
+MAX_HISTORY_ENTRIES = 1000
+
+DEFAULT_TOOL_FEATURE_FLAGS = {
+    'tools_hub': True,
+    'tab_manager': True,
+    'reader_mode': True,
+    'snapshots': True,
+    'workspace_tools': True,
+    'page_export': True,
+    'dev_tools': True,
+    'translate': True,
+    'bulk_tab_tools': True,
+    'url_commands': True,
+}
+
+SUPPORTED_LANGUAGES = ("ja", "en")
+
+I18N = {
+    "ja": {
+        "settings_title": "設定",
+        "tab_general": "一般",
+        "tab_appearance": "表示",
+        "tab_adblock": "広告ブロック",
+        "tab_privacy": "プライバシー",
+        "tab_tools": "ツール",
+        "tab_about": "VERXについて",
+        "label_new_tab_url": "新規タブURL:",
+        "label_search_engine": "検索エンジン:",
+        "label_language": "表示言語:",
+        "label_language_note": "※言語変更は再起動後に完全反映されます。",
+        "label_restore_session": "起動時に前回セッションを復元する",
+        "label_show_status": "ステータスバーを表示する",
+        "label_theme_group": "テーマ",
+        "label_dark_mode": "ダークモード",
+        "label_light_mode": "ライトモード",
+        "btn_pick_accent": "アクセントカラーを選択",
+        "label_accent_note": "※アクセントカラーの変更は再起動後に完全反映されます。",
+        "label_font_group": "フォントサイズ",
+        "label_ui_font_size": "UIフォントサイズ:",
+        "label_tab_group": "タブ設定",
+        "label_tab_width": "タブ最大幅:",
+        "label_tab_position": "タブバー位置:",
+        "tab_pos_top": "上",
+        "tab_pos_left": "左",
+        "tab_pos_right": "右",
+        "tab_pos_bottom": "下",
+        "msg_cookie_deleted_title": "Cookie削除",
+        "msg_cookie_deleted_body": "すべてのCookieを削除しました。",
+        "dialog_pick_accent": "アクセントカラーを選択",
+        "onb_title": "VERXへようこそ",
+        "onb_headline": "VERXにようこそ！",
+        "onb_subtitle": "初回設定をガイドします。下の「次へ」「戻る」で進んでください。",
+        "onb_btn_later": "後で",
+        "onb_btn_back": "戻る",
+        "onb_btn_next": "次へ",
+        "onb_btn_finish": "完了",
+        "onb_intro": "このウィザードで、よく使う設定をまとめて決められます。",
+        "onb_done": "これで初期設定は完了です。",
+        "onb_done_sub": "「完了」を押すと設定が保存されます。後からでも設定画面で変更できます。",
+        "msg_onboarding_done": "初期設定が完了しました",
+        "url_placeholder": "URLまたは検索語を入力して Enter",
+    },
+    "en": {
+        "settings_title": "Settings",
+        "tab_general": "General",
+        "tab_appearance": "Appearance",
+        "tab_adblock": "Ad Block",
+        "tab_privacy": "Privacy",
+        "tab_tools": "Tools",
+        "tab_about": "About VERX",
+        "label_new_tab_url": "New Tab URL:",
+        "label_search_engine": "Search Engine:",
+        "label_language": "Language:",
+        "label_language_note": "*Language changes are fully applied after restart.",
+        "label_restore_session": "Restore previous session on startup",
+        "label_show_status": "Show status bar",
+        "label_theme_group": "Theme",
+        "label_dark_mode": "Dark Mode",
+        "label_light_mode": "Light Mode",
+        "btn_pick_accent": "Choose Accent Color",
+        "label_accent_note": "*Accent color changes are fully applied after restart.",
+        "label_font_group": "Font Size",
+        "label_ui_font_size": "UI Font Size:",
+        "label_tab_group": "Tab Settings",
+        "label_tab_width": "Max Tab Width:",
+        "label_tab_position": "Tab Bar Position:",
+        "tab_pos_top": "Top",
+        "tab_pos_left": "Left",
+        "tab_pos_right": "Right",
+        "tab_pos_bottom": "Bottom",
+        "msg_cookie_deleted_title": "Cookies Cleared",
+        "msg_cookie_deleted_body": "All cookies have been deleted.",
+        "dialog_pick_accent": "Choose Accent Color",
+        "onb_title": "Welcome to VERX",
+        "onb_headline": "Welcome to VERX!",
+        "onb_subtitle": "This wizard guides your first-time setup. Use Next/Back to continue.",
+        "onb_btn_later": "Later",
+        "onb_btn_back": "Back",
+        "onb_btn_next": "Next",
+        "onb_btn_finish": "Finish",
+        "onb_intro": "Use this wizard to configure the most important settings quickly.",
+        "onb_done": "Initial setup is complete.",
+        "onb_done_sub": "Press Finish to save. You can change these settings later anytime.",
+        "msg_onboarding_done": "Initial setup completed",
+        "url_placeholder": "Type URL or search term and press Enter",
+    },
+}
+
+def i18n_text(lang, key, default_text=""):
+    lang_key = lang if lang in SUPPORTED_LANGUAGES else "ja"
+    if key in I18N.get(lang_key, {}):
+        return I18N[lang_key][key]
+    if key in I18N.get("ja", {}):
+        return I18N["ja"][key]
+    return default_text
+
+UI_TEXT_PAIRS = [
+    ("設定", "Settings"),
+    ("一般", "General"),
+    ("表示", "Appearance"),
+    ("広告ブロック", "Ad Block"),
+    ("プライバシー", "Privacy"),
+    ("ツール", "Tools"),
+    ("VERXについて", "About VERX"),
+    ("新規タブURL:", "New Tab URL:"),
+    ("検索エンジン:", "Search Engine:"),
+    ("表示言語:", "Language:"),
+    ("起動時に前回セッションを復元する", "Restore previous session on startup"),
+    ("ステータスバーを表示する", "Show status bar"),
+    ("テーマ", "Theme"),
+    ("ダークモード", "Dark Mode"),
+    ("ライトモード", "Light Mode"),
+    ("アクセントカラーを選択", "Choose Accent Color"),
+    ("フォントサイズ", "Font Size"),
+    ("UIフォントサイズ:", "UI Font Size:"),
+    ("タブ設定", "Tab Settings"),
+    ("タブ最大幅:", "Max Tab Width:"),
+    ("タブバー位置:", "Tab Bar Position:"),
+    ("上", "Top"),
+    ("左", "Left"),
+    ("右", "Right"),
+    ("下", "Bottom"),
+    ("ブロックリストURL（1行に1つ）", "Blocklist URLs (one per line)"),
+    ("広告ブロッカーを有効化", "Enable ad blocker"),
+    ("閲覧データの削除", "Clear browsing data"),
+    ("Cookieを削除", "Delete cookies"),
+    ("Tools Hubを有効化", "Enable Tools Hub"),
+    ("タブマネージャーを有効化", "Enable Tab Manager"),
+    ("リーダーモードを有効化", "Enable Reader Mode"),
+    ("スナップショットを有効化", "Enable Snapshots"),
+    ("ワークスペース機能を有効化", "Enable Workspace Tools"),
+    ("開発者ツールを有効化", "Enable Developer Tools"),
+    ("翻訳機能を有効化", "Enable Translation"),
+    ("URLコマンドを有効化（:command）", "Enable URL Commands (:command)"),
+    ("VERXへようこそ", "Welcome to VERX"),
+    ("VERXにようこそ！", "Welcome to VERX!"),
+    ("後で", "Later"),
+    ("戻る", "Back"),
+    ("次へ", "Next"),
+    ("完了", "Finish"),
+    ("履歴", "History"),
+    ("履歴を検索...", "Search history..."),
+    ("タイトル", "Title"),
+    ("日時", "Date/Time"),
+    ("新しいタブ", "New Tab"),
+    ("ホーム", "Home"),
+    ("ブックマーク", "Bookmarks"),
+    ("ワークスペース", "Workspace"),
+    ("Workspaces", "ワークスペース"),
+    ("ページ翻訳", "Translate Page"),
+    ("スクリーンショット", "Screenshot"),
+    ("ページソース表示", "View Page Source"),
+    ("タブを閉じる", "Close Tab"),
+    ("他のタブを閉じる", "Close Other Tabs"),
+    ("右側のタブを閉じる", "Close Tabs to the Right"),
+    ("プライベートタブで開く", "Open in Private Tab"),
+    ("ダッシュボード", "Dashboard"),
+    ("ダウンロード", "Downloads"),
+    ("URLまたは検索語を入力して Enter", "Type URL or search term and press Enter"),
+    ("ページ内検索...", "Find in Page..."),
+    ("開発者ツール", "Developer Tools"),
+    ("ページURLをコピー", "Copy Page URL"),
+    ("タイトル + URLをコピー", "Copy Title + URL"),
+    ("HTMLとして保存", "Save as HTML"),
+    ("PDFとして保存", "Save as PDF"),
+    ("リーダーモード切替", "Toggle Reader Mode"),
+    ("Markdownリンクをコピー", "Copy Markdown Link"),
+    ("ページスナップショット保存", "Save Page Snapshot"),
+    ("スナップショット管理を開く", "Open Snapshot Manager"),
+    ("拡大", "Zoom In"),
+    ("縮小", "Zoom Out"),
+    ("ズームをリセット", "Reset Zoom"),
+    ("自動更新タイマー...", "Auto-refresh Timer..."),
+    ("タブをピン留め/解除", "Pin/Unpin Tab"),
+    ("全タブを再読み込み", "Reload All Tabs"),
+    ("全タブをミュート", "Mute All Tabs"),
+    ("全タブのミュート解除", "Unmute All Tabs"),
+    ("URLコマンドヘルプ", "URL Command Help"),
+    ("全画面表示", "Fullscreen"),
+    ("キーボードショートカット", "Keyboard Shortcuts"),
+    ("タブマネージャー", "Tab Manager"),
+    ("サイドパネル切替", "Toggle Side Panel"),
+    ("新しいプライベートタブ", "New Private Tab"),
+    ("ダウンロードパネル切替", "Toggle Downloads Panel"),
+    ("ナビゲーション", "Navigation"),
+    ("戻る (Alt+Left)", "Back (Alt+Left)"),
+    ("進む (Alt+Right)", "Forward (Alt+Right)"),
+    ("再読み込み (F5)", "Reload (F5)"),
+    ("新しいタブ (Ctrl+T)", "New Tab (Ctrl+T)"),
+    ("新しいプライベートタブ (Ctrl+Shift+N)", "New Private Tab (Ctrl+Shift+N)"),
+    ("このページをブックマーク (Ctrl+D)", "Bookmark This Page (Ctrl+D)"),
+    ("Tools Hubを開く (Ctrl+Shift+Y)", "Open Tools Hub (Ctrl+Shift+Y)"),
+    ("ダッシュボードを開く (Ctrl+Shift+E)", "Open Dashboard (Ctrl+Shift+E)"),
+    ("ワークスペース管理 (Ctrl+Alt+W)", "Workspace Manager (Ctrl+Alt+W)"),
+    ("クイックメモ", "Quick Notes"),
+    ("保存", "Save"),
+    ("ここにメモを書いてください...", "Write your notes here..."),
+    ("ダウンロードはまだありません。", "No downloads yet."),
+    ("すべてクリア", "Clear All"),
+    ("開始", "Start"),
+    ("一時停止", "Pause"),
+    ("リセット", "Reset"),
+    ("計算機", "Calculator"),
+    ("計算", "Calculate"),
+    ("クリア", "Clear"),
+    ("結果: -", "Result: -"),
+    ("パスワード生成", "Password Generator"),
+    ("記号を含める", "Include Symbols"),
+    ("生成", "Generate"),
+    ("パスワードをコピー", "Copy Password"),
+    ("テキストツール", "Text Tools"),
+    ("テキストを入力...", "Enter text..."),
+    ("Base64 エンコード", "Base64 Encode"),
+    ("Base64 デコード", "Base64 Decode"),
+    ("URL エンコード", "URL Encode"),
+    ("URL デコード", "URL Decode"),
+    ("結果...", "Result..."),
+    ("結果をコピー", "Copy Result"),
+    ("JSON 整形", "JSON Formatter"),
+    ("整形", "Format"),
+    ("圧縮", "Compact"),
+    ("検証", "Validate"),
+    ("ハッシュ生成", "Hash Generator"),
+    ("ハッシュ化する文字列...", "Text to hash..."),
+    ("ハッシュを生成", "Generate Hash"),
+    ("単位変換", "Unit Converter"),
+    ("値", "Value"),
+    ("変換", "Convert"),
+    ("入れ替え", "Swap"),
+    ("タイムスタンプ変換", "Timestamp Converter"),
+    ("UNIXタイムスタンプ", "UNIX timestamp"),
+    ("UNIX -> 日時", "UNIX -> DateTime"),
+    ("日時 -> UNIX", "DateTime -> UNIX"),
+    ("ワークスペース機能", "Workspace Feature"),
+    ("ワークスペース機能は設定で無効化されています", "Workspace feature is disabled in settings"),
+    ("ワークスペース保存", "Save Workspace"),
+    ("保存対象の通常タブがありません。", "No regular tabs available to save."),
+    ("ワークスペース名:", "Workspace name:"),
+    ("開く: ", "Open: "),
+    ("追加で開く: ", "Open additionally: "),
+    ("履歴をすべて表示", "Show All History"),
+    ("履歴を削除", "Clear History"),
+    ("削除", "Delete"),
+    ("ピン留めを解除", "Unpin"),
+    ("ピン留めする", "Pin"),
+    ("ミュート解除", "Unmute"),
+    ("ミュート", "Mute"),
+    ("タブURLをコピー", "Copy Tab URL"),
+    ("タブのタイトル + URLをコピー", "Copy Tab Title + URL"),
+    ("タブをHTML保存", "Save Tab as HTML"),
+    ("タブをPDF保存", "Save Tab as PDF"),
+    ("タブを複製", "Duplicate Tab"),
+    ("ブックマーク済み", "Already Bookmarked"),
+    ("このページは既にブックマークされています。", "This page is already bookmarked."),
+    ("ブックマーク追加: ", "Bookmark added: "),
+    ("履歴削除", "Clear History"),
+    ("閲覧履歴をすべて削除しますか？", "Delete all browsing history?"),
+    ("翻訳中...", "Translating..."),
+    ("ページURLをコピーしました", "Page URL copied"),
+    ("タイトル + URLをコピーしました", "Title + URL copied"),
+    ("HTML保存: ", "Saved HTML: "),
+    ("保存エラー", "Save Error"),
+    ("HTMLの保存に失敗しました:", "Failed to save HTML:"),
+    ("PDF出力開始: ", "PDF export started: "),
+    ("個のタブを再読み込みしました", "tabs reloaded"),
+    ("個のタブをミュートしました", "tabs muted"),
+    ("個のタブのミュートを解除しました", "tabs unmuted"),
+    ("計算エラー: ", "Calculation error: "),
+    ("計算: ", "Calc: "),
+    ("読み込み中...", "Loading..."),
+    ("安全な接続 (HTTPS)", "Secure connection (HTTPS)"),
+    ("安全ではない接続 (HTTP)", "Insecure connection (HTTP)"),
+    ("ページソース", "Page Source"),
+    ("スクリーンショット保存", "Save Screenshot"),
+    ("スクリーンショット保存: ", "Screenshot saved: "),
+    ("スクリーンショットの保存に失敗しました:", "Failed to save screenshot:"),
+    ("エラー", "Error"),
+    ("クイックリンク", "Quick Links"),
+    ("最近のブックマーク", "Recent Bookmarks"),
+    ("最近の履歴", "Recent History"),
+    ("ブックマーク・履歴・ワークスペースへのクイックアクセス。", "Quick access to bookmarks, history, and workspaces."),
+    ("VERXは、PythonとQtフレームワーク（PySide6）で構築された、多機能なウェブブラウザです。シークレットブラウジング、ダウンロードマネージャー、クイックメモ、テーマ切り替えなど多数の機能を搭載しています。", "VERX is a multi-feature web browser built with Python and Qt (PySide6). It includes private browsing, a download manager, quick notes, theme switching, and many more features."),
+    ("🎨 <b>テーマ切り替え</b> - ダーク/ライトモード対応<br>", "🎨 <b>Theme Switching</b> - Supports dark/light mode<br>"),
+    ("🔒 <b>シークレットタブ</b> - プライベートブラウジング<br>", "🔒 <b>Private Tabs</b> - Private browsing<br>"),
+    ("📥 <b>ダウンロードマネージャー</b> - 進捗表示付き<br>", "📥 <b>Download Manager</b> - With progress display<br>"),
+    ("📝 <b>クイックメモ</b> - サイドパネルでメモを管理<br>", "📝 <b>Quick Notes</b> - Manage notes in side panel<br>"),
+    ("🔄 <b>自動更新タイマー</b> - 指定間隔でページを自動更新<br>", "🔄 <b>Auto-refresh Timer</b> - Auto-reload pages at intervals<br>"),
+    ("📌 <b>タブのピン留め</b> - 重要なタブを固定<br>", "📌 <b>Pin Tabs</b> - Keep important tabs fixed<br>"),
+    ("🌐 <b>翻訳機能</b> - Google翻訳へのクイックアクセス<br>", "🌐 <b>Translation</b> - Quick access to Google Translate<br>"),
+    ("⌨️ <b>ショートカット一覧</b> - 全ショートカットを確認<br>", "⌨️ <b>Shortcut List</b> - View all shortcuts<br>"),
+    ("📊 <b>ステータスバー</b> - ロード状態・ズーム表示<br>", "📊 <b>Status Bar</b> - Load status and zoom display<br>"),
+    ("🎯 <b>スプリットビュー</b> - サイドパネルで情報整理<br>", "🎯 <b>Split View</b> - Organize info in side panel<br>"),
+    ("技術情報", "Technical Information"),
+    ("v0.3の新機能", "New in v0.3"),
+    ("クレジットとライセンス", "Credits and License"),
+    ("キーボードショートカット", "Keyboard Shortcuts"),
+    ("操作", "Action"),
+    ("ショートカット", "Shortcut"),
+    ("閉じたタブを復元", "Reopen Closed Tab"),
+    ("次のタブ", "Next Tab"),
+    ("前のタブ", "Previous Tab"),
+    ("ページ再読み込み", "Reload Page"),
+    ("キャッシュ無視で再読み込み", "Hard Reload"),
+    ("URLバーへ移動", "Focus URL Bar"),
+    ("ページ内検索", "Find in Page"),
+    ("全画面表示", "Fullscreen"),
+    ("このページをブックマーク", "Bookmark This Page"),
+    ("履歴を表示", "Show History"),
+    ("現在タブをワークスペース保存", "Save Current Tabs as Workspace"),
+    ("自動更新タイマー", "Auto-refresh Timer"),
+    ("更新間隔:", "Interval:"),
+    (" 秒", " sec"),
+    ("無効 (0)", "Disabled (0)"),
+    ("0 にすると自動更新は無効になります。", "Set to 0 to disable auto-refresh."),
+    ("ダウンロード", "Downloads"),
+    ("アプリランチャー", "App Launcher"),
+    ("ポモドーロタイマー", "Pomodoro Timer"),
+    ("例: (12 + 8) * 3 / 2", "e.g. (12 + 8) * 3 / 2"),
+    ("長さ: ", "Length: "),
+    ("JSONテキストをここに貼り付け...", "Paste JSON text here..."),
+    ("UUID / トークン生成", "UUID / Token Generator"),
+    ("UUID4 を生成", "Generate UUID4"),
+    ("トークン長: ", "Token Length: "),
+    ("トークンを生成", "Generate Token"),
+    ("ID/トークンをコピー", "Copy ID/Token"),
+    ("アプリ", "App"),
+    ("ポモドーロ終了", "Pomodoro finished"),
+    ("無効な式です", "Invalid expression"),
+    ("デコードエラー: ", "Decode error: "),
+    ("JSONを整形しました。", "JSON formatted."),
+    ("JSONエラー: ", "JSON error: "),
+    ("JSONを圧縮しました。", "JSON compacted."),
+    ("JSONテキストがありません。", "No JSON text."),
+    ("JSONは有効です。", "JSON is valid."),
+    ("結果: 値を入力してください", "Result: Please enter a value"),
+    ("結果: 数値が不正です", "Result: Invalid number"),
+    ("結果: UNIXタイムスタンプを入力してください", "Result: Please enter UNIX timestamp"),
+    ("結果: 日時を入力してください", "Result: Please enter date/time"),
+    ("結果: 日時形式が不正です", "Result: Invalid datetime format"),
+    ("タブマネージャー", "Tab Manager"),
+    ("切り替え", "Switch"),
+    ("更新", "Refresh"),
+    ("複製", "Duplicate"),
+    ("ピン留め/解除", "Pin/Unpin"),
+    ("ページスナップショット", "Page Snapshots"),
+    ("開く", "Open"),
+    ("すべて削除", "Delete All"),
+    ("スナップショット", "Snapshot"),
+    ("スナップショット削除", "Delete Snapshots"),
+    ("保存済みスナップショットをすべて削除しますか？", "Delete all saved snapshots?"),
+    ("ワークスペース管理", "Workspace Manager"),
+    ("開く（置き換え）", "Open (Replace)"),
+    ("開く（追加）", "Open (Append)"),
+    ("現在を名前付き保存...", "Save Current as Named..."),
+    ("名前変更", "Rename"),
+    ("ワークスペース名変更", "Rename Workspace"),
+    ("新しい名前:", "New name:"),
+    ("重複", "Duplicate"),
+    ("そのワークスペース名は既に存在します。", "That workspace name already exists."),
+    ("ワークスペース削除", "Delete Workspace"),
+    ("を削除しますか？", "to delete?"),
+    ("履歴を検索...", "Search history..."),
+    ("メモ", "Notes"),
+    ("ダッシュボードを開く", "Open Dashboard"),
+    ("現在のタブをワークスペース保存", "Save Current Tabs as Workspace"),
+    ("ページ出力機能", "Page Export"),
+    ("翻訳機能", "Translation"),
+    ("一括タブ機能", "Bulk Tab Tools"),
+    ("ツールハブ", "Tools Hub"),
+    ("リーダーモード", "Reader Mode"),
+    ("URLコマンド", "URL Command"),
+    ("は設定で無効化されています。", "is disabled in settings."),
+]
+
+def _ui_text_map(lang):
+    mapping = {}
+    for ja_text, en_text in UI_TEXT_PAIRS:
+        mapping[ja_text] = en_text if lang == "en" else ja_text
+        mapping[en_text] = ja_text if lang == "ja" else en_text
+    return mapping
+
+def localize_text_value(text, lang):
+    if not isinstance(text, str) or not text:
+        return text
+    m = _ui_text_map(lang)
+    if text in m:
+        return m[text]
+    out = text
+    for src, dst in m.items():
+        if src and src in out:
+            out = out.replace(src, dst)
+    return out
+
+def localize_widget_tree(widget, lang):
+    if widget is None:
+        return
+    try:
+        if hasattr(widget, "windowTitle"):
+            title = widget.windowTitle()
+            if title:
+                widget.setWindowTitle(localize_text_value(title, lang))
+    except Exception:
+        pass
+    try:
+        if hasattr(widget, "title") and hasattr(widget, "setTitle"):
+            title_text = widget.title()
+            if isinstance(title_text, str) and title_text:
+                widget.setTitle(localize_text_value(title_text, lang))
+    except Exception:
+        pass
+    try:
+        if hasattr(widget, "toolTip"):
+            tip = widget.toolTip()
+            if tip:
+                widget.setToolTip(localize_text_value(tip, lang))
+    except Exception:
+        pass
+    try:
+        if hasattr(widget, "text") and hasattr(widget, "setText"):
+            txt = widget.text()
+            if isinstance(txt, str) and txt:
+                widget.setText(localize_text_value(txt, lang))
+    except Exception:
+        pass
+    try:
+        if isinstance(widget, QLineEdit):
+            ph = widget.placeholderText()
+            if ph:
+                widget.setPlaceholderText(localize_text_value(ph, lang))
+    except Exception:
+        pass
+    try:
+        if isinstance(widget, QTextEdit):
+            ph = widget.placeholderText()
+            if ph:
+                widget.setPlaceholderText(localize_text_value(ph, lang))
+    except Exception:
+        pass
+    try:
+        if isinstance(widget, QComboBox):
+            for i in range(widget.count()):
+                item = widget.itemText(i)
+                widget.setItemText(i, localize_text_value(item, lang))
+    except Exception:
+        pass
+    try:
+        if isinstance(widget, QTableWidget):
+            cols = widget.columnCount()
+            for i in range(cols):
+                item = widget.horizontalHeaderItem(i)
+                if item and item.text():
+                    item.setText(localize_text_value(item.text(), lang))
+    except Exception:
+        pass
+    try:
+        if isinstance(widget, QTabWidget):
+            for i in range(widget.count()):
+                widget.setTabText(i, localize_text_value(widget.tabText(i), lang))
+    except Exception:
+        pass
+    try:
+        if hasattr(widget, "actions"):
+            for action in widget.actions():
+                if action and action.text():
+                    action.setText(localize_text_value(action.text(), lang))
+                if action and action.toolTip():
+                    action.setToolTip(localize_text_value(action.toolTip(), lang))
+    except Exception:
+        pass
+    for child in widget.children():
+        try:
+            if isinstance(child, QWidget) and child is not widget:
+                localize_widget_tree(child, lang)
+        except Exception:
+            pass
+
+_I18N_PATCHED = False
+_ORIG_MB_INFORMATION = None
+_ORIG_MB_WARNING = None
+_ORIG_MB_CRITICAL = None
+_ORIG_MB_QUESTION = None
+_ORIG_INPUT_GETTEXT = None
+_ORIG_FILE_GETSAVE = None
+_ORIG_FILE_GETOPEN = None
+
+def current_app_language():
+    app = QApplication.instance()
+    if app is None:
+        return "ja"
+    lang = app.property("verx_lang")
+    if isinstance(lang, str) and lang in SUPPORTED_LANGUAGES:
+        return lang
+    return "ja"
+
+def _translate_dialog_text(s):
+    if not isinstance(s, str):
+        return s
+    return localize_text_value(s, current_app_language())
+
+def patch_dialog_i18n():
+    global _I18N_PATCHED, _ORIG_MB_INFORMATION, _ORIG_MB_WARNING, _ORIG_MB_CRITICAL, _ORIG_MB_QUESTION
+    global _ORIG_INPUT_GETTEXT, _ORIG_FILE_GETSAVE, _ORIG_FILE_GETOPEN
+    if _I18N_PATCHED:
+        return
+    _I18N_PATCHED = True
+
+    _ORIG_MB_INFORMATION = QMessageBox.information
+    _ORIG_MB_WARNING = QMessageBox.warning
+    _ORIG_MB_CRITICAL = QMessageBox.critical
+    _ORIG_MB_QUESTION = QMessageBox.question
+    _ORIG_INPUT_GETTEXT = QInputDialog.getText
+    _ORIG_FILE_GETSAVE = QFileDialog.getSaveFileName
+    _ORIG_FILE_GETOPEN = QFileDialog.getOpenFileName
+
+    def _info(parent, title, text, *args, **kwargs):
+        return _ORIG_MB_INFORMATION(parent, _translate_dialog_text(title), _translate_dialog_text(text), *args, **kwargs)
+
+    def _warn(parent, title, text, *args, **kwargs):
+        return _ORIG_MB_WARNING(parent, _translate_dialog_text(title), _translate_dialog_text(text), *args, **kwargs)
+
+    def _crit(parent, title, text, *args, **kwargs):
+        return _ORIG_MB_CRITICAL(parent, _translate_dialog_text(title), _translate_dialog_text(text), *args, **kwargs)
+
+    def _question(parent, title, text, *args, **kwargs):
+        return _ORIG_MB_QUESTION(parent, _translate_dialog_text(title), _translate_dialog_text(text), *args, **kwargs)
+
+    def _gettext(parent, title, label, *args, **kwargs):
+        return _ORIG_INPUT_GETTEXT(parent, _translate_dialog_text(title), _translate_dialog_text(label), *args, **kwargs)
+
+    def _getsave(parent=None, caption="", dir="", filter="", *args, **kwargs):
+        return _ORIG_FILE_GETSAVE(parent, _translate_dialog_text(caption), dir, _translate_dialog_text(filter), *args, **kwargs)
+
+    def _getopen(parent=None, caption="", dir="", filter="", *args, **kwargs):
+        return _ORIG_FILE_GETOPEN(parent, _translate_dialog_text(caption), dir, _translate_dialog_text(filter), *args, **kwargs)
+
+    QMessageBox.information = staticmethod(_info)
+    QMessageBox.warning = staticmethod(_warn)
+    QMessageBox.critical = staticmethod(_crit)
+    QMessageBox.question = staticmethod(_question)
+    QInputDialog.getText = staticmethod(_gettext)
+    QFileDialog.getSaveFileName = staticmethod(_getsave)
+    QFileDialog.getOpenFileName = staticmethod(_getopen)
+
+# ============================================================
+# テーマ定義
+# ============================================================
+DARK_STYLESHEET = """
+QWidget {
+    background-color: #1c1c1e;
+    color: #f0f0f0;
+    font-family: "Segoe UI", "Inter", sans-serif;
+    font-size: 10pt;
+    border: none;
+}
+QMainWindow, QDialog {
+    background-color: #1c1c1e;
+}
+QToolTip {
+    background-color: #2c2c2e;
+    color: #f0f0f0;
+    border: 1px solid #3c3c3e;
+    padding: 5px;
+    border-radius: 4px;
+}
+QMenu {
+    background-color: #2c2c2e;
+    padding: 8px;
+    border-radius: 4px;
+}
+QMenu::item {
+    padding: 8px 24px;
+    border-radius: 4px;
+}
+QMenu::item:selected {
+    background-color: #af52de;
+    color: #ffffff;
+}
+QMenu::separator {
+    height: 1px;
+    background: #3c3c3e;
+    margin: 4px 0;
+}
+QToolBar {
+    background-color: #1c1c1e;
+    padding: 4px;
+}
+QToolBar QToolButton {
+    background-color: transparent;
+    padding: 6px;
+    border-radius: 4px;
+}
+QToolBar QToolButton:hover {
+    background-color: #3c3c3e;
+}
+QToolBar QToolButton:pressed {
+    background-color: #4c4c4e;
+}
+QLineEdit {
+    background-color: #2c2c2e;
+    padding: 8px;
+    border-radius: 4px;
+    color: #f0f0f0;
+}
+QLineEdit:focus {
+    background-color: #3c3c3e;
+}
+QTabWidget::pane {
+    border: none;
+}
+QTabBar::tab {
+    background-color: transparent;
+    color: #a0a0a0;
+    padding: 10px 20px;
+    border-bottom: 2px solid transparent;
+    min-width: 80px;
+    max-width: 200px;
+}
+QTabBar::tab:selected {
+    color: #ffffff;
+    border-bottom: 2px solid #af52de;
+}
+QTabBar::tab:!selected:hover {
+    color: #d0d0d0;
+}
+QTabBar::close-button {
+    border: none;
+    margin: 2px;
+    border-radius: 4px;
+}
+QTabBar::close-button:hover {
+    background-color: #4c4c4e;
+}
+QPushButton {
+    background-color: #af52de;
+    color: #ffffff;
+    font-weight: bold;
+    padding: 8px 24px;
+    border-radius: 4px;
+}
+QPushButton:hover {
+    background-color: #c772f2;
+}
+QPushButton:pressed {
+    background-color: #9a42c8;
+}
+QPushButton#danger_btn {
+    background-color: #ff453a;
+}
+QPushButton#danger_btn:hover {
+    background-color: #ff6961;
+}
+QPushButton#secondary_btn {
+    background-color: #3c3c3e;
+    color: #f0f0f0;
+}
+QPushButton#secondary_btn:hover {
+    background-color: #4c4c4e;
+}
+QScrollBar {
+    background-color: #1c1c1e;
+    width: 12px;
+    height: 12px;
+    margin: 0;
+}
+QScrollBar::handle {
+    background-color: #3c3c3e;
+    min-width: 25px;
+    min-height: 25px;
+    border-radius: 4px;
+}
+QScrollBar::handle:hover {
+    background-color: #4c4c4e;
+}
+QScrollBar::add-line, QScrollBar::sub-line {
+    width: 0px;
+    height: 0px;
+}
+QScrollBar::add-page, QScrollBar::sub-page {
+    background: none;
+}
+#FindWidget {
+    background-color: #2c2c2e;
+    border-radius: 4px;
+    padding: 4px;
+}
+#main_menu_button {
+    padding: 6px;
+}
+QGroupBox {
+    border: 1px solid #3c3c3e;
+    border-radius: 4px;
+    margin-top: 10px;
+    padding-top: 10px;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    left: 10px;
+    color: #a0a0a0;
+}
+QProgressBar {
+    background-color: #2c2c2e;
+    border-radius: 4px;
+    text-align: center;
+    color: #f0f0f0;
+}
+QProgressBar::chunk {
+    background-color: #af52de;
+    border-radius: 4px;
+}
+QListWidget {
+    background-color: #2c2c2e;
+    border-radius: 4px;
+    padding: 4px;
+}
+QListWidget::item {
+    padding: 6px;
+    border-radius: 4px;
+}
+QListWidget::item:selected {
+    background-color: #af52de;
+    color: #ffffff;
+}
+QDockWidget {
+    titlebar-close-icon: url(none);
+    titlebar-normal-icon: url(none);
+}
+QDockWidget::title {
+    background-color: #2c2c2e;
+    padding: 6px;
+    font-weight: bold;
+}
+QStatusBar {
+    background-color: #1c1c1e;
+    color: #a0a0a0;
+    font-size: 9pt;
+}
+QComboBox {
+    background-color: #2c2c2e;
+    border-radius: 4px;
+    padding: 6px;
+    color: #f0f0f0;
+}
+QComboBox::drop-down {
+    border: none;
+    width: 20px;
+}
+QComboBox QAbstractItemView {
+    background-color: #2c2c2e;
+    selection-background-color: #af52de;
+}
+QSpinBox {
+    background-color: #2c2c2e;
+    border-radius: 4px;
+    padding: 6px;
+    color: #f0f0f0;
+}
+QCheckBox::indicator {
+    width: 16px;
+    height: 16px;
+    border-radius: 3px;
+    border: 1px solid #3c3c3e;
+    background-color: #2c2c2e;
+}
+QCheckBox::indicator:checked {
+    background-color: #af52de;
+    border: 1px solid #af52de;
+}
+QSplitter::handle {
+    background-color: #3c3c3e;
+    width: 2px;
+}
+#SidePanel {
+    background-color: #161618;
+    border-left: 1px solid #2c2c2e;
+}
+#NoteEditor {
+    background-color: #2c2c2e;
+    border-radius: 4px;
+    padding: 8px;
+    color: #f0f0f0;
+    font-family: monospace;
+}
+#DownloadItem {
+    background-color: #2c2c2e;
+    border-radius: 6px;
+    padding: 6px;
+    margin: 2px;
+}
+#PrivateTab {
+    border-bottom: 2px solid #ff9f0a !important;
+}
+"""
+
+LIGHT_STYLESHEET = """
+QWidget {
+    background-color: #f5f5f7;
+    color: #1c1c1e;
+    font-family: "Segoe UI", "Inter", sans-serif;
+    font-size: 10pt;
+    border: none;
+}
+QMainWindow, QDialog {
+    background-color: #f5f5f7;
+}
+QToolTip {
+    background-color: #ffffff;
+    color: #1c1c1e;
+    border: 1px solid #d1d1d6;
+    padding: 5px;
+    border-radius: 4px;
+}
+QMenu {
+    background-color: #ffffff;
+    padding: 8px;
+    border-radius: 4px;
+    border: 1px solid #d1d1d6;
+}
+QMenu::item {
+    padding: 8px 24px;
+    border-radius: 4px;
+}
+QMenu::item:selected {
+    background-color: #af52de;
+    color: #ffffff;
+}
+QMenu::separator {
+    height: 1px;
+    background: #d1d1d6;
+    margin: 4px 0;
+}
+QToolBar {
+    background-color: #f5f5f7;
+    padding: 4px;
+    border-bottom: 1px solid #d1d1d6;
+}
+QToolBar QToolButton {
+    background-color: transparent;
+    padding: 6px;
+    border-radius: 4px;
+}
+QToolBar QToolButton:hover {
+    background-color: #e5e5ea;
+}
+QLineEdit {
+    background-color: #ffffff;
+    padding: 8px;
+    border-radius: 4px;
+    color: #1c1c1e;
+    border: 1px solid #d1d1d6;
+}
+QLineEdit:focus {
+    border: 1px solid #af52de;
+}
+QTabBar::tab {
+    background-color: transparent;
+    color: #6e6e73;
+    padding: 10px 20px;
+    border-bottom: 2px solid transparent;
+    min-width: 80px;
+    max-width: 200px;
+}
+QTabBar::tab:selected {
+    color: #1c1c1e;
+    border-bottom: 2px solid #af52de;
+}
+QPushButton {
+    background-color: #af52de;
+    color: #ffffff;
+    font-weight: bold;
+    padding: 8px 24px;
+    border-radius: 4px;
+}
+QPushButton:hover {
+    background-color: #c772f2;
+}
+QPushButton#secondary_btn {
+    background-color: #e5e5ea;
+    color: #1c1c1e;
+}
+QScrollBar {
+    background-color: #f5f5f7;
+    width: 12px;
+    height: 12px;
+}
+QScrollBar::handle {
+    background-color: #c7c7cc;
+    min-height: 25px;
+    border-radius: 4px;
+}
+QGroupBox {
+    border: 1px solid #d1d1d6;
+    border-radius: 4px;
+    margin-top: 10px;
+    padding-top: 10px;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    left: 10px;
+    color: #6e6e73;
+}
+QProgressBar {
+    background-color: #e5e5ea;
+    border-radius: 4px;
+    text-align: center;
+}
+QProgressBar::chunk {
+    background-color: #af52de;
+    border-radius: 4px;
+}
+QListWidget {
+    background-color: #ffffff;
+    border-radius: 4px;
+    border: 1px solid #d1d1d6;
+    padding: 4px;
+}
+QListWidget::item:selected {
+    background-color: #af52de;
+    color: #ffffff;
+}
+QDockWidget::title {
+    background-color: #e5e5ea;
+    padding: 6px;
+    font-weight: bold;
+}
+QStatusBar {
+    background-color: #f5f5f7;
+    color: #6e6e73;
+    font-size: 9pt;
+    border-top: 1px solid #d1d1d6;
+}
+QComboBox {
+    background-color: #ffffff;
+    border-radius: 4px;
+    padding: 6px;
+    color: #1c1c1e;
+    border: 1px solid #d1d1d6;
+}
+QComboBox QAbstractItemView {
+    background-color: #ffffff;
+    selection-background-color: #af52de;
+}
+QSpinBox {
+    background-color: #ffffff;
+    border-radius: 4px;
+    padding: 6px;
+    color: #1c1c1e;
+    border: 1px solid #d1d1d6;
+}
+QCheckBox::indicator {
+    width: 16px;
+    height: 16px;
+    border-radius: 3px;
+    border: 1px solid #c7c7cc;
+    background-color: #ffffff;
+}
+QCheckBox::indicator:checked {
+    background-color: #af52de;
+    border: 1px solid #af52de;
+}
+#SidePanel {
+    background-color: #ebebf0;
+    border-left: 1px solid #d1d1d6;
+}
+#NoteEditor {
+    background-color: #ffffff;
+    border-radius: 4px;
+    padding: 8px;
+    color: #1c1c1e;
+    font-family: monospace;
+    border: 1px solid #d1d1d6;
+}
+#FindWidget {
+    background-color: #ffffff;
+    border-radius: 4px;
+    padding: 4px;
+    border: 1px solid #d1d1d6;
+}
+#DownloadItem {
+    background-color: #ffffff;
+    border-radius: 6px;
+    padding: 6px;
+    margin: 2px;
+    border: 1px solid #d1d1d6;
+}
+"""
+
+CURRENT_THEME = "dark"
+
+def _normalize_hex_color(value, fallback="#af52de"):
+    c = QColor(value)
+    if not c.isValid():
+        c = QColor(fallback)
+    return c.name()
+
+def _lighter_color(value, factor=130):
+    c = QColor(_normalize_hex_color(value))
+    return c.lighter(factor).name()
+
+def _darker_color(value, factor=125):
+    c = QColor(_normalize_hex_color(value))
+    return c.darker(factor).name()
+
+def themed_stylesheet(base_stylesheet, accent_color):
+    accent = _normalize_hex_color(accent_color)
+    accent_hover = _lighter_color(accent, 120)
+    accent_pressed = _darker_color(accent, 120)
+    return (
+        base_stylesheet
+        .replace("#af52de", accent)
+        .replace("#c772f2", accent_hover)
+        .replace("#9a42c8", accent_pressed)
+    )
+
+# ============================================================
+# 広告ブロッカー
+# ============================================================
+class UrlRequestInterceptor(QWebEngineUrlRequestInterceptor):
+    def __init__(self, ad_blocker, parent=None):
+        super().__init__(parent)
+        self.ad_blocker = ad_blocker
+
+    def interceptRequest(self, info):
+        if self.ad_blocker.should_block(info):
+            info.block(True)
+
+class AdBlocker(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.rules = set()
+        self.interceptor = UrlRequestInterceptor(self)
+        self.manager = QNetworkAccessManager()
+        self.manager.finished.connect(self.on_list_downloaded)
+        self.blocklist_urls = []
+        self.is_enabled = False
+
+    def set_enabled(self, enabled):
+        self.is_enabled = enabled
+        self.apply_to_profile()
+
+    def set_blocklists(self, urls):
+        self.blocklist_urls = urls
+        if self.is_enabled:
+            self.load_blocklists()
+
+    def apply_to_profile(self):
+        profile = QWebEngineProfile.defaultProfile()
+        if self.is_enabled:
+            profile.setUrlRequestInterceptor(self.interceptor)
+            self.load_blocklists()
+        else:
+            profile.setUrlRequestInterceptor(None)
+            self.rules.clear()
+
+    def load_blocklists(self):
+        self.rules.clear()
+        if not self.blocklist_urls:
+            return
+        for url in self.blocklist_urls:
+            self.manager.get(QNetworkRequest(QUrl(url)))
+
+    def on_list_downloaded(self, reply):
+        if reply.error() == QNetworkReply.NoError:
+            data = reply.readAll().data().decode('utf-8', errors='ignore')
+            self.parse_and_add_rules(data)
+        reply.deleteLater()
+
+    def parse_and_add_rules(self, list_content):
+        count = 0
+        for line in list_content.splitlines():
+            line = line.strip()
+            if not line or line.startswith(('!', '#', '[Adblock')):
+                continue
+            if '##' in line or '#@#' in line:
+                continue
+            if line.startswith('||'):
+                try:
+                    if '$' in line:
+                        domain_part = line[2:line.index('$')].split('^')[0]
+                    else:
+                        domain_part = line[2:].split('^')[0]
+                    if domain_part and '*' not in domain_part:
+                        self.rules.add(domain_part.lower())
+                        count += 1
+                except (ValueError, IndexError):
+                    pass
+
+    def should_block(self, info):
+        if not self.is_enabled:
+            return False
+        url = info.requestUrl()
+        domain = url.host().lower()
+        parts = domain.split('.')
+        for i in range(len(parts)):
+            subdomain = '.'.join(parts[i:])
+            if subdomain in self.rules:
+                return True
+        return False
+
+# ============================================================
+# AboutTab
+# ============================================================
+class AboutTab(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumHeight(1000)
+        layout = QVBoxLayout(self)
+        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        layout.setSpacing(15)
+        layout.setContentsMargins(20, 20, 20, 20)
+
+        title_layout = QHBoxLayout()
+        icon_label = QLabel()
+        icon_label.setPixmap(qta.icon('fa5s.globe-americas').pixmap(QSize(64, 64)))
+        title_layout.addWidget(icon_label)
+
+        title_text_layout = QVBoxLayout()
+        title_text_layout.setSpacing(0)
+        title_label = QLabel("VERX")
+        title_label.setStyleSheet("font-size: 24pt; font-weight: bold;")
+        version_label = QLabel("Version 0.3")
+        version_label.setStyleSheet("font-size: 10pt; color: #a0a0a0;")
+        title_text_layout.addWidget(title_label)
+        title_text_layout.addWidget(version_label)
+        title_layout.addLayout(title_text_layout)
+        title_layout.addStretch()
+        layout.addLayout(title_layout)
+
+        description = QLabel(
+            "VERXは、PythonとQtフレームワーク（PySide6）で構築された、多機能なウェブブラウザです。"
+            "シークレットブラウジング、ダウンロードマネージャー、クイックメモ、テーマ切り替えなど多数の機能を搭載しています。"
+        )
+        description.setWordWrap(True)
+        layout.addWidget(description)
+        layout.addSpacing(10)
+
+        details_group = QGroupBox("技術情報")
+        details_layout = QFormLayout(details_group)
+        python_version = sys.version.split(' ')[0]
+        details_layout.addRow("Python Version:", QLabel(python_version))
+        details_layout.addRow("PySide6 Version:", QLabel(PySide6Version))
+        layout.addWidget(details_group)
+
+        features_group = QGroupBox("v0.3の新機能")
+        features_layout = QVBoxLayout(features_group)
+        features_label = QLabel(
+            "🎨 <b>テーマ切り替え</b> - ダーク/ライトモード対応<br>"
+            "🔒 <b>シークレットタブ</b> - プライベートブラウジング<br>"
+            "📥 <b>ダウンロードマネージャー</b> - 進捗表示付き<br>"
+            "📝 <b>クイックメモ</b> - サイドパネルでメモを管理<br>"
+            "🔄 <b>自動更新タイマー</b> - 指定間隔でページを自動更新<br>"
+            "📌 <b>タブのピン留め</b> - 重要なタブを固定<br>"
+            "🌐 <b>翻訳機能</b> - Google翻訳へのクイックアクセス<br>"
+            "⌨️ <b>ショートカット一覧</b> - 全ショートカットを確認<br>"
+            "📊 <b>ステータスバー</b> - ロード状態・ズーム表示<br>"
+            "🎯 <b>スプリットビュー</b> - サイドパネルで情報整理<br>"
+        )
+        features_label.setWordWrap(True)
+        features_layout.addWidget(features_label)
+        layout.addWidget(features_group)
+
+        credits_group = QGroupBox("クレジットとライセンス")
+        credits_layout = QVBoxLayout(credits_group)
+        credits_label = QLabel(
+            "This application is built with open source software.<br><br>"
+            "&bull; <b>Python:</b> <a href='https://www.python.org/' style='color: #af52de;'>python.org</a><br>"
+            "&bull; <b>PySide6 (Qt for Python):</b> <a href='https://www.qt.io/qt-for-python' style='color: #af52de;'>qt.io</a><br>"
+            "&bull; <b>qtawesome (for icons):</b> <a href='https://github.com/spyder-ide/qtawesome' style='color: #af52de;'>github.com/spyder-ide/qtawesome</a><br>"
+            "&bull; Icons by <b>Font Awesome:</b> <a href='https://fontawesome.com/' style='color: #af52de;'>fontawesome.com</a>"
+        )
+        credits_label.setWordWrap(True)
+        credits_label.setOpenExternalLinks(True)
+        credits_layout.addWidget(credits_label)
+        layout.addWidget(credits_group)
+
+# ============================================================
+# ショートカット一覧ダイアログ
+# ============================================================
+class ShortcutsDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("キーボードショートカット")
+        self.resize(500, 500)
+        layout = QVBoxLayout(self)
+
+        table = QTableWidget()
+        table.setColumnCount(2)
+        table.setHorizontalHeaderLabels(["操作", "ショートカット"])
+        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        table.verticalHeader().setVisible(False)
+        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+
+        shortcuts = [
+            ("新しいタブ", "Ctrl+T"),
+            ("タブを閉じる", "Ctrl+W"),
+            ("閉じたタブを復元", "Ctrl+Shift+T"),
+            ("次のタブ", "Ctrl+Tab"),
+            ("前のタブ", "Ctrl+Shift+Tab"),
+            ("戻る", "Alt+Left"),
+            ("進む", "Alt+Right"),
+            ("ページ再読み込み", "F5 / Ctrl+R"),
+            ("キャッシュ無視で再読み込み", "Ctrl+Shift+R"),
+            ("URLバーへ移動", "Ctrl+L"),
+            ("ページ内検索", "Ctrl+F"),
+            ("拡大", "Ctrl++"),
+            ("縮小", "Ctrl+-"),
+            ("ズームをリセット", "Ctrl+0"),
+            ("全画面表示", "F11"),
+            ("開発者ツール", "F12"),
+            ("ページソース表示", "Ctrl+U"),
+            ("プライベートタブ", "Ctrl+Shift+N"),
+            ("このページをブックマーク", "Ctrl+D"),
+            ("履歴を表示", "Ctrl+H"),
+            ("サイドパネル切替", "Ctrl+Shift+S"),
+            ("スクリーンショット", "Ctrl+Shift+P"),
+            ("ページ翻訳", "Ctrl+Shift+T"),
+            ("タブをピン留め/解除", "Ctrl+Shift+K"),
+            ("自動更新タイマー", "Ctrl+Shift+R"),
+            ("ダウンロードパネル切替", "Ctrl+J"),
+            ("Tools Hubを開く", "Ctrl+Shift+Y"),
+            ("リーダーモード切替", "Ctrl+Shift+M"),
+            ("Markdownリンクをコピー", "Ctrl+Shift+C"),
+            ("ページスナップショット保存", "Ctrl+Shift+B"),
+            ("タブマネージャー", "Ctrl+Shift+L"),
+            ("ワークスペース管理", "Ctrl+Alt+W"),
+            ("現在タブをワークスペース保存", "Ctrl+Alt+S"),
+            ("全タブ再読み込み", "Ctrl+Alt+R"),
+            ("全タブをミュート", "Ctrl+Alt+M"),
+            ("全タブのミュート解除", "Ctrl+Alt+U"),
+            ("ダッシュボードを開く", "Ctrl+Shift+E"),
+        ]
+
+        table.setRowCount(len(shortcuts))
+        for i, (action, shortcut) in enumerate(shortcuts):
+            table.setItem(i, 0, QTableWidgetItem(action))
+            table.setItem(i, 1, QTableWidgetItem(shortcut))
+
+        layout.addWidget(table)
+
+        btn = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
+        btn.accepted.connect(self.accept)
+        layout.addWidget(btn)
+
+# ============================================================
+# 自動更新タイマーダイアログ
+# ============================================================
+class AutoRefreshDialog(QDialog):
+    def __init__(self, parent=None, current_interval=0):
+        super().__init__(parent)
+        self.setWindowTitle("自動更新タイマー")
+        self.resize(300, 150)
+        layout = QVBoxLayout(self)
+
+        form = QFormLayout()
+        self.interval_spin = QSpinBox()
+        self.interval_spin.setRange(0, 3600)
+        self.interval_spin.setValue(current_interval)
+        self.interval_spin.setSuffix(" 秒")
+        self.interval_spin.setSpecialValueText("無効 (0)")
+        form.addRow("更新間隔:", self.interval_spin)
+        layout.addLayout(form)
+
+        label = QLabel("0 にすると自動更新は無効になります。")
+        label.setStyleSheet("color: #a0a0a0; font-size: 9pt;")
+        layout.addWidget(label)
+
+        btn = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        btn.accepted.connect(self.accept)
+        btn.rejected.connect(self.reject)
+        layout.addWidget(btn)
+
+    def get_interval(self):
+        return self.interval_spin.value()
+
+# ============================================================
+# ダウンロードマネージャー
+# ============================================================
+class DownloadItemWidget(QWidget):
+    def __init__(self, filename, parent=None):
+        super().__init__(parent)
+        self.setObjectName("DownloadItem")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(4)
+
+        top = QHBoxLayout()
+        self.name_label = QLabel(filename[:40] + "..." if len(filename) > 40 else filename)
+        self.name_label.setStyleSheet("font-weight: bold;")
+        top.addWidget(self.name_label, 1)
+
+        self.status_label = QLabel("Starting...")
+        self.status_label.setStyleSheet("color: #a0a0a0; font-size: 9pt;")
+        top.addWidget(self.status_label)
+
+        layout.addLayout(top)
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.setMaximumHeight(6)
+        layout.addWidget(self.progress)
+
+    def update_progress(self, received, total):
+        if total > 0:
+            pct = int(received / total * 100)
+            self.progress.setValue(pct)
+            self.status_label.setText(f"{received // 1024} / {total // 1024} KB")
+        else:
+            self.status_label.setText(f"{received // 1024} KB downloaded...")
+
+    def mark_finished(self, path):
+        self.progress.setValue(100)
+        self.status_label.setText(f"✓ Saved: {os.path.basename(path)}")
+        self.status_label.setStyleSheet("color: #30d158; font-size: 9pt;")
+
+    def mark_cancelled(self):
+        self.status_label.setText("Cancelled")
+        self.status_label.setStyleSheet("color: #ff453a; font-size: 9pt;")
+
+class DownloadManagerPanel(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
+
+        header = QHBoxLayout()
+        title = QLabel("ダウンロード")
+        title.setStyleSheet("font-weight: bold; font-size: 11pt;")
+        header.addWidget(title)
+        clear_btn = QPushButton("すべてクリア")
+        clear_btn.setObjectName("secondary_btn")
+        clear_btn.setFixedWidth(80)
+        clear_btn.clicked.connect(self.clear_all)
+        header.addWidget(clear_btn)
+        layout.addLayout(header)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+
+        self.content = QWidget()
+        self.content_layout = QVBoxLayout(self.content)
+        self.content_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.content_layout.setSpacing(4)
+
+        self.empty_label = QLabel("ダウンロードはまだありません。")
+        self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_label.setStyleSheet("color: #a0a0a0;")
+        self.content_layout.addWidget(self.empty_label)
+
+        self.scroll.setWidget(self.content)
+        layout.addWidget(self.scroll)
+
+        self.items = []
+
+    def add_download(self, filename):
+        if self.empty_label.isVisible():
+            self.empty_label.hide()
+        item = DownloadItemWidget(filename)
+        self.content_layout.insertWidget(0, item)
+        self.items.append(item)
+        return item
+
+    def clear_all(self):
+        for item in self.items:
+            item.deleteLater()
+        self.items.clear()
+        self.empty_label.show()
+
+# ============================================================
+# クイックメモパネル
+# ============================================================
+class NotesPanel(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
+
+        header = QHBoxLayout()
+        title = QLabel("クイックメモ")
+        title.setStyleSheet("font-weight: bold; font-size: 11pt;")
+        header.addWidget(title)
+        save_btn = QPushButton("保存")
+        save_btn.setFixedWidth(60)
+        save_btn.clicked.connect(self.save_notes)
+        header.addWidget(save_btn)
+        layout.addLayout(header)
+
+        self.editor = QTextEdit()
+        self.editor.setObjectName("NoteEditor")
+        self.editor.setPlaceholderText("ここにメモを書いてください...")
+        layout.addWidget(self.editor)
+
+        self.status_label = QLabel("")
+        self.status_label.setStyleSheet("color: #a0a0a0; font-size: 9pt;")
+        layout.addWidget(self.status_label)
+
+        self.load_notes()
+
+    def load_notes(self):
+        try:
+            with open(NOTES_FILE, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+                self.editor.setPlainText(data.get('content', ''))
+        except (FileNotFoundError, json.JSONDecodeError):
+            pass
+
+    def save_notes(self):
+        try:
+            with open(NOTES_FILE, 'w', encoding='utf-8') as f:
+                json.dump({'content': self.editor.toPlainText()}, f, ensure_ascii=False)
+            self.status_label.setText(f"Saved at {datetime.now().strftime('%H:%M:%S')}")
+        except IOError as e:
+            self.status_label.setText(f"Save failed: {e}")
+
+# ============================================================
+# ツールハブパネル
+# ============================================================
+class ToolsHubPanel(QWidget):
+    def __init__(self, main_window=None, parent=None):
+        super().__init__(parent)
+        self.main_window = main_window
+        self.remaining_seconds = 0
+        self.pomodoro_timer = QTimer(self)
+        self.pomodoro_timer.timeout.connect(self._on_pomodoro_tick)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        root.addWidget(scroll)
+
+        content = QWidget()
+        scroll.setWidget(content)
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(8)
+
+        launcher_group = QGroupBox("アプリランチャー")
+        launcher_layout = QVBoxLayout(launcher_group)
+        launcher_layout.setSpacing(6)
+        row1 = QHBoxLayout()
+        row2 = QHBoxLayout()
+        apps = [
+            ("YouTube", "https://www.youtube.com/"),
+            ("Maps", "https://maps.google.com/"),
+            ("Gmail", "https://mail.google.com/"),
+            ("Calendar", "https://calendar.google.com/"),
+            ("Drive", "https://drive.google.com/"),
+            ("GitHub", "https://github.com/"),
+            ("ChatGPT", "https://chat.openai.com/"),
+            ("Notion", "https://www.notion.so/"),
+        ]
+        for i, (name, url) in enumerate(apps):
+            btn = QPushButton(name)
+            btn.setObjectName("secondary_btn")
+            btn.clicked.connect(lambda checked=False, u=url: self._open_url(u))
+            if i < 4:
+                row1.addWidget(btn)
+            else:
+                row2.addWidget(btn)
+        launcher_layout.addLayout(row1)
+        launcher_layout.addLayout(row2)
+        layout.addWidget(launcher_group)
+
+        pomodoro_group = QGroupBox("ポモドーロタイマー")
+        pomodoro_layout = QVBoxLayout(pomodoro_group)
+        pomodoro_row = QHBoxLayout()
+        self.pomodoro_minutes = QSpinBox()
+        self.pomodoro_minutes.setRange(1, 120)
+        self.pomodoro_minutes.setValue(25)
+        self.pomodoro_minutes.setSuffix(" min")
+        pomodoro_row.addWidget(self.pomodoro_minutes)
+        start_btn = QPushButton("開始")
+        start_btn.clicked.connect(self.start_pomodoro)
+        pomodoro_row.addWidget(start_btn)
+        pause_btn = QPushButton("一時停止")
+        pause_btn.setObjectName("secondary_btn")
+        pause_btn.clicked.connect(self.pause_pomodoro)
+        pomodoro_row.addWidget(pause_btn)
+        reset_btn = QPushButton("リセット")
+        reset_btn.setObjectName("secondary_btn")
+        reset_btn.clicked.connect(self.reset_pomodoro)
+        pomodoro_row.addWidget(reset_btn)
+        pomodoro_layout.addLayout(pomodoro_row)
+        self.pomodoro_label = QLabel("25:00")
+        self.pomodoro_label.setStyleSheet("font-size: 18pt; font-weight: bold;")
+        self.pomodoro_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        pomodoro_layout.addWidget(self.pomodoro_label)
+        layout.addWidget(pomodoro_group)
+
+        calc_group = QGroupBox("計算機")
+        calc_layout = QVBoxLayout(calc_group)
+        self.calc_input = QLineEdit()
+        self.calc_input.setPlaceholderText("例: (12 + 8) * 3 / 2")
+        self.calc_input.returnPressed.connect(self.evaluate_expression)
+        calc_layout.addWidget(self.calc_input)
+        calc_row = QHBoxLayout()
+        calc_btn = QPushButton("計算")
+        calc_btn.clicked.connect(self.evaluate_expression)
+        calc_row.addWidget(calc_btn)
+        clear_calc_btn = QPushButton("クリア")
+        clear_calc_btn.setObjectName("secondary_btn")
+        clear_calc_btn.clicked.connect(self.calc_input.clear)
+        calc_row.addWidget(clear_calc_btn)
+        calc_layout.addLayout(calc_row)
+        self.calc_result = QLabel("結果: -")
+        calc_layout.addWidget(self.calc_result)
+        layout.addWidget(calc_group)
+
+        password_group = QGroupBox("パスワード生成")
+        password_layout = QVBoxLayout(password_group)
+        pw_row = QHBoxLayout()
+        self.password_length = QSpinBox()
+        self.password_length.setRange(6, 64)
+        self.password_length.setValue(16)
+        self.password_length.setPrefix("長さ: ")
+        pw_row.addWidget(self.password_length)
+        self.password_include_symbols = QCheckBox("記号を含める")
+        self.password_include_symbols.setChecked(True)
+        pw_row.addWidget(self.password_include_symbols)
+        gen_pw_btn = QPushButton("生成")
+        gen_pw_btn.clicked.connect(self.generate_password)
+        pw_row.addWidget(gen_pw_btn)
+        password_layout.addLayout(pw_row)
+        self.password_output = QLineEdit()
+        self.password_output.setReadOnly(True)
+        password_layout.addWidget(self.password_output)
+        copy_pw_btn = QPushButton("パスワードをコピー")
+        copy_pw_btn.setObjectName("secondary_btn")
+        copy_pw_btn.clicked.connect(lambda: QApplication.clipboard().setText(self.password_output.text()))
+        password_layout.addWidget(copy_pw_btn)
+        layout.addWidget(password_group)
+
+        text_group = QGroupBox("テキストツール")
+        text_layout = QVBoxLayout(text_group)
+        self.text_input = QTextEdit()
+        self.text_input.setPlaceholderText("テキストを入力...")
+        text_layout.addWidget(self.text_input)
+        text_actions_1 = QHBoxLayout()
+        upper_btn = QPushButton("UPPER")
+        upper_btn.setObjectName("secondary_btn")
+        upper_btn.clicked.connect(lambda: self.transform_text("upper"))
+        text_actions_1.addWidget(upper_btn)
+        lower_btn = QPushButton("lower")
+        lower_btn.setObjectName("secondary_btn")
+        lower_btn.clicked.connect(lambda: self.transform_text("lower"))
+        text_actions_1.addWidget(lower_btn)
+        title_btn = QPushButton("Title")
+        title_btn.setObjectName("secondary_btn")
+        title_btn.clicked.connect(lambda: self.transform_text("title"))
+        text_actions_1.addWidget(title_btn)
+        text_layout.addLayout(text_actions_1)
+        text_actions_2 = QHBoxLayout()
+        b64e_btn = QPushButton("Base64 エンコード")
+        b64e_btn.setObjectName("secondary_btn")
+        b64e_btn.clicked.connect(lambda: self.transform_text("b64e"))
+        text_actions_2.addWidget(b64e_btn)
+        b64d_btn = QPushButton("Base64 デコード")
+        b64d_btn.setObjectName("secondary_btn")
+        b64d_btn.clicked.connect(lambda: self.transform_text("b64d"))
+        text_actions_2.addWidget(b64d_btn)
+        urle_btn = QPushButton("URL エンコード")
+        urle_btn.setObjectName("secondary_btn")
+        urle_btn.clicked.connect(lambda: self.transform_text("urle"))
+        text_actions_2.addWidget(urle_btn)
+        urld_btn = QPushButton("URL デコード")
+        urld_btn.setObjectName("secondary_btn")
+        urld_btn.clicked.connect(lambda: self.transform_text("urld"))
+        text_actions_2.addWidget(urld_btn)
+        text_layout.addLayout(text_actions_2)
+        self.text_output = QTextEdit()
+        self.text_output.setPlaceholderText("結果...")
+        text_layout.addWidget(self.text_output)
+        copy_btn = QPushButton("結果をコピー")
+        copy_btn.clicked.connect(self.copy_text_output)
+        text_layout.addWidget(copy_btn)
+        layout.addWidget(text_group)
+
+        json_group = QGroupBox("JSON 整形")
+        json_layout = QVBoxLayout(json_group)
+        self.json_editor = QTextEdit()
+        self.json_editor.setPlaceholderText('JSONテキストをここに貼り付け...')
+        json_layout.addWidget(self.json_editor)
+        json_btn_row = QHBoxLayout()
+        format_btn = QPushButton("整形")
+        format_btn.clicked.connect(self.format_json)
+        json_btn_row.addWidget(format_btn)
+        compact_btn = QPushButton("圧縮")
+        compact_btn.setObjectName("secondary_btn")
+        compact_btn.clicked.connect(self.compact_json)
+        json_btn_row.addWidget(compact_btn)
+        validate_btn = QPushButton("検証")
+        validate_btn.setObjectName("secondary_btn")
+        validate_btn.clicked.connect(self.validate_json)
+        json_btn_row.addWidget(validate_btn)
+        json_layout.addLayout(json_btn_row)
+        self.json_status = QLabel("")
+        self.json_status.setStyleSheet("color: #a0a0a0; font-size: 9pt;")
+        json_layout.addWidget(self.json_status)
+        layout.addWidget(json_group)
+
+        hash_group = QGroupBox("ハッシュ生成")
+        hash_layout = QVBoxLayout(hash_group)
+        self.hash_input = QTextEdit()
+        self.hash_input.setPlaceholderText("ハッシュ化する文字列...")
+        hash_layout.addWidget(self.hash_input)
+        hash_btn = QPushButton("ハッシュを生成")
+        hash_btn.clicked.connect(self.generate_hashes)
+        hash_layout.addWidget(hash_btn)
+        self.hash_md5 = QLineEdit()
+        self.hash_md5.setPlaceholderText("MD5")
+        self.hash_md5.setReadOnly(True)
+        hash_layout.addWidget(self.hash_md5)
+        self.hash_sha1 = QLineEdit()
+        self.hash_sha1.setPlaceholderText("SHA1")
+        self.hash_sha1.setReadOnly(True)
+        hash_layout.addWidget(self.hash_sha1)
+        self.hash_sha256 = QLineEdit()
+        self.hash_sha256.setPlaceholderText("SHA256")
+        self.hash_sha256.setReadOnly(True)
+        hash_layout.addWidget(self.hash_sha256)
+        layout.addWidget(hash_group)
+
+        id_group = QGroupBox("UUID / トークン生成")
+        id_layout = QVBoxLayout(id_group)
+        id_row = QHBoxLayout()
+        uuid_btn = QPushButton("UUID4 を生成")
+        uuid_btn.clicked.connect(self.generate_uuid)
+        id_row.addWidget(uuid_btn)
+        self.token_length = QSpinBox()
+        self.token_length.setRange(8, 128)
+        self.token_length.setValue(32)
+        self.token_length.setPrefix("トークン長: ")
+        id_row.addWidget(self.token_length)
+        token_btn = QPushButton("トークンを生成")
+        token_btn.setObjectName("secondary_btn")
+        token_btn.clicked.connect(self.generate_token)
+        id_row.addWidget(token_btn)
+        id_layout.addLayout(id_row)
+        self.id_output = QLineEdit()
+        self.id_output.setReadOnly(True)
+        id_layout.addWidget(self.id_output)
+        copy_id_btn = QPushButton("ID/トークンをコピー")
+        copy_id_btn.setObjectName("secondary_btn")
+        copy_id_btn.clicked.connect(lambda: QApplication.clipboard().setText(self.id_output.text()))
+        id_layout.addWidget(copy_id_btn)
+        layout.addWidget(id_group)
+
+        unit_group = QGroupBox("単位変換")
+        unit_layout = QVBoxLayout(unit_group)
+        unit_row1 = QHBoxLayout()
+        self.unit_value_input = QLineEdit()
+        self.unit_value_input.setPlaceholderText("値")
+        unit_row1.addWidget(self.unit_value_input)
+        self.unit_from_combo = QComboBox()
+        self.unit_from_combo.addItems(["m", "km", "cm", "mm", "inch", "ft", "yd", "mile"])
+        unit_row1.addWidget(self.unit_from_combo)
+        self.unit_to_combo = QComboBox()
+        self.unit_to_combo.addItems(["m", "km", "cm", "mm", "inch", "ft", "yd", "mile"])
+        unit_row1.addWidget(self.unit_to_combo)
+        unit_layout.addLayout(unit_row1)
+        unit_row2 = QHBoxLayout()
+        convert_btn = QPushButton("変換")
+        convert_btn.clicked.connect(self.convert_units)
+        unit_row2.addWidget(convert_btn)
+        swap_btn = QPushButton("入れ替え")
+        swap_btn.setObjectName("secondary_btn")
+        swap_btn.clicked.connect(self.swap_units)
+        unit_row2.addWidget(swap_btn)
+        unit_layout.addLayout(unit_row2)
+        self.unit_result = QLabel("結果: -")
+        unit_layout.addWidget(self.unit_result)
+        layout.addWidget(unit_group)
+
+        time_group = QGroupBox("タイムスタンプ変換")
+        time_layout = QVBoxLayout(time_group)
+        unix_row = QHBoxLayout()
+        self.unix_input = QLineEdit()
+        self.unix_input.setPlaceholderText("UNIXタイムスタンプ")
+        unix_row.addWidget(self.unix_input)
+        unix_to_dt_btn = QPushButton("UNIX -> 日時")
+        unix_to_dt_btn.clicked.connect(self.unix_to_datetime)
+        unix_row.addWidget(unix_to_dt_btn)
+        time_layout.addLayout(unix_row)
+        dt_row = QHBoxLayout()
+        self.datetime_input = QLineEdit()
+        self.datetime_input.setPlaceholderText("YYYY-MM-DD HH:MM:SS")
+        dt_row.addWidget(self.datetime_input)
+        dt_to_unix_btn = QPushButton("日時 -> UNIX")
+        dt_to_unix_btn.setObjectName("secondary_btn")
+        dt_to_unix_btn.clicked.connect(self.datetime_to_unix)
+        dt_row.addWidget(dt_to_unix_btn)
+        time_layout.addLayout(dt_row)
+        self.time_result = QLabel("結果: -")
+        time_layout.addWidget(self.time_result)
+        layout.addWidget(time_group)
+        layout.addStretch()
+
+    def _open_url(self, url):
+        if self.main_window:
+            self.main_window.add_new_tab(QUrl(url), "アプリ")
+
+    def start_pomodoro(self):
+        if self.remaining_seconds <= 0:
+            self.remaining_seconds = self.pomodoro_minutes.value() * 60
+            self._update_pomodoro_label()
+        self.pomodoro_timer.start(1000)
+
+    def pause_pomodoro(self):
+        self.pomodoro_timer.stop()
+
+    def reset_pomodoro(self):
+        self.pomodoro_timer.stop()
+        self.remaining_seconds = self.pomodoro_minutes.value() * 60
+        self._update_pomodoro_label()
+
+    def _on_pomodoro_tick(self):
+        if self.remaining_seconds > 0:
+            self.remaining_seconds -= 1
+            self._update_pomodoro_label()
+        else:
+            self.pomodoro_timer.stop()
+            self.pomodoro_label.setText("00:00")
+            QApplication.beep()
+            if self.main_window:
+                self.main_window.status_bar.showMessage("ポモドーロ終了", 3000)
+
+    def _update_pomodoro_label(self):
+        mins = self.remaining_seconds // 60
+        secs = self.remaining_seconds % 60
+        self.pomodoro_label.setText(f"{mins:02d}:{secs:02d}")
+
+    def evaluate_expression(self):
+        expr = self.calc_input.text().strip()
+        if not expr:
+            return
+        try:
+            result = self._safe_eval(expr)
+            self.calc_result.setText(f"結果: {result}")
+        except Exception as e:
+            self.calc_result.setText(f"エラー: {e}")
+
+    def generate_password(self):
+        alphabet = string.ascii_letters + string.digits
+        if self.password_include_symbols.isChecked():
+            alphabet += "!@#$%^&*()-_=+[]{};:,.?"
+        length = self.password_length.value()
+        password = ''.join(random.choice(alphabet) for _ in range(length))
+        self.password_output.setText(password)
+
+    def _safe_eval(self, expr):
+        operators = {
+            ast.Add: lambda a, b: a + b,
+            ast.Sub: lambda a, b: a - b,
+            ast.Mult: lambda a, b: a * b,
+            ast.Div: lambda a, b: a / b,
+            ast.Pow: lambda a, b: a ** b,
+            ast.Mod: lambda a, b: a % b,
+            ast.FloorDiv: lambda a, b: a // b,
+            ast.USub: lambda a: -a,
+            ast.UAdd: lambda a: a,
+        }
+
+        def eval_node(node):
+            if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+                return node.value
+            if isinstance(node, ast.BinOp) and type(node.op) in operators:
+                return operators[type(node.op)](eval_node(node.left), eval_node(node.right))
+            if isinstance(node, ast.UnaryOp) and type(node.op) in operators:
+                return operators[type(node.op)](eval_node(node.operand))
+            raise ValueError("無効な式です")
+
+        parsed = ast.parse(expr, mode='eval')
+        return eval_node(parsed.body)
+
+    def transform_text(self, mode):
+        text = self.text_input.toPlainText()
+        if mode == "upper":
+            self.text_output.setPlainText(text.upper())
+        elif mode == "lower":
+            self.text_output.setPlainText(text.lower())
+        elif mode == "title":
+            self.text_output.setPlainText(text.title())
+        elif mode == "b64e":
+            encoded = base64.b64encode(text.encode('utf-8')).decode('utf-8')
+            self.text_output.setPlainText(encoded)
+        elif mode == "b64d":
+            try:
+                decoded = base64.b64decode(text.encode('utf-8')).decode('utf-8')
+                self.text_output.setPlainText(decoded)
+            except Exception as e:
+                self.text_output.setPlainText(f"デコードエラー: {e}")
+        elif mode == "urle":
+            self.text_output.setPlainText(quote_plus(text))
+        elif mode == "urld":
+            self.text_output.setPlainText(unquote_plus(text))
+
+    def copy_text_output(self):
+        text = self.text_output.toPlainText()
+        QApplication.clipboard().setText(text)
+
+    def format_json(self):
+        text = self.json_editor.toPlainText().strip()
+        if not text:
+            return
+        try:
+            obj = json.loads(text)
+            self.json_editor.setPlainText(json.dumps(obj, indent=2, ensure_ascii=False))
+            self.json_status.setText("JSONを整形しました。")
+        except json.JSONDecodeError as e:
+            self.json_status.setText(f"JSONエラー: {e}")
+
+    def compact_json(self):
+        text = self.json_editor.toPlainText().strip()
+        if not text:
+            return
+        try:
+            obj = json.loads(text)
+            self.json_editor.setPlainText(json.dumps(obj, separators=(',', ':'), ensure_ascii=False))
+            self.json_status.setText("JSONを圧縮しました。")
+        except json.JSONDecodeError as e:
+            self.json_status.setText(f"JSONエラー: {e}")
+
+    def validate_json(self):
+        text = self.json_editor.toPlainText().strip()
+        if not text:
+            self.json_status.setText("JSONテキストがありません。")
+            return
+        try:
+            json.loads(text)
+            self.json_status.setText("JSONは有効です。")
+        except json.JSONDecodeError as e:
+            self.json_status.setText(f"JSONエラー: {e}")
+
+    def generate_hashes(self):
+        text = self.hash_input.toPlainText()
+        data = text.encode('utf-8')
+        self.hash_md5.setText(hashlib.md5(data).hexdigest())
+        self.hash_sha1.setText(hashlib.sha1(data).hexdigest())
+        self.hash_sha256.setText(hashlib.sha256(data).hexdigest())
+
+    def generate_uuid(self):
+        self.id_output.setText(str(uuid.uuid4()))
+
+    def generate_token(self):
+        alphabet = string.ascii_letters + string.digits
+        length = self.token_length.value()
+        token = ''.join(random.choice(alphabet) for _ in range(length))
+        self.id_output.setText(token)
+
+    def convert_units(self):
+        text = self.unit_value_input.text().strip()
+        if not text:
+            self.unit_result.setText("結果: 値を入力してください")
+            return
+        try:
+            value = float(text)
+        except ValueError:
+            self.unit_result.setText("結果: 数値が不正です")
+            return
+        factors = {
+            "m": 1.0,
+            "km": 1000.0,
+            "cm": 0.01,
+            "mm": 0.001,
+            "inch": 0.0254,
+            "ft": 0.3048,
+            "yd": 0.9144,
+            "mile": 1609.344,
+        }
+        from_unit = self.unit_from_combo.currentText()
+        to_unit = self.unit_to_combo.currentText()
+        meters = value * factors.get(from_unit, 1.0)
+        converted = meters / factors.get(to_unit, 1.0)
+        self.unit_result.setText(f"結果: {converted:.8g} {to_unit}")
+
+    def swap_units(self):
+        a = self.unit_from_combo.currentIndex()
+        b = self.unit_to_combo.currentIndex()
+        self.unit_from_combo.setCurrentIndex(b)
+        self.unit_to_combo.setCurrentIndex(a)
+
+    def unix_to_datetime(self):
+        value = self.unix_input.text().strip()
+        if not value:
+            self.time_result.setText("結果: UNIXタイムスタンプを入力してください")
+            return
+        try:
+            ts = float(value)
+            dt = datetime.fromtimestamp(ts)
+            text = dt.strftime("%Y-%m-%d %H:%M:%S")
+            self.datetime_input.setText(text)
+            self.time_result.setText(f"結果: {text}")
+        except Exception as e:
+            self.time_result.setText(f"結果: エラー ({e})")
+
+    def datetime_to_unix(self):
+        text = self.datetime_input.text().strip()
+        if not text:
+            self.time_result.setText("結果: 日時を入力してください")
+            return
+        parsed = None
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+            try:
+                parsed = datetime.strptime(text, fmt)
+                break
+            except ValueError:
+                continue
+        if parsed is None:
+            try:
+                parsed = datetime.fromisoformat(text)
+            except ValueError:
+                self.time_result.setText("結果: 日時形式が不正です")
+                return
+        unix_value = int(parsed.timestamp())
+        self.unix_input.setText(str(unix_value))
+        self.time_result.setText(f"結果: {unix_value}")
+
+# ============================================================
+# タブマネージャーダイアログ
+# ============================================================
+class TabManagerDialog(QDialog):
+    def __init__(self, main_window, parent=None):
+        super().__init__(parent)
+        self.main_window = main_window
+        self.setWindowTitle("タブマネージャー")
+        self.resize(520, 460)
+
+        layout = QVBoxLayout(self)
+        self.list_widget = QListWidget()
+        self.list_widget.itemDoubleClicked.connect(self.switch_to_selected)
+        layout.addWidget(self.list_widget)
+
+        btn_row = QHBoxLayout()
+        switch_btn = QPushButton("切り替え")
+        switch_btn.clicked.connect(self.switch_to_selected)
+        btn_row.addWidget(switch_btn)
+        close_btn = QPushButton("タブを閉じる")
+        close_btn.setObjectName("secondary_btn")
+        close_btn.clicked.connect(self.close_selected_tab)
+        btn_row.addWidget(close_btn)
+        dup_btn = QPushButton("複製")
+        dup_btn.setObjectName("secondary_btn")
+        dup_btn.clicked.connect(self.duplicate_selected_tab)
+        btn_row.addWidget(dup_btn)
+        pin_btn = QPushButton("ピン留め/解除")
+        pin_btn.setObjectName("secondary_btn")
+        pin_btn.clicked.connect(self.pin_selected_tab)
+        btn_row.addWidget(pin_btn)
+        refresh_btn = QPushButton("更新")
+        refresh_btn.setObjectName("secondary_btn")
+        refresh_btn.clicked.connect(self.populate_tabs)
+        btn_row.addWidget(refresh_btn)
+        layout.addLayout(btn_row)
+
+        self.populate_tabs()
+
+    def populate_tabs(self):
+        self.list_widget.clear()
+        for i in range(self.main_window.tabs.count()):
+            browser = self.main_window.tabs.widget(i)
+            title = self.main_window.tabs.tabText(i)
+            url = browser.url().toString() if browser else ""
+            item = QListWidgetItem(f"{i + 1}. {title}")
+            item.setData(Qt.ItemDataRole.UserRole, i)
+            item.setToolTip(url)
+            self.list_widget.addItem(item)
+        if self.main_window.tabs.currentIndex() >= 0 and self.main_window.tabs.currentIndex() < self.list_widget.count():
+            self.list_widget.setCurrentRow(self.main_window.tabs.currentIndex())
+
+    def _selected_index(self):
+        item = self.list_widget.currentItem()
+        if not item:
+            return -1
+        idx = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(idx, int):
+            return idx
+        return -1
+
+    def switch_to_selected(self):
+        idx = self._selected_index()
+        if idx >= 0:
+            self.main_window.tabs.setCurrentIndex(idx)
+            self.accept()
+
+    def close_selected_tab(self):
+        idx = self._selected_index()
+        if idx >= 0:
+            self.main_window.close_current_tab(idx)
+            self.populate_tabs()
+
+    def duplicate_selected_tab(self):
+        idx = self._selected_index()
+        if idx >= 0:
+            browser = self.main_window.tabs.widget(idx)
+            if browser:
+                self.main_window.add_new_tab(browser.url(), "複製")
+                self.populate_tabs()
+
+    def pin_selected_tab(self):
+        idx = self._selected_index()
+        if idx >= 0:
+            self.main_window.toggle_pin_tab(idx)
+            self.populate_tabs()
+
+# ============================================================
+# ページスナップショット
+# ============================================================
+class SnapshotDialog(QDialog):
+    def __init__(self, main_window, parent=None):
+        super().__init__(parent)
+        self.main_window = main_window
+        self.setWindowTitle("ページスナップショット")
+        self.resize(560, 480)
+        layout = QVBoxLayout(self)
+
+        self.list_widget = QListWidget()
+        self.list_widget.itemDoubleClicked.connect(self.open_selected_snapshot)
+        layout.addWidget(self.list_widget)
+
+        row = QHBoxLayout()
+        open_btn = QPushButton("開く")
+        open_btn.clicked.connect(self.open_selected_snapshot)
+        row.addWidget(open_btn)
+        delete_btn = QPushButton("削除")
+        delete_btn.setObjectName("secondary_btn")
+        delete_btn.clicked.connect(self.delete_selected_snapshot)
+        row.addWidget(delete_btn)
+        clear_btn = QPushButton("すべて削除")
+        clear_btn.setObjectName("danger_btn")
+        clear_btn.clicked.connect(self.clear_all_snapshots)
+        row.addWidget(clear_btn)
+        layout.addLayout(row)
+
+        self.populate()
+
+    def populate(self):
+        self.list_widget.clear()
+        for i, snap in enumerate(reversed(self.main_window.page_snapshots)):
+            title = snap.get("title", "Untitled")
+            url = snap.get("url", "")
+            ts = snap.get("timestamp", "")
+            item = QListWidgetItem(f"{ts} | {title}")
+            item.setToolTip(url)
+            original_index = len(self.main_window.page_snapshots) - 1 - i
+            item.setData(Qt.ItemDataRole.UserRole, original_index)
+            self.list_widget.addItem(item)
+
+    def open_selected_snapshot(self):
+        item = self.list_widget.currentItem()
+        if not item:
+            return
+        idx = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(idx, int):
+            return
+        snap = self.main_window.page_snapshots[idx]
+        url = snap.get("url", "")
+        if url:
+            self.main_window.add_new_tab(QUrl(url), "スナップショット")
+            self.accept()
+
+    def delete_selected_snapshot(self):
+        item = self.list_widget.currentItem()
+        if not item:
+            return
+        idx = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(idx, int) and 0 <= idx < len(self.main_window.page_snapshots):
+            del self.main_window.page_snapshots[idx]
+            self.main_window.save_snapshots()
+            self.populate()
+
+    def clear_all_snapshots(self):
+        reply = QMessageBox.question(
+            self, "スナップショット削除", "保存済みスナップショットをすべて削除しますか？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self.main_window.page_snapshots = []
+            self.main_window.save_snapshots()
+            self.populate()
+
+# ============================================================
+# ワークスペースマネージャー
+# ============================================================
+class WorkspaceManagerDialog(QDialog):
+    def __init__(self, main_window, parent=None):
+        super().__init__(parent)
+        self.main_window = main_window
+        self.setWindowTitle("ワークスペース管理")
+        self.resize(560, 480)
+
+        layout = QVBoxLayout(self)
+        self.list_widget = QListWidget()
+        self.list_widget.itemDoubleClicked.connect(self.open_selected_replace)
+        layout.addWidget(self.list_widget)
+
+        row1 = QHBoxLayout()
+        open_replace_btn = QPushButton("開く（置き換え）")
+        open_replace_btn.clicked.connect(self.open_selected_replace)
+        row1.addWidget(open_replace_btn)
+        open_append_btn = QPushButton("開く（追加）")
+        open_append_btn.setObjectName("secondary_btn")
+        open_append_btn.clicked.connect(self.open_selected_append)
+        row1.addWidget(open_append_btn)
+        refresh_btn = QPushButton("更新")
+        refresh_btn.setObjectName("secondary_btn")
+        refresh_btn.clicked.connect(self.populate)
+        row1.addWidget(refresh_btn)
+        layout.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        save_current_btn = QPushButton("現在を名前付き保存...")
+        save_current_btn.clicked.connect(self.save_current_as_workspace)
+        row2.addWidget(save_current_btn)
+        rename_btn = QPushButton("名前変更")
+        rename_btn.setObjectName("secondary_btn")
+        rename_btn.clicked.connect(self.rename_selected)
+        row2.addWidget(rename_btn)
+        delete_btn = QPushButton("削除")
+        delete_btn.setObjectName("danger_btn")
+        delete_btn.clicked.connect(self.delete_selected)
+        row2.addWidget(delete_btn)
+        layout.addLayout(row2)
+
+        self.populate()
+
+    def populate(self):
+        self.list_widget.clear()
+        names = sorted(self.main_window.workspaces.keys(), key=lambda n: n.lower())
+        for name in names:
+            urls = self.main_window.workspaces.get(name, [])
+            item = QListWidgetItem(f"{name} ({len(urls)} タブ)")
+            item.setData(Qt.ItemDataRole.UserRole, name)
+            item.setToolTip("\n".join(urls[:10]))
+            self.list_widget.addItem(item)
+
+    def _selected_name(self):
+        item = self.list_widget.currentItem()
+        if not item:
+            return ""
+        name = item.data(Qt.ItemDataRole.UserRole)
+        return name if isinstance(name, str) else ""
+
+    def open_selected_replace(self):
+        name = self._selected_name()
+        if not name:
+            return
+        self.main_window.open_workspace(name, append=False)
+        self.accept()
+
+    def open_selected_append(self):
+        name = self._selected_name()
+        if not name:
+            return
+        self.main_window.open_workspace(name, append=True)
+        self.accept()
+
+    def save_current_as_workspace(self):
+        self.main_window.save_current_as_workspace()
+        self.populate()
+
+    def rename_selected(self):
+        name = self._selected_name()
+        if not name:
+            return
+        new_name, ok = QInputDialog.getText(self, "ワークスペース名変更", "新しい名前:", text=name)
+        if not ok:
+            return
+        new_name = new_name.strip()
+        if not new_name or new_name == name:
+            return
+        if new_name in self.main_window.workspaces:
+            QMessageBox.warning(self, "重複", "そのワークスペース名は既に存在します。")
+            return
+        self.main_window.workspaces[new_name] = self.main_window.workspaces.pop(name, [])
+        self.main_window.save_workspaces()
+        self.populate()
+
+    def delete_selected(self):
+        name = self._selected_name()
+        if not name:
+            return
+        reply = QMessageBox.question(
+            self, "ワークスペース削除",
+            f"ワークスペース '{name}' を削除しますか？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self.main_window.workspaces.pop(name, None)
+            self.main_window.save_workspaces()
+            self.populate()
+
+# ============================================================
+# 設定ダイアログ
+# ============================================================
+class SettingsDialog(QDialog):
+    def __init__(self, parent=None, settings=None):
+        super().__init__(parent)
+        self.language = settings.get('language', 'ja') if settings else 'ja'
+        self.setWindowTitle(i18n_text(self.language, "settings_title", "設定"))
+        self.resize(650, 500)
+        self.settings = settings if settings else {}
+
+        self.layout = QVBoxLayout(self)
+        tab_widget = QTabWidget(self)
+        self.layout.addWidget(tab_widget)
+
+        general_tab = QWidget()
+        appearance_tab = QWidget()
+        adblock_tab_page = QWidget()
+        privacy_tab = QWidget()
+        tools_tab = QWidget()
+        about_tab_page = QWidget()
+
+        tab_widget.addTab(general_tab, i18n_text(self.language, "tab_general", "一般"))
+        tab_widget.addTab(appearance_tab, i18n_text(self.language, "tab_appearance", "表示"))
+        tab_widget.addTab(adblock_tab_page, i18n_text(self.language, "tab_adblock", "広告ブロック"))
+        tab_widget.addTab(privacy_tab, i18n_text(self.language, "tab_privacy", "プライバシー"))
+        tab_widget.addTab(tools_tab, i18n_text(self.language, "tab_tools", "ツール"))
+        tab_widget.addTab(about_tab_page, i18n_text(self.language, "tab_about", "VERXについて"))
+
+        # --- General Tab ---
+        general_layout = QFormLayout(general_tab)
+        general_layout.setContentsMargins(15, 15, 15, 15)
+        general_layout.setSpacing(12)
+        self.new_tab_url_input = QLineEdit(self.settings.get('new_tab_url', DEFAULT_URL))
+        self.new_tab_url_input.setPlaceholderText("例: https://www.google.com")
+        general_layout.addRow(i18n_text(self.language, "label_new_tab_url", "新規タブURL:"), self.new_tab_url_input)
+
+        self.search_engine_combo = QComboBox()
+        self.search_engine_combo.addItems(["Google", "DuckDuckGo", "Bing", "Yahoo"])
+        search_engine = self.settings.get('search_engine', 'Google')
+        idx = self.search_engine_combo.findText(search_engine)
+        if idx >= 0:
+            self.search_engine_combo.setCurrentIndex(idx)
+        general_layout.addRow(i18n_text(self.language, "label_search_engine", "検索エンジン:"), self.search_engine_combo)
+
+        self.language_combo = QComboBox()
+        self.language_combo.addItems(["日本語", "English"])
+        self.language_combo.setCurrentIndex(0 if self.language == "ja" else 1)
+        general_layout.addRow(i18n_text(self.language, "label_language", "表示言語:"), self.language_combo)
+        language_note = QLabel(i18n_text(self.language, "label_language_note", "※言語変更は再起動後に完全反映されます。"))
+        language_note.setStyleSheet("color: #a0a0a0; font-size: 9pt;")
+        general_layout.addRow("", language_note)
+
+        self.restore_session_checkbox = QCheckBox(i18n_text(self.language, "label_restore_session", "起動時に前回セッションを復元する"))
+        self.restore_session_checkbox.setChecked(self.settings.get('restore_session', True))
+        general_layout.addRow("", self.restore_session_checkbox)
+
+        self.show_status_bar_checkbox = QCheckBox(i18n_text(self.language, "label_show_status", "ステータスバーを表示する"))
+        self.show_status_bar_checkbox.setChecked(self.settings.get('show_status_bar', True))
+        general_layout.addRow("", self.show_status_bar_checkbox)
+
+        # --- Appearance Tab ---
+        appearance_layout = QVBoxLayout(appearance_tab)
+        appearance_layout.setContentsMargins(15, 15, 15, 15)
+        appearance_layout.setSpacing(12)
+
+        theme_group = QGroupBox(i18n_text(self.language, "label_theme_group", "テーマ"))
+        theme_layout = QVBoxLayout(theme_group)
+
+        self.theme_group = QButtonGroup()
+        self.dark_radio = QRadioButton(i18n_text(self.language, "label_dark_mode", "ダークモード"))
+        self.light_radio = QRadioButton(i18n_text(self.language, "label_light_mode", "ライトモード"))
+        self.dark_radio.setChecked(self.settings.get('theme', 'dark') == 'dark')
+        self.light_radio.setChecked(self.settings.get('theme', 'dark') == 'light')
+        self.theme_group.addButton(self.dark_radio, 0)
+        self.theme_group.addButton(self.light_radio, 1)
+        theme_layout.addWidget(self.dark_radio)
+        theme_layout.addWidget(self.light_radio)
+        self.accent_color = _normalize_hex_color(self.settings.get('accent_color', '#af52de'))
+        accent_row = QHBoxLayout()
+        self.accent_preview = QLabel("  ")
+        self.accent_preview.setFixedWidth(44)
+        self.accent_preview.setStyleSheet(f"background:{self.accent_color}; border:1px solid #666; border-radius:4px;")
+        self.accent_button = QPushButton(i18n_text(self.language, "btn_pick_accent", "アクセントカラーを選択"))
+        self.accent_button.setObjectName("secondary_btn")
+        self.accent_button.clicked.connect(self.pick_accent_color)
+        accent_row.addWidget(self.accent_preview)
+        accent_row.addWidget(self.accent_button)
+        accent_row.addStretch()
+        theme_layout.addLayout(accent_row)
+        accent_note = QLabel(i18n_text(self.language, "label_accent_note", "※アクセントカラーの変更は再起動後に完全反映されます。"))
+        accent_note.setStyleSheet("color: #a0a0a0; font-size: 9pt;")
+        theme_layout.addWidget(accent_note)
+        appearance_layout.addWidget(theme_group)
+
+        font_group = QGroupBox(i18n_text(self.language, "label_font_group", "フォントサイズ"))
+        font_layout = QFormLayout(font_group)
+        self.font_size_spin = QSpinBox()
+        self.font_size_spin.setRange(8, 24)
+        self.font_size_spin.setValue(self.settings.get('font_size', 10))
+        self.font_size_spin.setSuffix("pt")
+        font_layout.addRow(i18n_text(self.language, "label_ui_font_size", "UIフォントサイズ:"), self.font_size_spin)
+        appearance_layout.addWidget(font_group)
+
+        tab_group = QGroupBox(i18n_text(self.language, "label_tab_group", "タブ設定"))
+        tab_layout = QFormLayout(tab_group)
+        self.max_tab_width_spin = QSpinBox()
+        self.max_tab_width_spin.setRange(80, 400)
+        self.max_tab_width_spin.setValue(self.settings.get('max_tab_width', 200))
+        self.max_tab_width_spin.setSuffix("px")
+        tab_layout.addRow(i18n_text(self.language, "label_tab_width", "タブ最大幅:"), self.max_tab_width_spin)
+        self.tab_bar_position_combo = QComboBox()
+        self.tab_bar_position_combo.addItems([
+            i18n_text(self.language, "tab_pos_top", "上"),
+            i18n_text(self.language, "tab_pos_left", "左"),
+            i18n_text(self.language, "tab_pos_right", "右"),
+            i18n_text(self.language, "tab_pos_bottom", "下"),
+        ])
+        tab_pos = self.settings.get('tab_bar_position', 'top')
+        tab_pos_index = {'top': 0, 'left': 1, 'right': 2, 'bottom': 3}.get(tab_pos, 0)
+        self.tab_bar_position_combo.setCurrentIndex(tab_pos_index)
+        tab_layout.addRow(i18n_text(self.language, "label_tab_position", "タブバー位置:"), self.tab_bar_position_combo)
+        appearance_layout.addWidget(tab_group)
+        appearance_layout.addStretch()
+
+        # --- Ad Blocker Tab ---
+        adblock_page_layout = QVBoxLayout(adblock_tab_page)
+        adblock_page_layout.setContentsMargins(0, 0, 0, 0)
+        adblock_scroll = QScrollArea()
+        adblock_scroll.setWidgetResizable(True)
+        adblock_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        adblock_page_layout.addWidget(adblock_scroll)
+
+        adblock_content = QWidget()
+        adblock_scroll.setWidget(adblock_content)
+        adblock_layout = QVBoxLayout(adblock_content)
+        adblock_layout.setContentsMargins(15, 15, 15, 15)
+
+        self.adblock_enabled_checkbox = QCheckBox("広告ブロッカーを有効化")
+        self.adblock_enabled_checkbox.setChecked(self.settings.get('adblock_enabled', True))
+        adblock_layout.addWidget(self.adblock_enabled_checkbox)
+
+        list_group = QGroupBox("ブロックリストURL（1行に1つ）")
+        list_layout = QVBoxLayout(list_group)
+        self.blocklist_editor = QTextEdit()
+        self.blocklist_editor.setPlainText("\n".join(self.settings.get('adblock_lists', [])))
+        list_layout.addWidget(self.blocklist_editor)
+        adblock_layout.addWidget(list_group)
+
+        # --- Privacy Tab ---
+        privacy_layout = QVBoxLayout(privacy_tab)
+        privacy_layout.setContentsMargins(15, 15, 15, 15)
+        privacy_layout.setSpacing(12)
+
+        self.do_not_track_checkbox = QCheckBox("'Do Not Track' ヘッダーを送信")
+        self.do_not_track_checkbox.setChecked(self.settings.get('do_not_track', False))
+        privacy_layout.addWidget(self.do_not_track_checkbox)
+
+        self.javascript_enabled_checkbox = QCheckBox("JavaScriptを有効化")
+        self.javascript_enabled_checkbox.setChecked(self.settings.get('javascript_enabled', True))
+        privacy_layout.addWidget(self.javascript_enabled_checkbox)
+
+        clear_group = QGroupBox("閲覧データの削除")
+        clear_layout = QVBoxLayout(clear_group)
+        clear_cookies_btn = QPushButton("Cookieを削除")
+        clear_cookies_btn.setObjectName("secondary_btn")
+        clear_cookies_btn.clicked.connect(self.clear_cookies)
+        clear_layout.addWidget(clear_cookies_btn)
+        privacy_layout.addWidget(clear_group)
+        privacy_layout.addStretch()
+
+        # --- Tools Tab ---
+        tools_layout = QVBoxLayout(tools_tab)
+        tools_layout.setContentsMargins(15, 15, 15, 15)
+        tools_layout.setSpacing(10)
+        tool_flags = self.settings.get('tool_feature_flags', {})
+
+        self.tools_hub_checkbox = QCheckBox("Tools Hubを有効化")
+        self.tools_hub_checkbox.setChecked(tool_flags.get('tools_hub', True))
+        tools_layout.addWidget(self.tools_hub_checkbox)
+
+        self.tab_manager_checkbox = QCheckBox("タブマネージャーを有効化")
+        self.tab_manager_checkbox.setChecked(tool_flags.get('tab_manager', True))
+        tools_layout.addWidget(self.tab_manager_checkbox)
+
+        self.reader_mode_checkbox = QCheckBox("リーダーモードを有効化")
+        self.reader_mode_checkbox.setChecked(tool_flags.get('reader_mode', True))
+        tools_layout.addWidget(self.reader_mode_checkbox)
+
+        self.snapshots_checkbox = QCheckBox("スナップショットを有効化")
+        self.snapshots_checkbox.setChecked(tool_flags.get('snapshots', True))
+        tools_layout.addWidget(self.snapshots_checkbox)
+
+        self.workspace_tools_checkbox = QCheckBox("ワークスペース機能を有効化")
+        self.workspace_tools_checkbox.setChecked(tool_flags.get('workspace_tools', True))
+        tools_layout.addWidget(self.workspace_tools_checkbox)
+
+        self.page_export_checkbox = QCheckBox("ページ出力機能を有効化（スクリーンショット / HTML / PDF / ソース）")
+        self.page_export_checkbox.setChecked(tool_flags.get('page_export', True))
+        tools_layout.addWidget(self.page_export_checkbox)
+
+        self.dev_tools_checkbox = QCheckBox("開発者ツールを有効化")
+        self.dev_tools_checkbox.setChecked(tool_flags.get('dev_tools', True))
+        tools_layout.addWidget(self.dev_tools_checkbox)
+
+        self.translate_checkbox = QCheckBox("翻訳機能を有効化")
+        self.translate_checkbox.setChecked(tool_flags.get('translate', True))
+        tools_layout.addWidget(self.translate_checkbox)
+
+        self.bulk_tab_tools_checkbox = QCheckBox("一括タブ機能を有効化（自動更新 / 全再読み込み / 全ミュート）")
+        self.bulk_tab_tools_checkbox.setChecked(tool_flags.get('bulk_tab_tools', True))
+        tools_layout.addWidget(self.bulk_tab_tools_checkbox)
+
+        self.url_commands_checkbox = QCheckBox("URLコマンドを有効化（:command）")
+        self.url_commands_checkbox.setChecked(tool_flags.get('url_commands', True))
+        tools_layout.addWidget(self.url_commands_checkbox)
+        tools_layout.addStretch()
+
+        # --- About Tab ---
+        about_page_layout = QVBoxLayout(about_tab_page)
+        about_page_layout.setContentsMargins(0, 0, 0, 0)
+        about_scroll = QScrollArea()
+        about_scroll.setWidgetResizable(True)
+        about_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        about_page_layout.addWidget(about_scroll)
+        about_content = AboutTab()
+        about_scroll.setWidget(about_content)
+
+        self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, self)
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        self.layout.addWidget(self.buttons)
+
+    def clear_cookies(self):
+        profile = QWebEngineProfile.defaultProfile()
+        profile.cookieStore().deleteAllCookies()
+        QMessageBox.information(
+            self,
+            i18n_text(self.language, "msg_cookie_deleted_title", "Cookie削除"),
+            i18n_text(self.language, "msg_cookie_deleted_body", "すべてのCookieを削除しました。"),
+        )
+
+    def pick_accent_color(self):
+        color = QColorDialog.getColor(
+            QColor(self.accent_color),
+            self,
+            i18n_text(self.language, "dialog_pick_accent", "アクセントカラーを選択"),
+        )
+        if color.isValid():
+            self.accent_color = color.name()
+            self.accent_preview.setStyleSheet(f"background:{self.accent_color}; border:1px solid #666; border-radius:4px;")
+
+    def get_settings(self):
+        blocklists = [line.strip() for line in self.blocklist_editor.toPlainText().splitlines() if line.strip()]
+        theme = 'dark' if self.dark_radio.isChecked() else 'light'
+        return {
+            'new_tab_url': self.new_tab_url_input.text().strip(),
+            'adblock_enabled': self.adblock_enabled_checkbox.isChecked(),
+            'adblock_lists': blocklists,
+            'theme': theme,
+            'accent_color': self.accent_color,
+            'font_size': self.font_size_spin.value(),
+            'max_tab_width': self.max_tab_width_spin.value(),
+            'tab_bar_position': {0: 'top', 1: 'left', 2: 'right', 3: 'bottom'}.get(self.tab_bar_position_combo.currentIndex(), 'top'),
+            'language': 'ja' if self.language_combo.currentIndex() == 0 else 'en',
+            'search_engine': self.search_engine_combo.currentText(),
+            'restore_session': self.restore_session_checkbox.isChecked(),
+            'show_status_bar': self.show_status_bar_checkbox.isChecked(),
+            'do_not_track': self.do_not_track_checkbox.isChecked(),
+            'javascript_enabled': self.javascript_enabled_checkbox.isChecked(),
+            'tool_feature_flags': {
+                'tools_hub': self.tools_hub_checkbox.isChecked(),
+                'tab_manager': self.tab_manager_checkbox.isChecked(),
+                'reader_mode': self.reader_mode_checkbox.isChecked(),
+                'snapshots': self.snapshots_checkbox.isChecked(),
+                'workspace_tools': self.workspace_tools_checkbox.isChecked(),
+                'page_export': self.page_export_checkbox.isChecked(),
+                'dev_tools': self.dev_tools_checkbox.isChecked(),
+                'translate': self.translate_checkbox.isChecked(),
+                'bulk_tab_tools': self.bulk_tab_tools_checkbox.isChecked(),
+                'url_commands': self.url_commands_checkbox.isChecked(),
+            },
+        }
+
+# ============================================================
+# 初回起動ウィザード
+# ============================================================
+class OnboardingWizardDialog(QDialog):
+    def __init__(self, parent=None, settings=None):
+        super().__init__(parent)
+        self.settings = settings if settings else {}
+        self.language = self.settings.get('language', 'ja')
+        self.setWindowTitle(i18n_text(self.language, "onb_title", "VERXへようこそ"))
+        self.resize(700, 480)
+
+        layout = QVBoxLayout(self)
+
+        title = QLabel(i18n_text(self.language, "onb_headline", "VERXにようこそ！"))
+        title.setStyleSheet("font-size: 24px; font-weight: bold;")
+        layout.addWidget(title)
+
+        subtitle = QLabel(i18n_text(self.language, "onb_subtitle", "初回設定をガイドします。下の「次へ」「戻る」で進んでください。"))
+        subtitle.setStyleSheet("color: #a0a0a0;")
+        layout.addWidget(subtitle)
+
+        self.stack = QStackedWidget()
+        layout.addWidget(self.stack, 1)
+
+        self._build_page_welcome()
+        self._build_page_basic()
+        self._build_page_privacy_tools()
+        self._build_page_done()
+
+        nav = QHBoxLayout()
+        nav.addStretch()
+        self.later_btn = QPushButton(i18n_text(self.language, "onb_btn_later", "後で"))
+        self.later_btn.setObjectName("secondary_btn")
+        self.back_btn = QPushButton(i18n_text(self.language, "onb_btn_back", "戻る"))
+        self.back_btn.setObjectName("secondary_btn")
+        self.next_btn = QPushButton(i18n_text(self.language, "onb_btn_next", "次へ"))
+        self.finish_btn = QPushButton(i18n_text(self.language, "onb_btn_finish", "完了"))
+        self.finish_btn.setVisible(False)
+        nav.addWidget(self.later_btn)
+        nav.addWidget(self.back_btn)
+        nav.addWidget(self.next_btn)
+        nav.addWidget(self.finish_btn)
+        layout.addLayout(nav)
+
+        self.later_btn.clicked.connect(self.reject)
+        self.back_btn.clicked.connect(self.go_back)
+        self.next_btn.clicked.connect(self.go_next)
+        self.finish_btn.clicked.connect(self.accept)
+        self.update_nav()
+
+    def _build_page_welcome(self):
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.setContentsMargins(18, 18, 18, 18)
+        v.setSpacing(14)
+        h = QLabel(i18n_text(self.language, "onb_intro", "このウィザードで、よく使う設定をまとめて決められます。"))
+        h.setWordWrap(True)
+        h.setStyleSheet("font-size: 14px;")
+        v.addWidget(h)
+        tips = QLabel(
+            "・ホームURL\n"
+            "・検索エンジン\n"
+            "・外観テーマ\n"
+            "・プライバシー設定\n"
+            "・主要ツールの有効/無効\n"
+        )
+        tips.setWordWrap(True)
+        tips.setStyleSheet("line-height: 1.7;")
+        v.addWidget(tips)
+        v.addStretch()
+        self.stack.addWidget(page)
+
+    def _build_page_basic(self):
+        page = QWidget()
+        form = QFormLayout(page)
+        form.setContentsMargins(18, 18, 18, 18)
+        form.setSpacing(12)
+
+        self.new_tab_url_input = QLineEdit(self.settings.get('new_tab_url', DEFAULT_URL))
+        self.new_tab_url_input.setPlaceholderText("例: https://www.google.com")
+        form.addRow(i18n_text(self.language, "label_new_tab_url", "新規タブURL:"), self.new_tab_url_input)
+
+        self.search_engine_combo = QComboBox()
+        self.search_engine_combo.addItems(["Google", "DuckDuckGo", "Bing", "Yahoo"])
+        search_engine = self.settings.get('search_engine', 'Google')
+        idx = self.search_engine_combo.findText(search_engine)
+        if idx >= 0:
+            self.search_engine_combo.setCurrentIndex(idx)
+        form.addRow(i18n_text(self.language, "label_search_engine", "検索エンジン:"), self.search_engine_combo)
+
+        self.language_combo = QComboBox()
+        self.language_combo.addItems(["日本語", "English"])
+        self.language_combo.setCurrentIndex(0 if self.language == "ja" else 1)
+        form.addRow(i18n_text(self.language, "label_language", "表示言語:"), self.language_combo)
+
+        self.theme_combo = QComboBox()
+        self.theme_combo.addItems([
+            i18n_text(self.language, "label_dark_mode", "ダークモード"),
+            i18n_text(self.language, "label_light_mode", "ライトモード"),
+        ])
+        self.theme_combo.setCurrentIndex(0 if self.settings.get('theme', 'dark') == 'dark' else 1)
+        form.addRow(i18n_text(self.language, "label_theme_group", "テーマ"), self.theme_combo)
+
+        self.restore_session_checkbox = QCheckBox(i18n_text(self.language, "label_restore_session", "起動時に前回セッションを復元する"))
+        self.restore_session_checkbox.setChecked(self.settings.get('restore_session', True))
+        form.addRow("", self.restore_session_checkbox)
+
+        self.show_status_bar_checkbox = QCheckBox(i18n_text(self.language, "label_show_status", "ステータスバーを表示する"))
+        self.show_status_bar_checkbox.setChecked(self.settings.get('show_status_bar', True))
+        form.addRow("", self.show_status_bar_checkbox)
+
+        self.stack.addWidget(page)
+
+    def _build_page_privacy_tools(self):
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.setContentsMargins(18, 18, 18, 18)
+        v.setSpacing(12)
+
+        privacy_group = QGroupBox(i18n_text(self.language, "tab_privacy", "プライバシー"))
+        privacy_layout = QVBoxLayout(privacy_group)
+        self.do_not_track_checkbox = QCheckBox("'Do Not Track' ヘッダーを送信")
+        self.do_not_track_checkbox.setChecked(self.settings.get('do_not_track', False))
+        self.javascript_enabled_checkbox = QCheckBox("JavaScriptを有効化")
+        self.javascript_enabled_checkbox.setChecked(self.settings.get('javascript_enabled', True))
+        privacy_layout.addWidget(self.do_not_track_checkbox)
+        privacy_layout.addWidget(self.javascript_enabled_checkbox)
+        v.addWidget(privacy_group)
+
+        tools_group = QGroupBox(i18n_text(self.language, "tab_tools", "ツール"))
+        tools_layout = QVBoxLayout(tools_group)
+        tool_flags = self.settings.get('tool_feature_flags', {})
+        self.tools_hub_checkbox = QCheckBox("Tools Hubを有効化")
+        self.tools_hub_checkbox.setChecked(tool_flags.get('tools_hub', True))
+        self.workspace_tools_checkbox = QCheckBox("ワークスペース機能を有効化")
+        self.workspace_tools_checkbox.setChecked(tool_flags.get('workspace_tools', True))
+        self.url_commands_checkbox = QCheckBox("URLコマンドを有効化（:command）")
+        self.url_commands_checkbox.setChecked(tool_flags.get('url_commands', True))
+        tools_layout.addWidget(self.tools_hub_checkbox)
+        tools_layout.addWidget(self.workspace_tools_checkbox)
+        tools_layout.addWidget(self.url_commands_checkbox)
+        v.addWidget(tools_group)
+        v.addStretch()
+
+        self.stack.addWidget(page)
+
+    def _build_page_done(self):
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.setContentsMargins(18, 18, 18, 18)
+        v.setSpacing(12)
+        msg = QLabel(i18n_text(self.language, "onb_done", "これで初期設定は完了です。"))
+        msg.setStyleSheet("font-size: 18px; font-weight: bold;")
+        msg2 = QLabel(i18n_text(self.language, "onb_done_sub", "「完了」を押すと設定が保存されます。後からでも設定画面で変更できます。"))
+        msg2.setWordWrap(True)
+        msg2.setStyleSheet("color: #a0a0a0;")
+        v.addWidget(msg)
+        v.addWidget(msg2)
+        v.addStretch()
+        self.stack.addWidget(page)
+
+    def go_back(self):
+        i = self.stack.currentIndex()
+        if i > 0:
+            self.stack.setCurrentIndex(i - 1)
+        self.update_nav()
+
+    def go_next(self):
+        i = self.stack.currentIndex()
+        if i < self.stack.count() - 1:
+            self.stack.setCurrentIndex(i + 1)
+        self.update_nav()
+
+    def update_nav(self):
+        i = self.stack.currentIndex()
+        last = self.stack.count() - 1
+        self.back_btn.setEnabled(i > 0)
+        self.next_btn.setVisible(i < last)
+        self.finish_btn.setVisible(i == last)
+
+    def get_settings(self):
+        out = dict(self.settings)
+        out['new_tab_url'] = self.new_tab_url_input.text().strip() or DEFAULT_URL
+        out['search_engine'] = self.search_engine_combo.currentText()
+        out['language'] = 'ja' if self.language_combo.currentIndex() == 0 else 'en'
+        out['theme'] = 'dark' if self.theme_combo.currentIndex() == 0 else 'light'
+        out['restore_session'] = self.restore_session_checkbox.isChecked()
+        out['show_status_bar'] = self.show_status_bar_checkbox.isChecked()
+        out['do_not_track'] = self.do_not_track_checkbox.isChecked()
+        out['javascript_enabled'] = self.javascript_enabled_checkbox.isChecked()
+
+        tool_flags = DEFAULT_TOOL_FEATURE_FLAGS.copy()
+        existing_flags = self.settings.get('tool_feature_flags', {})
+        if isinstance(existing_flags, dict):
+            for key in tool_flags.keys():
+                if key in existing_flags:
+                    tool_flags[key] = bool(existing_flags.get(key))
+        tool_flags['tools_hub'] = self.tools_hub_checkbox.isChecked()
+        tool_flags['workspace_tools'] = self.workspace_tools_checkbox.isChecked()
+        tool_flags['url_commands'] = self.url_commands_checkbox.isChecked()
+        out['tool_feature_flags'] = tool_flags
+        return out
+
+# ============================================================
+# 履歴ダイアログ
+# ============================================================
+class HistoryDialog(QDialog):
+    history_selected = Signal(QUrl)
+
+    def __init__(self, history_data, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("履歴")
+        self.resize(800, 600)
+        self.history_data = sorted(history_data, key=lambda item: item['timestamp'], reverse=True)
+
+        layout = QVBoxLayout(self)
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("履歴を検索...")
+        self.search_input.textChanged.connect(self.search_history)
+        layout.addWidget(self.search_input)
+
+        self.table = QTableWidget()
+        self.table.setColumnCount(3)
+        self.table.setHorizontalHeaderLabels(["タイトル", "URL", "日時"])
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.verticalHeader().setVisible(False)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.itemDoubleClicked.connect(self.on_item_double_clicked)
+        layout.addWidget(self.table)
+
+        self.populate_history(self.history_data)
+
+    def populate_history(self, data):
+        self.table.setRowCount(0)
+        for item in data:
+            row_position = self.table.rowCount()
+            self.table.insertRow(row_position)
+            title_item = QTableWidgetItem(item.get("title", ""))
+            url_item = QTableWidgetItem(item.get("url", ""))
+            try:
+                timestamp = datetime.fromisoformat(item.get("timestamp", "")).strftime('%Y-%m-%d %H:%M:%S')
+            except (ValueError, TypeError):
+                timestamp = ""
+            date_item = QTableWidgetItem(timestamp)
+            self.table.setItem(row_position, 0, title_item)
+            self.table.setItem(row_position, 1, url_item)
+            self.table.setItem(row_position, 2, date_item)
+            url_item.setData(Qt.ItemDataRole.UserRole, item.get("url", ""))
+
+    def search_history(self, query):
+        if not query:
+            filtered_data = self.history_data
+        else:
+            query = query.lower()
+            filtered_data = [
+                item for item in self.history_data
+                if query in item.get("title", "").lower() or query in item.get("url", "").lower()
+            ]
+        self.populate_history(filtered_data)
+
+    def on_item_double_clicked(self, item):
+        url = self.table.item(item.row(), 1).data(Qt.ItemDataRole.UserRole)
+        if url:
+            self.history_selected.emit(QUrl(url))
+            self.accept()
+
+# ============================================================
+# WebEngineView (カスタム)
+# ============================================================
+class WebEngineView(QWebEngineView):
+    loadFinishedSignal = Signal(dict)
+    download_item_created = Signal(object, str)
+
+    def __init__(self, is_private=False, download_panel=None, parent=None):
+        super().__init__(parent)
+        self.is_private = is_private
+        self.download_panel = download_panel
+        self.auto_refresh_timer = QTimer(self)
+        self.auto_refresh_timer.timeout.connect(self.reload)
+
+        if is_private:
+            private_profile = QWebEngineProfile(self)
+            private_profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.NoCache)
+            private_profile.setPersistentCookiesPolicy(QWebEngineProfile.PersistentCookiesPolicy.NoPersistentCookies)
+            page = QWebEnginePage(private_profile, self)
+            self.setPage(page)
+            private_profile.downloadRequested.connect(self.handle_download)
+        else:
+            self.page().profile().downloadRequested.connect(self.handle_download)
+
+        self.loadFinished.connect(self.on_load_finished)
+
+    def on_load_finished(self, ok):
+        if ok:
+            self.loadFinishedSignal.emit({
+                "url": self.url().toString(),
+                "title": self.page().title()
+            })
+
+    def handle_download(self, download_item):
+        filename = download_item.downloadFileName()
+        suggested_path = os.path.join(
+            QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation),
+            filename
+        )
+        save_path, _ = QFileDialog.getSaveFileName(
+            self, "Save File", suggested_path, "All Files (*)"
+        )
+        if save_path:
+            download_item.setDownloadDirectory(os.path.dirname(save_path))
+            download_item.setDownloadFileName(os.path.basename(save_path))
+            download_item.accept()
+
+            if self.download_panel:
+                dl_widget = self.download_panel.add_download(os.path.basename(save_path))
+                download_item.downloadProgress.connect(dl_widget.update_progress)
+                download_item.finished.connect(lambda: dl_widget.mark_finished(save_path))
+        else:
+            download_item.cancel()
+
+    def set_auto_refresh(self, seconds):
+        self.auto_refresh_timer.stop()
+        if seconds > 0:
+            self.auto_refresh_timer.start(seconds * 1000)
+
+    def get_auto_refresh_interval(self):
+        if self.auto_refresh_timer.isActive():
+            return self.auto_refresh_timer.interval() // 1000
+        return 0
+
+# ============================================================
+# ページ内検索ウィジェット
+# ============================================================
+class FindWidget(QWidget):
+    find_text_changed = Signal(str)
+    find_next = Signal()
+    find_previous = Signal()
+    closed = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("FindWidget")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(5, 5, 5, 5)
+        self.find_input = QLineEdit(self)
+        self.find_input.setPlaceholderText("ページ内を検索...")
+        self.find_input.textChanged.connect(self.find_text_changed.emit)
+        self.find_input.returnPressed.connect(self.find_next.emit)
+
+        self.match_label = QLabel("")
+        self.match_label.setStyleSheet("color: #a0a0a0; font-size: 9pt;")
+
+        prev_btn = QPushButton(qta.icon('fa5s.arrow-up'), "", self)
+        prev_btn.setFixedWidth(36)
+        prev_btn.clicked.connect(self.find_previous.emit)
+        next_btn = QPushButton(qta.icon('fa5s.arrow-down'), "", self)
+        next_btn.setFixedWidth(36)
+        next_btn.clicked.connect(self.find_next.emit)
+        close_btn = QPushButton(qta.icon('fa5s.times'), "", self)
+        close_btn.setFixedWidth(36)
+        close_btn.setObjectName("secondary_btn")
+        close_btn.clicked.connect(self.closed.emit)
+
+        layout.addWidget(self.find_input)
+        layout.addWidget(self.match_label)
+        layout.addWidget(prev_btn)
+        layout.addWidget(next_btn)
+        layout.addWidget(close_btn)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self.closed.emit()
+        else:
+            super().keyPressEvent(event)
+
+# ============================================================
+# サイドパネル
+# ============================================================
+class SidePanel(QWidget):
+    def __init__(self, main_window=None, parent=None):
+        super().__init__(parent)
+        self.main_window = main_window
+        self.setObjectName("SidePanel")
+        self.setMinimumWidth(250)
+        self.setMaximumWidth(400)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        # Tab switcher for side panel
+        self.panel_tabs = QTabWidget()
+        self.panel_tabs.setTabPosition(QTabWidget.TabPosition.North)
+
+        self.notes_panel = NotesPanel()
+        self.download_panel = DownloadManagerPanel()
+        self.tools_panel = None
+        self.tools_placeholder = QWidget()
+
+        self.panel_tabs.addTab(self.notes_panel, qta.icon('fa5s.sticky-note'), "メモ")
+        self.panel_tabs.addTab(self.download_panel, qta.icon('fa5s.download'), "ダウンロード")
+        self.panel_tabs.addTab(self.tools_placeholder, qta.icon('fa5s.toolbox'), "Tools Hub")
+        self.tools_tab_index = self.panel_tabs.indexOf(self.tools_placeholder)
+
+        layout.addWidget(self.panel_tabs)
+
+    def ensure_tools_panel(self):
+        if self.tools_panel is not None:
+            return self.tools_panel
+        current_index = self.panel_tabs.currentIndex()
+        self.tools_panel = ToolsHubPanel(main_window=self.main_window)
+        self.panel_tabs.removeTab(self.tools_tab_index)
+        self.panel_tabs.insertTab(self.tools_tab_index, self.tools_panel, qta.icon('fa5s.toolbox'), "Tools Hub")
+        if current_index == self.tools_tab_index:
+            self.panel_tabs.setCurrentWidget(self.tools_panel)
+        return self.tools_panel
+
+# ============================================================
+# メインウィンドウ
+# ============================================================
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+
+        # --- データ初期化 ---
+        self.bookmarks = []
+        self.history = []
+        self.new_tab_url = DEFAULT_URL
+        self.adblock_enabled = False
+        self.adblock_lists = []
+        self.theme = "dark"
+        self.accent_color = "#af52de"
+        self.language = "ja"
+        self.font_size = 10
+        self.max_tab_width = 200
+        self.tab_bar_position = "top"
+        self.search_engine = "Google"
+        self.restore_session_on_start = True
+        self.show_status_bar_setting = True
+        self.do_not_track = False
+        self.javascript_enabled = True
+        self.onboarding_completed = False
+        self.pinned_tabs = set()
+        self.closed_tabs = []  # (url, title) スタック
+        self.reader_mode_tabs = set()
+        self.page_snapshots = []
+        self.workspaces = {}
+        self.tool_feature_flags = DEFAULT_TOOL_FEATURE_FLAGS.copy()
+
+        self.ad_blocker = AdBlocker(self)
+        patch_dialog_i18n()
+        app = QApplication.instance()
+        if app:
+            app.setProperty("verx_lang", self.language)
+            app.installEventFilter(self)
+
+        self.load_settings()
+        self.load_bookmarks()
+        self.load_history()
+        self.load_snapshots()
+        self.load_workspaces()
+
+        # --- ウィンドウ設定 ---
+        self.setWindowTitle("VERX")
+        self.setWindowIcon(qta.icon('fa5s.globe-americas'))
+        self.resize(1280, 800)
+
+        # --- メインウィジェットとレイアウト ---
+        central_widget = QWidget()
+        self.main_layout = QVBoxLayout(central_widget)
+        self.main_layout.setContentsMargins(0, 0, 0, 0)
+        self.main_layout.setSpacing(0)
+        self.setCentralWidget(central_widget)
+
+        # --- サイドパネル ---
+        self.side_panel = SidePanel(main_window=self)
+        self.side_panel_visible = False
+
+        # メインコンテンツとサイドパネルのスプリッター
+        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.main_layout.addWidget(self.splitter)
+
+        # コンテンツエリア（タブ + 検索バー）
+        self.content_area = QWidget()
+        content_layout = QVBoxLayout(self.content_area)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(0)
+
+        # --- メニューバー ---
+        self.setup_main_menu()
+
+        # --- ツールバー ---
+        self.setup_toolbar()
+        self.apply_localization_ui()
+
+        # --- タブウィジェット ---
+        self.tabs = QTabWidget()
+        self.tabs.setTabsClosable(True)
+        self.tabs.tabCloseRequested.connect(self.close_current_tab)
+        self.tabs.currentChanged.connect(self.current_tab_changed)
+        self.tabs.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tabs.customContextMenuRequested.connect(self.show_tab_context_menu)
+        self.apply_tab_bar_position()
+        content_layout.addWidget(self.tabs)
+
+        # --- 検索ウィジェット ---
+        self.find_widget = FindWidget(self)
+        content_layout.addWidget(self.find_widget)
+        self.find_widget.closed.connect(self.hide_find_widget)
+        self.find_widget.find_text_changed.connect(self.find_text)
+        self.find_widget.find_next.connect(self.find_next)
+        self.find_widget.find_previous.connect(self.find_previous)
+        self.find_widget.hide()
+
+        self.splitter.addWidget(self.content_area)
+        self.splitter.addWidget(self.side_panel)
+        self.side_panel.hide()
+
+        # --- ステータスバー ---
+        self.status_bar = QStatusBar()
+        self.setStatusBar(self.status_bar)
+        self._status_show_message_orig = self.status_bar.showMessage
+        self.status_bar.showMessage = lambda msg="", timeout=0: self._status_show_message_orig(
+            localize_text_value(str(msg), self.language), timeout
+        )
+
+        self.status_url_label = QLabel("")
+        self.status_url_label.setStyleSheet("color: #a0a0a0; font-size: 9pt;")
+        self.status_url_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.status_url_label.setMinimumWidth(0)
+        self.status_url_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.status_bar.addWidget(self.status_url_label, 1)
+
+        self.zoom_label = QLabel("100%")
+        self.zoom_label.setStyleSheet("color: #a0a0a0; font-size: 9pt;")
+        self.status_bar.addPermanentWidget(self.zoom_label)
+
+        self.load_indicator = QLabel("")
+        self.load_indicator.setStyleSheet(f"color: {self.accent_color}; font-size: 9pt;")
+        self.status_bar.addPermanentWidget(self.load_indicator)
+
+        if not self.show_status_bar_setting:
+            self.status_bar.hide()
+        self.apply_theme()
+        self.apply_localization_ui()
+
+        # --- Developer Tools ---
+        self.dev_tools_view = None
+
+        # セッション復元 or 新規タブ
+        if self.restore_session_on_start:
+            self.restore_session()
+        else:
+            self.add_new_tab(QUrl(self.new_tab_url), "ホーム")
+
+        # ショートカット設定
+        self.setup_shortcuts()
+        self.apply_tool_settings_ui()
+        if not self.onboarding_completed:
+            QTimer.singleShot(0, self.show_welcome_and_initial_settings)
+
+    # ============================================================
+    # セットアップ
+    # ============================================================
+    def setup_shortcuts(self):
+        def make_action(shortcut, fn):
+            a = QAction(self)
+            a.setShortcut(shortcut)
+            a.triggered.connect(fn)
+            self.addAction(a)
+
+        make_action("Ctrl+T", lambda: self.add_new_tab())
+        make_action("Ctrl+W", self.close_tab_shortcut)
+        make_action("Ctrl+Shift+T", self.reopen_closed_tab)
+        make_action("Ctrl+Tab", self.next_tab)
+        make_action("Ctrl+Shift+Tab", self.prev_tab)
+        make_action("Alt+Left", self.navigate_back)
+        make_action("Alt+Right", self.navigate_forward)
+        make_action("F5", self.reload_page)
+        make_action("Ctrl+R", self.reload_page)
+        make_action("Ctrl+Shift+R", self.hard_reload)
+        make_action("Ctrl+L", self.focus_url_bar)
+        make_action("Ctrl+F", self.show_find_widget)
+        make_action(QKeySequence.ZoomIn, self.zoom_in)
+        make_action(QKeySequence.ZoomOut, self.zoom_out)
+        make_action("Ctrl+0", self.reset_zoom)
+        make_action("F11", self.toggle_fullscreen)
+        make_action("F12", self.open_dev_tools)
+        make_action("Ctrl+U", self.view_page_source)
+        make_action("Ctrl+Shift+N", self.add_private_tab)
+        make_action("Ctrl+D", self.add_bookmark)
+        make_action("Ctrl+H", self.show_history_dialog)
+        make_action("Ctrl+Shift+S", self.toggle_side_panel)
+        make_action("Ctrl+Shift+P", self.take_screenshot)
+        make_action("Ctrl+Shift+K", self.pin_current_tab)
+        make_action("Ctrl+J", self.toggle_downloads_panel)
+        make_action("Ctrl+Shift+Y", self.open_tools_panel)
+        make_action("Ctrl+Shift+M", self.toggle_reader_mode)
+        make_action("Ctrl+Shift+C", self.copy_page_markdown_link)
+        make_action("Ctrl+Shift+B", self.capture_page_snapshot)
+        make_action("Ctrl+Shift+L", self.show_tab_manager_dialog)
+        make_action("Ctrl+Alt+W", self.show_workspace_manager_dialog)
+        make_action("Ctrl+Alt+S", self.save_current_as_workspace)
+        make_action("Ctrl+Alt+R", self.reload_all_tabs)
+        make_action("Ctrl+Alt+M", self.mute_all_tabs)
+        make_action("Ctrl+Alt+U", self.unmute_all_tabs)
+        make_action("Ctrl+Shift+E", self.open_dashboard_tab)
+
+    def setup_main_menu(self):
+        self.main_menu = QMenu(self)
+
+        # Bookmarks Menu
+        self.bookmarks_menu = self.main_menu.addMenu("ブックマーク")
+        self.bookmarks_menu.setIcon(qta.icon('fa5s.star'))
+        self.bookmarks_menu.aboutToShow.connect(self.build_bookmarks_menu)
+        self.bookmarks_menu.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.bookmarks_menu.customContextMenuRequested.connect(self.show_bookmark_context_menu)
+
+        # History Menu
+        self.history_menu = self.main_menu.addMenu("履歴")
+        self.history_menu.setIcon(qta.icon('fa5s.history'))
+        self.history_menu.aboutToShow.connect(self.build_history_menu)
+
+        # Workspace Menu
+        self.workspace_menu = self.main_menu.addMenu("ワークスペース")
+        self.workspace_menu.setIcon(qta.icon('fa5s.layer-group'))
+        self.workspace_menu.aboutToShow.connect(self.build_workspace_menu)
+
+        # Tools Menu
+        tools_menu = self.main_menu.addMenu("ツール")
+        tools_menu.setIcon(qta.icon('fa5s.tools'))
+
+        find_action = QAction(qta.icon('fa5s.search'), "ページ内検索...", self)
+        find_action.triggered.connect(self.show_find_widget)
+        tools_menu.addAction(find_action)
+
+        dev_tools_action = QAction(qta.icon('fa5s.code'), "開発者ツール", self)
+        dev_tools_action.triggered.connect(self.open_dev_tools)
+        tools_menu.addAction(dev_tools_action)
+
+        tools_menu.addSeparator()
+
+        screenshot_action = QAction(qta.icon('fa5s.camera'), "スクリーンショット", self)
+        screenshot_action.triggered.connect(self.take_screenshot)
+        tools_menu.addAction(screenshot_action)
+
+        view_source_action = QAction(qta.icon('fa5s.file-code'), "ページソース表示", self)
+        view_source_action.triggered.connect(self.view_page_source)
+        tools_menu.addAction(view_source_action)
+
+        translate_action = QAction(qta.icon('fa5s.language'), "ページ翻訳", self)
+        translate_action.triggered.connect(self.translate_page)
+        tools_menu.addAction(translate_action)
+
+        copy_url_action = QAction(qta.icon('fa5s.copy'), "ページURLをコピー", self)
+        copy_url_action.triggered.connect(self.copy_page_url)
+        tools_menu.addAction(copy_url_action)
+
+        copy_title_url_action = QAction(qta.icon('fa5s.share-alt'), "タイトル + URLをコピー", self)
+        copy_title_url_action.triggered.connect(self.copy_page_title_and_url)
+        tools_menu.addAction(copy_title_url_action)
+
+        save_html_action = QAction(qta.icon('fa5s.file-alt'), "HTMLとして保存", self)
+        save_html_action.triggered.connect(self.save_current_page_html)
+        tools_menu.addAction(save_html_action)
+
+        save_pdf_action = QAction(qta.icon('fa5s.file-pdf'), "PDFとして保存", self)
+        save_pdf_action.triggered.connect(self.save_current_page_pdf)
+        tools_menu.addAction(save_pdf_action)
+
+        tools_menu.addSeparator()
+
+        reader_mode_action = QAction(qta.icon('fa5s.book-open'), "リーダーモード切替", self)
+        reader_mode_action.triggered.connect(self.toggle_reader_mode)
+        tools_menu.addAction(reader_mode_action)
+
+        md_link_action = QAction(qta.icon('fa5s.link'), "Markdownリンクをコピー", self)
+        md_link_action.triggered.connect(self.copy_page_markdown_link)
+        tools_menu.addAction(md_link_action)
+
+        snapshot_action = QAction(qta.icon('fa5s.camera-retro'), "ページスナップショット保存", self)
+        snapshot_action.triggered.connect(self.capture_page_snapshot)
+        tools_menu.addAction(snapshot_action)
+
+        snapshots_list_action = QAction(qta.icon('fa5s.images'), "スナップショット管理を開く", self)
+        snapshots_list_action.triggered.connect(self.show_snapshot_dialog)
+        tools_menu.addAction(snapshots_list_action)
+
+        zoom_in_action = QAction(qta.icon('fa5s.search-plus'), "拡大", self)
+        zoom_in_action.triggered.connect(self.zoom_in)
+        tools_menu.addAction(zoom_in_action)
+
+        zoom_out_action = QAction(qta.icon('fa5s.search-minus'), "縮小", self)
+        zoom_out_action.triggered.connect(self.zoom_out)
+        tools_menu.addAction(zoom_out_action)
+
+        reset_zoom_action = QAction("ズームをリセット", self)
+        reset_zoom_action.triggered.connect(self.reset_zoom)
+        tools_menu.addAction(reset_zoom_action)
+
+        tools_menu.addSeparator()
+
+        auto_refresh_action = QAction(qta.icon('fa5s.sync-alt'), "自動更新タイマー...", self)
+        auto_refresh_action.triggered.connect(self.show_auto_refresh_dialog)
+        tools_menu.addAction(auto_refresh_action)
+
+        pin_action = QAction(qta.icon('fa5s.thumbtack'), "タブをピン留め/解除", self)
+        pin_action.triggered.connect(self.pin_current_tab)
+        tools_menu.addAction(pin_action)
+
+        reload_all_action = QAction(qta.icon('fa5s.sync'), "全タブを再読み込み", self)
+        reload_all_action.triggered.connect(self.reload_all_tabs)
+        tools_menu.addAction(reload_all_action)
+
+        mute_all_action = QAction(qta.icon('fa5s.volume-mute'), "全タブをミュート", self)
+        mute_all_action.triggered.connect(self.mute_all_tabs)
+        tools_menu.addAction(mute_all_action)
+
+        unmute_all_action = QAction(qta.icon('fa5s.volume-up'), "全タブのミュート解除", self)
+        unmute_all_action.triggered.connect(self.unmute_all_tabs)
+        tools_menu.addAction(unmute_all_action)
+
+        command_help_action = QAction(qta.icon('fa5s.terminal'), "URLコマンドヘルプ", self)
+        command_help_action.triggered.connect(self.show_url_command_help)
+        tools_menu.addAction(command_help_action)
+
+        tools_menu.addSeparator()
+
+        fullscreen_action = QAction("全画面表示", self)
+        fullscreen_action.triggered.connect(self.toggle_fullscreen)
+        tools_menu.addAction(fullscreen_action)
+
+        shortcuts_action = QAction(qta.icon('fa5s.keyboard'), "キーボードショートカット", self)
+        shortcuts_action.triggered.connect(self.show_shortcuts_dialog)
+        tools_menu.addAction(shortcuts_action)
+
+        tab_manager_action = QAction(qta.icon('fa5s.window-restore'), "タブマネージャー", self)
+        tab_manager_action.triggered.connect(self.show_tab_manager_dialog)
+        tools_menu.addAction(tab_manager_action)
+
+        tools_hub_action = QAction(qta.icon('fa5s.toolbox'), "Tools Hubを開く", self)
+        tools_hub_action.triggered.connect(self.open_tools_panel)
+        tools_menu.addAction(tools_hub_action)
+
+        workspace_manager_action = QAction(qta.icon('fa5s.layer-group'), "ワークスペース管理", self)
+        workspace_manager_action.triggered.connect(self.show_workspace_manager_dialog)
+        tools_menu.addAction(workspace_manager_action)
+
+        # Side Panel
+        side_panel_action = QAction(qta.icon('fa5s.columns'), "サイドパネル切替", self)
+        side_panel_action.triggered.connect(self.toggle_side_panel)
+        self.main_menu.addAction(side_panel_action)
+
+        # Private Tab
+        private_action = QAction(qta.icon('fa5s.user-secret'), "新しいプライベートタブ", self)
+        private_action.triggered.connect(self.add_private_tab)
+        self.main_menu.addAction(private_action)
+
+        # Downloads
+        downloads_action = QAction(qta.icon('fa5s.download'), "ダウンロードパネル切替", self)
+        downloads_action.triggered.connect(self.toggle_downloads_panel)
+        self.main_menu.addAction(downloads_action)
+
+        self.main_menu.addSeparator()
+
+        settings_action = QAction(qta.icon('fa5s.cog'), "設定", self)
+        settings_action.triggered.connect(self.open_settings_dialog)
+        self.main_menu.addAction(settings_action)
+
+        self.main_menu.addSeparator()
+
+        about_action = QAction(qta.icon('fa5s.info-circle'), "VERXについて", self)
+        about_action.triggered.connect(lambda: self.open_settings_dialog(open_to_tab="about"))
+        self.main_menu.addAction(about_action)
+
+    def show_main_menu(self):
+        self.main_menu.exec(self.main_menu_button.mapToGlobal(self.main_menu_button.rect().bottomLeft()))
+
+    def setup_toolbar(self):
+        self.toolbar = QToolBar("ナビゲーション")
+        self.toolbar.setMovable(False)
+        self.toolbar.setIconSize(QSize(16, 16))
+        self.addToolBar(self.toolbar)
+
+        back_btn = QAction(qta.icon('fa5s.arrow-left'), "戻る (Alt+Left)", self)
+        back_btn.triggered.connect(self.navigate_back)
+        self.toolbar.addAction(back_btn)
+
+        forward_btn = QAction(qta.icon('fa5s.arrow-right'), "進む (Alt+Right)", self)
+        forward_btn.triggered.connect(self.navigate_forward)
+        self.toolbar.addAction(forward_btn)
+
+        reload_btn = QAction(qta.icon('fa5s.redo'), "再読み込み (F5)", self)
+        reload_btn.triggered.connect(self.reload_page)
+        self.toolbar.addAction(reload_btn)
+
+        new_tab_btn = QAction(qta.icon('fa5s.plus'), "新しいタブ (Ctrl+T)", self)
+        new_tab_btn.triggered.connect(lambda: self.add_new_tab())
+        self.toolbar.addAction(new_tab_btn)
+
+        private_btn = QAction(qta.icon('fa5s.user-secret'), "新しいプライベートタブ (Ctrl+Shift+N)", self)
+        private_btn.triggered.connect(self.add_private_tab)
+        self.toolbar.addAction(private_btn)
+
+        self.toolbar.addSeparator()
+
+        self.security_icon_label = QLabel()
+        self.security_icon_label.setPixmap(qta.icon('fa5s.globe').pixmap(QSize(16, 16)))
+        self.toolbar.addWidget(self.security_icon_label)
+
+        self.url_bar = QLineEdit()
+        self.url_bar.setPlaceholderText(i18n_text(self.language, "url_placeholder", "URLまたは検索語を入力して Enter"))
+        self.url_bar.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.url_bar.setMinimumWidth(260)
+        self.url_bar.returnPressed.connect(self.navigate_to_url)
+        self.toolbar.addWidget(self.url_bar)
+
+        translate_btn = QAction(qta.icon('fa5s.language'), "ページ翻訳", self)
+        translate_btn.triggered.connect(self.translate_page)
+        self.toolbar.addAction(translate_btn)
+
+        add_bookmark_btn = QAction(qta.icon('fa5s.star'), "このページをブックマーク (Ctrl+D)", self)
+        add_bookmark_btn.triggered.connect(self.add_bookmark)
+        self.toolbar.addAction(add_bookmark_btn)
+
+        side_panel_btn = QAction(qta.icon('fa5s.columns'), "サイドパネル切替 (Ctrl+Shift+S)", self)
+        side_panel_btn.triggered.connect(self.toggle_side_panel)
+        self.toolbar.addAction(side_panel_btn)
+
+        tools_hub_btn = QAction(qta.icon('fa5s.toolbox'), "Tools Hubを開く (Ctrl+Shift+Y)", self)
+        tools_hub_btn.triggered.connect(self.open_tools_panel)
+        self.toolbar.addAction(tools_hub_btn)
+
+        dashboard_btn = QAction(qta.icon('fa5s.tachometer-alt'), "ダッシュボードを開く (Ctrl+Shift+E)", self)
+        dashboard_btn.triggered.connect(self.open_dashboard_tab)
+        self.toolbar.addAction(dashboard_btn)
+
+        workspace_btn = QAction(qta.icon('fa5s.layer-group'), "ワークスペース管理 (Ctrl+Alt+W)", self)
+        workspace_btn.triggered.connect(self.show_workspace_manager_dialog)
+        self.toolbar.addAction(workspace_btn)
+
+        self.main_menu_button = QToolButton(self)
+        self.main_menu_button.setIcon(qta.icon('fa5s.bars'))
+        self.main_menu_button.setObjectName("main_menu_button")
+        self.main_menu_button.clicked.connect(self.show_main_menu)
+        self.toolbar.addWidget(self.main_menu_button)
+
+    # ============================================================
+    # データ I/O
+    # ============================================================
+    def load_settings(self):
+        try:
+            with open(SETTINGS_FILE, 'r') as f:
+                settings = json.load(f)
+                self.new_tab_url = settings.get('new_tab_url', DEFAULT_URL)
+                self.adblock_enabled = settings.get('adblock_enabled', True)
+                self.adblock_lists = settings.get('adblock_lists', ["https://easylist.to/easylist/easylist.txt"])
+                self.theme = settings.get('theme', 'dark')
+                self.accent_color = _normalize_hex_color(settings.get('accent_color', '#af52de'))
+                loaded_language = settings.get('language', 'ja')
+                self.language = loaded_language if loaded_language in SUPPORTED_LANGUAGES else 'ja'
+                self.font_size = settings.get('font_size', 10)
+                self.max_tab_width = settings.get('max_tab_width', 200)
+                self.tab_bar_position = settings.get('tab_bar_position', 'top')
+                self.search_engine = settings.get('search_engine', 'Google')
+                self.restore_session_on_start = settings.get('restore_session', True)
+                self.show_status_bar_setting = settings.get('show_status_bar', True)
+                self.do_not_track = settings.get('do_not_track', False)
+                self.javascript_enabled = settings.get('javascript_enabled', True)
+                self.onboarding_completed = settings.get('onboarding_completed', False)
+                loaded_flags = settings.get('tool_feature_flags', {})
+                self.tool_feature_flags = DEFAULT_TOOL_FEATURE_FLAGS.copy()
+                if isinstance(loaded_flags, dict):
+                    for key in self.tool_feature_flags.keys():
+                        if key in loaded_flags:
+                            self.tool_feature_flags[key] = bool(loaded_flags.get(key))
+        except (FileNotFoundError, json.JSONDecodeError) as e:
+            print(f"Settings load failed: {e}, using defaults")
+            self.adblock_enabled = True
+            self.adblock_lists = ["https://easylist.to/easylist/easylist.txt"]
+            self.tool_feature_flags = DEFAULT_TOOL_FEATURE_FLAGS.copy()
+
+        self.ad_blocker.set_enabled(self.adblock_enabled)
+        self.ad_blocker.set_blocklists(self.adblock_lists)
+
+    def save_settings(self):
+        settings = {
+            'new_tab_url': self.new_tab_url,
+            'adblock_enabled': self.adblock_enabled,
+            'adblock_lists': self.adblock_lists,
+            'theme': self.theme,
+            'accent_color': self.accent_color,
+            'language': self.language,
+            'font_size': self.font_size,
+            'max_tab_width': self.max_tab_width,
+            'tab_bar_position': self.tab_bar_position,
+            'search_engine': self.search_engine,
+            'restore_session': self.restore_session_on_start,
+            'show_status_bar': self.show_status_bar_setting,
+            'do_not_track': self.do_not_track,
+            'javascript_enabled': self.javascript_enabled,
+            'onboarding_completed': self.onboarding_completed,
+            'tool_feature_flags': self.tool_feature_flags,
+        }
+        try:
+            with open(SETTINGS_FILE, 'w') as f:
+                json.dump(settings, f, indent=4)
+        except IOError as e:
+            print(f"Failed to save settings: {e}")
+
+    def load_bookmarks(self):
+        try:
+            with open(BOOKMARKS_FILE, 'r', encoding='utf-8') as f:
+                self.bookmarks = json.load(f)
+        except (FileNotFoundError, json.JSONDecodeError) as e:
+            print(f"ブックマーク読込失敗: {e}")
+            self.bookmarks = []
+
+    def save_bookmarks(self):
+        try:
+            with open(BOOKMARKS_FILE, 'w', encoding='utf-8') as f:
+                json.dump(self.bookmarks, f, indent=4, ensure_ascii=False)
+        except IOError as e:
+            print(f"Failed to save bookmarks: {e}")
+
+    def load_history(self):
+        try:
+            with open(HISTORY_FILE, 'r', encoding='utf-8') as f:
+                self.history = json.load(f)
+                if isinstance(self.history, list) and len(self.history) > MAX_HISTORY_ENTRIES:
+                    self.history = self.history[-MAX_HISTORY_ENTRIES:]
+        except (FileNotFoundError, json.JSONDecodeError) as e:
+            print(f"履歴読込失敗: {e}")
+            self.history = []
+
+    def save_history(self):
+        try:
+            with open(HISTORY_FILE, 'w', encoding='utf-8') as f:
+                json.dump(self.history, f, indent=4, ensure_ascii=False)
+        except IOError as e:
+            print(f"履歴保存失敗: {e}")
+
+    def load_snapshots(self):
+        try:
+            with open(SNAPSHOTS_FILE, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+                if isinstance(data, list):
+                    self.page_snapshots = data
+                else:
+                    self.page_snapshots = []
+        except (FileNotFoundError, json.JSONDecodeError):
+            self.page_snapshots = []
+
+    def save_snapshots(self):
+        try:
+            with open(SNAPSHOTS_FILE, 'w', encoding='utf-8') as f:
+                json.dump(self.page_snapshots, f, indent=4, ensure_ascii=False)
+        except IOError as e:
+            print(f"スナップショット保存失敗: {e}")
+
+    def load_workspaces(self):
+        try:
+            with open(WORKSPACES_FILE, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    clean = {}
+                    for name, urls in data.items():
+                        if isinstance(name, str) and isinstance(urls, list):
+                            clean[name] = [u for u in urls if isinstance(u, str) and u.strip()]
+                    self.workspaces = clean
+                else:
+                    self.workspaces = {}
+        except (FileNotFoundError, json.JSONDecodeError):
+            self.workspaces = {}
+
+    def save_workspaces(self):
+        try:
+            with open(WORKSPACES_FILE, 'w', encoding='utf-8') as f:
+                json.dump(self.workspaces, f, indent=4, ensure_ascii=False)
+        except IOError as e:
+            print(f"ワークスペース保存失敗: {e}")
+
+    def save_session(self):
+        urls = []
+        for i in range(self.tabs.count()):
+            browser = self.tabs.widget(i)
+            if browser and browser.url().isValid() and browser.url().toString() != "about:blank":
+                if not browser.is_private:
+                    urls.append(browser.url().toString())
+        try:
+            with open(SESSION_FILE, 'w', encoding='utf-8') as f:
+                json.dump(urls, f, indent=4)
+        except IOError as e:
+            print(f"Failed to save session: {e}")
+
+    def restore_session(self):
+        restored = False
+        if os.path.exists(SESSION_FILE):
+            try:
+                with open(SESSION_FILE, 'r', encoding='utf-8') as f:
+                    urls = json.load(f)
+                if urls and isinstance(urls, list):
+                    for url in urls:
+                        if isinstance(url, str) and url.strip():
+                            self.add_new_tab(QUrl(url))
+                            restored = True
+                    if restored:
+                        return
+            except Exception as e:
+                print(f"セッション復元失敗: {e}")
+        self.add_new_tab(QUrl(self.new_tab_url), "Home")
+
+    def closeEvent(self, event):
+        # メモを自動保存
+        if hasattr(self, 'side_panel'):
+            self.side_panel.notes_panel.save_notes()
+        self.save_snapshots()
+        self.save_workspaces()
+        self.save_session()
+        event.accept()
+
+    # ============================================================
+    # ダイアログ
+    # ============================================================
+    def open_settings_dialog(self, open_to_tab=None):
+        current_settings = {
+            'new_tab_url': self.new_tab_url,
+            'adblock_enabled': self.adblock_enabled,
+            'adblock_lists': self.adblock_lists,
+            'theme': self.theme,
+            'accent_color': self.accent_color,
+            'language': self.language,
+            'font_size': self.font_size,
+            'max_tab_width': self.max_tab_width,
+            'tab_bar_position': self.tab_bar_position,
+            'search_engine': self.search_engine,
+            'restore_session': self.restore_session_on_start,
+            'show_status_bar': self.show_status_bar_setting,
+            'do_not_track': self.do_not_track,
+            'javascript_enabled': self.javascript_enabled,
+            'tool_feature_flags': self.tool_feature_flags,
+        }
+        dialog = SettingsDialog(self, settings=current_settings)
+
+        if open_to_tab == "about":
+            tab_widget = dialog.findChild(QTabWidget)
+            for i in range(tab_widget.count()):
+                if "About" in tab_widget.tabText(i):
+                    tab_widget.setCurrentIndex(i)
+                    break
+
+        if dialog.exec():
+            new_settings = dialog.get_settings()
+
+            old_theme = self.theme
+            self.new_tab_url = new_settings['new_tab_url']
+            self.adblock_enabled = new_settings['adblock_enabled']
+            self.adblock_lists = new_settings['adblock_lists']
+            self.theme = new_settings['theme']
+            self.accent_color = _normalize_hex_color(new_settings.get('accent_color', '#af52de'))
+            self.language = new_settings.get('language', 'ja')
+            self.font_size = new_settings['font_size']
+            self.max_tab_width = new_settings['max_tab_width']
+            self.tab_bar_position = new_settings.get('tab_bar_position', 'top')
+            self.search_engine = new_settings['search_engine']
+            self.restore_session_on_start = new_settings['restore_session']
+            self.show_status_bar_setting = new_settings['show_status_bar']
+            self.do_not_track = new_settings['do_not_track']
+            self.javascript_enabled = new_settings['javascript_enabled']
+            self.tool_feature_flags = new_settings.get('tool_feature_flags', DEFAULT_TOOL_FEATURE_FLAGS.copy())
+
+            self.save_settings()
+
+            self.ad_blocker.set_enabled(self.adblock_enabled)
+            self.ad_blocker.set_blocklists(self.adblock_lists)
+
+            # テーマ変更
+            if old_theme != self.theme:
+                self.apply_theme()
+
+            # ステータスバー表示切り替え
+            if self.show_status_bar_setting:
+                self.status_bar.show()
+            else:
+                self.status_bar.hide()
+
+            # タブ幅更新
+            self.tabs.tabBar().setStyleSheet(f"QTabBar::tab {{ max-width: {self.max_tab_width}px; }}")
+            self.apply_tab_bar_position()
+            self.apply_localization_ui()
+            self.apply_tool_settings_ui()
+
+    def show_history_dialog(self):
+        dialog = HistoryDialog(self.history, self)
+        dialog.history_selected.connect(self.add_new_tab)
+        dialog.exec()
+
+    def show_shortcuts_dialog(self):
+        dialog = ShortcutsDialog(self)
+        dialog.exec()
+
+    def show_tab_manager_dialog(self):
+        if not self.require_tool_feature('tab_manager', "タブマネージャー"):
+            return
+        dialog = TabManagerDialog(self, self)
+        dialog.exec()
+
+    def show_snapshot_dialog(self):
+        if not self.require_tool_feature('snapshots', "スナップショット"):
+            return
+        dialog = SnapshotDialog(self, self)
+        dialog.exec()
+
+    def show_workspace_manager_dialog(self):
+        if not self.require_tool_feature('workspace_tools', "ワークスペース機能"):
+            return
+        dialog = WorkspaceManagerDialog(self, self)
+        dialog.exec()
+
+    def show_auto_refresh_dialog(self):
+        if not self.require_tool_feature('bulk_tab_tools', "一括タブ機能"):
+            return
+        browser = self.tabs.currentWidget()
+        if not browser:
+            return
+        current_interval = browser.get_auto_refresh_interval()
+        dialog = AutoRefreshDialog(self, current_interval)
+        if dialog.exec():
+            interval = dialog.get_interval()
+            browser.set_auto_refresh(interval)
+            if interval > 0:
+                self.status_bar.showMessage(f"Auto-refresh set to every {interval} seconds", 3000)
+            else:
+                self.status_bar.showMessage("Auto-refresh disabled", 3000)
+
+    # ============================================================
+    # テーマ
+    # ============================================================
+    def apply_theme(self):
+        if self.theme == 'dark':
+            QApplication.instance().setStyleSheet(themed_stylesheet(DARK_STYLESHEET, self.accent_color))
+        else:
+            QApplication.instance().setStyleSheet(themed_stylesheet(LIGHT_STYLESHEET, self.accent_color))
+        if hasattr(self, 'load_indicator') and self.load_indicator:
+            self.load_indicator.setStyleSheet(f"color: {self.accent_color}; font-size: 9pt;")
+
+    def apply_localization_ui(self):
+        app = QApplication.instance()
+        if app:
+            app.setProperty("verx_lang", self.language)
+        if hasattr(self, 'url_bar') and self.url_bar:
+            self.url_bar.setPlaceholderText(i18n_text(self.language, "url_placeholder", "URLまたは検索語を入力して Enter"))
+        localize_widget_tree(self, self.language)
+
+    def eventFilter(self, obj, event):
+        try:
+            if event and event.type() in (QEvent.Type.Show, QEvent.Type.LanguageChange):
+                if isinstance(obj, QWidget):
+                    localize_widget_tree(obj, self.language)
+        except Exception:
+            pass
+        return super().eventFilter(obj, event)
+
+    def apply_tab_bar_position(self):
+        pos_map = {
+            'top': QTabWidget.TabPosition.North,
+            'bottom': QTabWidget.TabPosition.South,
+            'left': QTabWidget.TabPosition.West,
+            'right': QTabWidget.TabPosition.East,
+        }
+        pos_key = self.tab_bar_position if self.tab_bar_position in pos_map else 'top'
+        self.tab_bar_position = pos_key
+        if hasattr(self, 'tabs') and self.tabs:
+            self.tabs.setTabPosition(pos_map[pos_key])
+
+    def is_tool_feature_enabled(self, key):
+        return bool(self.tool_feature_flags.get(key, True))
+
+    def require_tool_feature(self, key, label):
+        if self.is_tool_feature_enabled(key):
+            return True
+        msg = f"{label} は設定で無効化されています。"
+        if hasattr(self, 'status_bar') and self.status_bar:
+            self.status_bar.showMessage(msg, 3000)
+        return False
+
+    def apply_tool_settings_ui(self):
+        if hasattr(self, 'side_panel') and hasattr(self.side_panel, 'panel_tabs') and hasattr(self.side_panel, 'tools_tab_index'):
+            enabled = self.is_tool_feature_enabled('tools_hub')
+            self.side_panel.panel_tabs.setTabEnabled(self.side_panel.tools_tab_index, enabled)
+            if not enabled and self.side_panel.panel_tabs.currentIndex() == self.side_panel.tools_tab_index:
+                self.side_panel.panel_tabs.setCurrentWidget(self.side_panel.notes_panel)
+
+    # ============================================================
+    # メニュー構築
+    # ============================================================
+    def build_workspace_menu(self):
+        self.workspace_menu.clear()
+
+        if not self.is_tool_feature_enabled('workspace_tools'):
+            disabled_action = self.workspace_menu.addAction("ワークスペース機能は設定で無効化されています")
+            disabled_action.setEnabled(False)
+            return
+
+        manage_ws_action = self.workspace_menu.addAction("ワークスペース管理")
+        manage_ws_action.setIcon(qta.icon('fa5s.window-restore'))
+        manage_ws_action.triggered.connect(self.show_workspace_manager_dialog)
+
+        save_ws_action = self.workspace_menu.addAction("現在のタブをワークスペース保存")
+        save_ws_action.setIcon(qta.icon('fa5s.save'))
+        save_ws_action.triggered.connect(self.save_current_as_workspace)
+
+        dashboard_action = self.workspace_menu.addAction("ダッシュボードを開く")
+        dashboard_action.setIcon(qta.icon('fa5s.tachometer-alt'))
+        dashboard_action.triggered.connect(self.open_dashboard_tab)
+
+        if self.workspaces:
+            self.workspace_menu.addSeparator()
+            for name in sorted(self.workspaces.keys(), key=lambda x: x.lower()):
+                open_action = self.workspace_menu.addAction(f"開く: {name}")
+                open_action.triggered.connect(partial(self.open_workspace, name, False))
+                append_action = self.workspace_menu.addAction(f"追加で開く: {name}")
+                append_action.triggered.connect(partial(self.open_workspace, name, True))
+
+    def build_bookmarks_menu(self):
+        self.bookmarks_menu.clear()
+        add_action = self.bookmarks_menu.addAction("このページをブックマーク")
+        add_action.setIcon(qta.icon('fa5s.star'))
+        add_action.triggered.connect(self.add_bookmark)
+        self.bookmarks_menu.addSeparator()
+        for bookmark in sorted(self.bookmarks, key=lambda item: item['title']):
+            action = self.bookmarks_menu.addAction(bookmark['title'])
+            action.setData(bookmark)
+            action.triggered.connect(partial(self.open_url_in_current_tab, bookmark['url']))
+
+    def build_history_menu(self):
+        self.history_menu.clear()
+        recent_history = sorted(self.history, key=lambda item: item['timestamp'], reverse=True)[:20]
+        for item in recent_history:
+            action = self.history_menu.addAction(f"{item['title']}")
+            action.setToolTip(item['url'])
+            action.triggered.connect(partial(self.open_url_in_current_tab, item['url']))
+        if self.history:
+            self.history_menu.addSeparator()
+            show_all_action = self.history_menu.addAction("履歴をすべて表示")
+            show_all_action.triggered.connect(self.show_history_dialog)
+            clear_action = self.history_menu.addAction("履歴を削除")
+            clear_action.setIcon(qta.icon('fa5s.trash-alt'))
+            clear_action.triggered.connect(self.clear_history)
+
+    def show_bookmark_context_menu(self, pos):
+        action = self.bookmarks_menu.actionAt(pos)
+        if action and action.data():
+            context_menu = QMenu(self)
+            delete_action = context_menu.addAction("削除")
+            delete_action.setIcon(qta.icon('fa5s.trash-alt'))
+            delete_action.triggered.connect(partial(self.delete_bookmark, action.data()))
+            context_menu.exec(self.bookmarks_menu.mapToGlobal(pos))
+
+    def show_tab_context_menu(self, pos):
+        index = self.tabs.tabBar().tabAt(pos)
+        if index == -1:
+            return
+        browser = self.tabs.widget(index)
+        if not browser:
+            return
+
+        context_menu = QMenu(self)
+
+        def run_on_tab(fn):
+            self.tabs.setCurrentIndex(index)
+            fn()
+
+        # Pin/Unpin
+        is_pinned = index in self.pinned_tabs
+        pin_text = "ピン留めを解除" if is_pinned else "ピン留めする"
+        pin_icon = qta.icon('fa5s.thumbtack')
+        pin_action = context_menu.addAction(pin_icon, pin_text)
+        pin_action.triggered.connect(lambda: self.toggle_pin_tab(index))
+
+        # Mute/Unmute
+        is_muted = browser.page().isAudioMuted()
+        mute_action_text = "ミュート解除" if is_muted else "ミュート"
+        mute_icon = qta.icon('fa5s.volume-up') if is_muted else qta.icon('fa5s.volume-mute')
+        mute_action = context_menu.addAction(mute_icon, mute_action_text)
+        mute_action.triggered.connect(lambda: browser.page().setAudioMuted(not is_muted))
+
+        # Auto-refresh
+        ar_action = context_menu.addAction(qta.icon('fa5s.sync-alt'), "自動更新タイマー...")
+        ar_action.triggered.connect(lambda: run_on_tab(self.show_auto_refresh_dialog))
+
+        reader_action = context_menu.addAction(qta.icon('fa5s.book-open'), "リーダーモード切替")
+        reader_action.triggered.connect(lambda: run_on_tab(self.toggle_reader_mode))
+
+        snapshot_action = context_menu.addAction(qta.icon('fa5s.camera-retro'), "スナップショット保存")
+        snapshot_action.triggered.connect(lambda: run_on_tab(self.capture_page_snapshot))
+
+        copy_url_action = context_menu.addAction(qta.icon('fa5s.copy'), "タブURLをコピー")
+        copy_url_action.triggered.connect(lambda: QApplication.clipboard().setText(browser.url().toString()))
+
+        copy_title_url_action = context_menu.addAction(qta.icon('fa5s.share-alt'), "タブのタイトル + URLをコピー")
+        copy_title_url_action.triggered.connect(
+            lambda: QApplication.clipboard().setText(f"{browser.page().title()}\n{browser.url().toString()}")
+        )
+
+        save_html_action = context_menu.addAction(qta.icon('fa5s.file-alt'), "タブをHTML保存")
+        save_html_action.triggered.connect(lambda: run_on_tab(self.save_current_page_html))
+
+        save_pdf_action = context_menu.addAction(qta.icon('fa5s.file-pdf'), "タブをPDF保存")
+        save_pdf_action.triggered.connect(lambda: run_on_tab(self.save_current_page_pdf))
+
+        # Duplicate
+        dup_action = context_menu.addAction(qta.icon('fa5s.clone'), "タブを複製")
+        dup_action.triggered.connect(lambda: self.add_new_tab(browser.url()))
+
+        context_menu.addSeparator()
+
+        # Private
+        private_action = context_menu.addAction(qta.icon('fa5s.user-secret'), "プライベートタブで開く")
+        private_action.triggered.connect(lambda: self.add_private_tab(browser.url()))
+
+        context_menu.addSeparator()
+
+        close_action = context_menu.addAction("タブを閉じる")
+        close_action.triggered.connect(lambda: self.close_current_tab(index))
+
+        close_others_action = context_menu.addAction("他のタブを閉じる")
+        close_others_action.triggered.connect(lambda: self.close_other_tabs(index))
+
+        close_right_action = context_menu.addAction("右側のタブを閉じる")
+        close_right_action.triggered.connect(lambda: self.close_tabs_to_right(index))
+
+        context_menu.exec(self.tabs.mapToGlobal(pos))
+
+    # ============================================================
+    # 機能
+    # ============================================================
+    def add_bookmark(self):
+        browser = self.tabs.currentWidget()
+        if not browser:
+            return
+        title = browser.page().title()
+        url = browser.url().toString()
+        if any(b['url'] == url for b in self.bookmarks):
+            QMessageBox.information(self, "ブックマーク済み", "このページは既にブックマークされています。")
+            return
+        self.bookmarks.append({'title': title, 'url': url})
+        self.save_bookmarks()
+        self.status_bar.showMessage(f"ブックマーク追加: {title}", 2000)
+
+    def delete_bookmark(self, bookmark):
+        url_to_delete = bookmark.get('url')
+        if not url_to_delete:
+            return
+        self.bookmarks = [b for b in self.bookmarks if b.get('url') != url_to_delete]
+        self.save_bookmarks()
+
+    def add_history_entry(self, page_data):
+        url = page_data["url"]
+        title = page_data["title"]
+        if not title or url == "about:blank":
+            return
+        recent_urls = [h['url'] for h in self.history[-10:]] if self.history else []
+        if url in recent_urls:
+            return
+        timestamp = datetime.now().isoformat()
+        self.history.append({"title": title, "url": url, "timestamp": timestamp})
+        if len(self.history) > MAX_HISTORY_ENTRIES:
+            self.history = self.history[-MAX_HISTORY_ENTRIES:]
+        self.save_history()
+
+    def clear_history(self):
+        reply = QMessageBox.question(
+            self, '履歴削除',
+            '閲覧履歴をすべて削除しますか？',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self.history = []
+            self.save_history()
+
+    def translate_page(self):
+        if not self.require_tool_feature('translate', "翻訳機能"):
+            return
+        browser = self.tabs.currentWidget()
+        if browser:
+            current_url = browser.url().toString()
+            translate_url = f"https://translate.google.com/translate?sl=auto&tl=ja&u={current_url}"
+            self.add_new_tab(QUrl(translate_url), "翻訳中...")
+
+    def _safe_filename(self, text):
+        if not text:
+            return "page"
+        forbidden = '<>:"/\\|?*'
+        out = ''.join('_' if c in forbidden else c for c in text)
+        out = out.strip().strip('.')
+        return out[:120] if out else "page"
+
+    def get_open_regular_tab_urls(self):
+        urls = []
+        for i in range(self.tabs.count()):
+            browser = self.tabs.widget(i)
+            if not browser or browser.is_private:
+                continue
+            url = browser.url().toString()
+            if url and url != "about:blank":
+                urls.append(url)
+        return urls
+
+    def save_current_as_workspace(self):
+        if not self.require_tool_feature('workspace_tools', "ワークスペース機能"):
+            return
+        urls = self.get_open_regular_tab_urls()
+        if not urls:
+            QMessageBox.information(self, "ワークスペース", "保存対象の通常タブがありません。")
+            return
+        name, ok = QInputDialog.getText(self, "ワークスペース保存", "ワークスペース名:")
+        if not ok:
+            return
+        name = name.strip()
+        if not name:
+            return
+        self.workspaces[name] = urls
+        self.save_workspaces()
+        self.status_bar.showMessage(f"ワークスペース保存: {name} ({len(urls)} タブ)", 3000)
+
+    def open_workspace(self, name, append=False):
+        if not self.require_tool_feature('workspace_tools', "ワークスペース機能"):
+            return
+        urls = self.workspaces.get(name, [])
+        if not urls:
+            name_map = {k.lower(): k for k in self.workspaces.keys()}
+            matched_name = name_map.get(name.lower(), "")
+            if matched_name:
+                name = matched_name
+                urls = self.workspaces.get(name, [])
+        if not urls:
+            QMessageBox.warning(self, "ワークスペース", f"ワークスペース '{name}' は空、または存在しません。")
+            return
+        if not append:
+            for i in range(self.tabs.count() - 1, -1, -1):
+                widget = self.tabs.widget(i)
+                self.tabs.removeTab(i)
+                if widget:
+                    self.reader_mode_tabs.discard(widget)
+                    widget.deleteLater()
+            self.pinned_tabs.clear()
+        for url in urls:
+            self.add_new_tab(QUrl(url))
+        self.status_bar.showMessage(f"ワークスペース読み込み: {name}", 3000)
+
+    def show_welcome_and_initial_settings(self):
+        current_settings = {
+            'new_tab_url': self.new_tab_url,
+            'adblock_enabled': self.adblock_enabled,
+            'adblock_lists': self.adblock_lists,
+            'theme': self.theme,
+            'accent_color': self.accent_color,
+            'language': self.language,
+            'font_size': self.font_size,
+            'max_tab_width': self.max_tab_width,
+            'tab_bar_position': self.tab_bar_position,
+            'search_engine': self.search_engine,
+            'restore_session': self.restore_session_on_start,
+            'show_status_bar': self.show_status_bar_setting,
+            'do_not_track': self.do_not_track,
+            'javascript_enabled': self.javascript_enabled,
+            'tool_feature_flags': self.tool_feature_flags,
+        }
+        dialog = OnboardingWizardDialog(self, settings=current_settings)
+        if dialog.exec():
+            new_settings = dialog.get_settings()
+            old_theme = self.theme
+            self.new_tab_url = new_settings['new_tab_url']
+            self.adblock_enabled = new_settings['adblock_enabled']
+            self.adblock_lists = new_settings['adblock_lists']
+            self.theme = new_settings['theme']
+            self.accent_color = _normalize_hex_color(new_settings.get('accent_color', '#af52de'))
+            self.language = new_settings.get('language', 'ja')
+            self.font_size = new_settings['font_size']
+            self.max_tab_width = new_settings['max_tab_width']
+            self.tab_bar_position = new_settings.get('tab_bar_position', 'top')
+            self.search_engine = new_settings['search_engine']
+            self.restore_session_on_start = new_settings['restore_session']
+            self.show_status_bar_setting = new_settings['show_status_bar']
+            self.do_not_track = new_settings['do_not_track']
+            self.javascript_enabled = new_settings['javascript_enabled']
+            self.tool_feature_flags = new_settings.get('tool_feature_flags', DEFAULT_TOOL_FEATURE_FLAGS.copy())
+            self.onboarding_completed = True
+            self.save_settings()
+            self.ad_blocker.set_enabled(self.adblock_enabled)
+            self.ad_blocker.set_blocklists(self.adblock_lists)
+            if old_theme != self.theme:
+                self.apply_theme()
+            if self.show_status_bar_setting:
+                self.status_bar.show()
+            else:
+                self.status_bar.hide()
+            self.tabs.tabBar().setStyleSheet(f"QTabBar::tab {{ max-width: {self.max_tab_width}px; }}")
+            self.apply_tab_bar_position()
+            self.apply_localization_ui()
+            self.apply_tool_settings_ui()
+            self.status_bar.showMessage(i18n_text(self.language, "msg_onboarding_done", "初期設定が完了しました"), 2500)
+
+    def open_dashboard_tab(self):
+        if not self.require_tool_feature('workspace_tools', "ワークスペース機能"):
+            return
+        quick_links = [
+            ("Google", "https://www.google.com"),
+            ("YouTube", "https://www.youtube.com"),
+            ("GitHub", "https://github.com"),
+            ("Wikipedia", "https://www.wikipedia.org"),
+            ("ChatGPT", "https://chat.openai.com"),
+            ("Gmail", "https://mail.google.com"),
+        ]
+        quick_links_html = "".join(
+            f"<a class='chip' href='{html.escape(url)}'>{html.escape(name)}</a>"
+            for name, url in quick_links
+        )
+        bookmarks_html = "".join(
+            f"<li><a href='{html.escape(b.get('url', ''))}'>{html.escape(b.get('title', 'Untitled'))}</a></li>"
+            for b in self.bookmarks[:10]
+        ) or "<li>No bookmarks yet.</li>"
+        recent_history = sorted(self.history, key=lambda x: x.get("timestamp", ""), reverse=True)[:10]
+        history_html = "".join(
+            f"<li><a href='{html.escape(item.get('url', ''))}'>{html.escape(item.get('title', 'Untitled'))}</a></li>"
+            for item in recent_history
+        ) or "<li>No history yet.</li>"
+        workspace_html = "".join(
+            f"<li>{html.escape(name)} ({len(urls)} tabs)</li>"
+            for name, urls in sorted(self.workspaces.items(), key=lambda x: x[0].lower())[:10]
+        ) or "<li>No workspaces saved.</li>"
+
+        bg = "#121214" if self.theme == "dark" else "#f5f5f7"
+        card = "#1f1f22" if self.theme == "dark" else "#ffffff"
+        text = "#f0f0f0" if self.theme == "dark" else "#1c1c1e"
+        sub = "#a0a0a0" if self.theme == "dark" else "#6e6e73"
+        border = "#303036" if self.theme == "dark" else "#d1d1d6"
+
+        dashboard_html = f"""
+        <!doctype html>
+        <html>
+        <head>
+          <meta charset="utf-8" />
+          <title>VERX ダッシュボード</title>
+          <style>
+            body {{ background:{bg}; color:{text}; font-family:Segoe UI, sans-serif; margin:0; padding:24px; }}
+            h1 {{ margin:0 0 4px 0; font-size:30px; }}
+            p.sub {{ margin:0 0 20px 0; color:{sub}; }}
+            .grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:14px; }}
+            .card {{ background:{card}; border:1px solid {border}; border-radius:12px; padding:14px; }}
+            .card h2 {{ margin:0 0 10px 0; font-size:17px; }}
+            ul {{ margin:0; padding-left:18px; }}
+            li {{ margin:6px 0; }}
+            a {{ color:{self.accent_color}; text-decoration:none; }}
+            a:hover {{ text-decoration:underline; }}
+            .chips {{ display:flex; flex-wrap:wrap; gap:8px; }}
+            .chip {{ border:1px solid {border}; background:transparent; border-radius:999px; padding:6px 11px; }}
+          </style>
+        </head>
+        <body>
+          <h1>VERX ダッシュボード</h1>
+          <p class="sub">ブックマーク・履歴・ワークスペースへのクイックアクセス。</p>
+          <div class="grid">
+            <div class="card">
+              <h2>クイックリンク</h2>
+              <div class="chips">{quick_links_html}</div>
+            </div>
+            <div class="card">
+              <h2>最近のブックマーク</h2>
+              <ul>{bookmarks_html}</ul>
+            </div>
+            <div class="card">
+              <h2>最近の履歴</h2>
+              <ul>{history_html}</ul>
+            </div>
+            <div class="card">
+              <h2>Workspaces</h2>
+              <ul>{workspace_html}</ul>
+            </div>
+          </div>
+        </body>
+        </html>
+        """
+        dashboard_html = localize_text_value(dashboard_html, self.language)
+        browser = self._make_browser(is_private=False)
+        browser.setHtml(dashboard_html, QUrl("https://dashboard.verx.local/"))
+        i = self.tabs.addTab(browser, localize_text_value("ダッシュボード", self.language))
+        self.tabs.setCurrentIndex(i)
+        browser.page().titleChanged.connect(lambda title, b=browser: self.handle_title_change(title, b))
+        browser.urlChanged.connect(lambda url, b=browser: self.update_url_bar(url, b))
+        browser.urlChanged.connect(lambda url, b=browser: self.update_status_url(url, b))
+        browser.loadStarted.connect(lambda: self.load_indicator.setText("⟳ 読み込み中..."))
+        browser.loadFinished.connect(lambda ok: self.load_indicator.setText(""))
+
+    def copy_page_url(self):
+        browser = self.tabs.currentWidget()
+        if not browser:
+            return
+        url = browser.url().toString()
+        if not url:
+            return
+        QApplication.clipboard().setText(url)
+        self.status_bar.showMessage("ページURLをコピーしました", 2000)
+
+    def copy_page_title_and_url(self):
+        browser = self.tabs.currentWidget()
+        if not browser:
+            return
+        title = browser.page().title() or "Untitled"
+        url = browser.url().toString()
+        if not url:
+            return
+        text = f"{title}\n{url}"
+        QApplication.clipboard().setText(text)
+        self.status_bar.showMessage("タイトル + URLをコピーしました", 2000)
+
+    def save_current_page_html(self):
+        if not self.require_tool_feature('page_export', "ページ出力機能"):
+            return
+        browser = self.tabs.currentWidget()
+        if not browser:
+            return
+        title = self._safe_filename(browser.page().title() or "page")
+        default_name = f"{title}-{datetime.now().strftime('%Y%m%d%H%M%S')}.html"
+        downloads_path = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
+        default_path = os.path.join(downloads_path, default_name)
+        save_path, _ = QFileDialog.getSaveFileName(
+            self, "HTMLとして保存", default_path, "HTML Files (*.html);;All Files (*)"
+        )
+        if not save_path:
+            return
+        if not save_path.lower().endswith(".html"):
+            save_path += ".html"
+
+        def on_html_ready(page_html, path=save_path):
+            try:
+                with open(path, 'w', encoding='utf-8') as f:
+                    f.write(page_html)
+                self.status_bar.showMessage(f"HTML保存: {path}", 3000)
+            except IOError as e:
+                QMessageBox.warning(self, "保存エラー", f"HTMLの保存に失敗しました:\n{e}")
+
+        browser.page().toHtml(on_html_ready)
+
+    def save_current_page_pdf(self):
+        if not self.require_tool_feature('page_export', "ページ出力機能"):
+            return
+        browser = self.tabs.currentWidget()
+        if not browser:
+            return
+        title = self._safe_filename(browser.page().title() or "page")
+        default_name = f"{title}-{datetime.now().strftime('%Y%m%d%H%M%S')}.pdf"
+        downloads_path = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
+        default_path = os.path.join(downloads_path, default_name)
+        save_path, _ = QFileDialog.getSaveFileName(
+            self, "PDFとして保存", default_path, "PDF Files (*.pdf)"
+        )
+        if not save_path:
+            return
+        if not save_path.lower().endswith(".pdf"):
+            save_path += ".pdf"
+        browser.page().printToPdf(save_path)
+        self.status_bar.showMessage(f"PDF出力開始: {save_path}", 3000)
+
+    def reload_all_tabs(self):
+        if not self.require_tool_feature('bulk_tab_tools', "一括タブ機能"):
+            return
+        count = 0
+        for i in range(self.tabs.count()):
+            browser = self.tabs.widget(i)
+            if browser:
+                browser.reload()
+                count += 1
+        self.status_bar.showMessage(f"{count}個のタブを再読み込みしました", 2000)
+
+    def mute_all_tabs(self):
+        if not self.require_tool_feature('bulk_tab_tools', "一括タブ機能"):
+            return
+        count = 0
+        for i in range(self.tabs.count()):
+            browser = self.tabs.widget(i)
+            if browser and not browser.page().isAudioMuted():
+                browser.page().setAudioMuted(True)
+                count += 1
+        self.status_bar.showMessage(f"{count}個のタブをミュートしました", 2000)
+
+    def unmute_all_tabs(self):
+        if not self.require_tool_feature('bulk_tab_tools', "一括タブ機能"):
+            return
+        count = 0
+        for i in range(self.tabs.count()):
+            browser = self.tabs.widget(i)
+            if browser and browser.page().isAudioMuted():
+                browser.page().setAudioMuted(False)
+                count += 1
+        self.status_bar.showMessage(f"{count}個のタブのミュートを解除しました", 2000)
+
+    def show_url_command_help(self):
+        help_text = (
+            "URLバーコマンド\n\n"
+            ":help\n"
+            ":tools / :notes / :downloads / :dashboard\n"
+            ":workspace (管理) / :workspace-save\n"
+            ":workspace-open <name>\n"
+            ":reader / :snapshot / :snapshots\n"
+            ":reloadall / :muteall / :unmuteall\n"
+            ":yt <query> / :wiki <query> / :gh <query>\n"
+            ":new <url> / :private <url>\n"
+            ":calc <expr>\n"
+            ":bookmark / :history / :tabman\n"
+            ":copyurl / :copytitleurl\n"
+            ":savehtml / :savepdf"
+        )
+        QMessageBox.information(self, "URLコマンド", help_text)
+
+    def _evaluate_math_expression(self, expr):
+        operators = {
+            ast.Add: lambda a, b: a + b,
+            ast.Sub: lambda a, b: a - b,
+            ast.Mult: lambda a, b: a * b,
+            ast.Div: lambda a, b: a / b,
+            ast.Pow: lambda a, b: a ** b,
+            ast.Mod: lambda a, b: a % b,
+            ast.FloorDiv: lambda a, b: a // b,
+            ast.USub: lambda a: -a,
+            ast.UAdd: lambda a: a,
+        }
+
+        def eval_node(node):
+            if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+                return node.value
+            if isinstance(node, ast.BinOp) and type(node.op) in operators:
+                return operators[type(node.op)](eval_node(node.left), eval_node(node.right))
+            if isinstance(node, ast.UnaryOp) and type(node.op) in operators:
+                return operators[type(node.op)](eval_node(node.operand))
+            raise ValueError("Invalid expression")
+
+        parsed = ast.parse(expr, mode='eval')
+        return eval_node(parsed.body)
+
+    def execute_url_command(self, text):
+        if not text:
+            return False
+        if not (text.startswith(":") or text.startswith("!")):
+            return False
+        if not self.require_tool_feature('url_commands', "URLコマンド"):
+            return True
+        cmdline = text[1:].strip()
+        if not cmdline:
+            self.show_url_command_help()
+            return True
+        parts = cmdline.split(maxsplit=1)
+        cmd = parts[0].lower()
+        arg = parts[1].strip() if len(parts) > 1 else ""
+
+        if cmd in ("help", "?"):
+            self.show_url_command_help()
+            return True
+        if cmd == "tools":
+            self.open_tools_panel()
+            return True
+        if cmd == "notes":
+            self.side_panel_visible = True
+            self.side_panel.show()
+            self.splitter.setSizes([900, 300])
+            self.side_panel.panel_tabs.setCurrentWidget(self.side_panel.notes_panel)
+            return True
+        if cmd == "downloads":
+            self.toggle_downloads_panel()
+            return True
+        if cmd == "dashboard":
+            self.open_dashboard_tab()
+            return True
+        if cmd in ("workspace", "ws"):
+            self.show_workspace_manager_dialog()
+            return True
+        if cmd in ("workspace-save", "wssave"):
+            self.save_current_as_workspace()
+            return True
+        if cmd == "workspace-open":
+            if arg:
+                self.open_workspace(arg, append=False)
+            else:
+                self.show_workspace_manager_dialog()
+            return True
+        if cmd == "reader":
+            self.toggle_reader_mode()
+            return True
+        if cmd == "snapshot":
+            self.capture_page_snapshot()
+            return True
+        if cmd == "snapshots":
+            self.show_snapshot_dialog()
+            return True
+        if cmd in ("reloadall", "ra"):
+            self.reload_all_tabs()
+            return True
+        if cmd == "muteall":
+            self.mute_all_tabs()
+            return True
+        if cmd == "unmuteall":
+            self.unmute_all_tabs()
+            return True
+        if cmd == "yt" and arg:
+            self.add_new_tab(QUrl(f"https://www.youtube.com/results?search_query={quote_plus(arg)}"), "YouTube")
+            return True
+        if cmd == "wiki" and arg:
+            self.add_new_tab(QUrl(f"https://en.wikipedia.org/wiki/Special:Search?search={quote_plus(arg)}"), "Wikipedia")
+            return True
+        if cmd == "gh" and arg:
+            self.add_new_tab(QUrl(f"https://github.com/search?q={quote_plus(arg)}"), "GitHub")
+            return True
+        if cmd == "new":
+            self.add_new_tab(QUrl.fromUserInput(arg) if arg else QUrl(self.new_tab_url))
+            return True
+        if cmd == "private":
+            self.add_private_tab(QUrl.fromUserInput(arg) if arg else QUrl(self.new_tab_url))
+            return True
+        if cmd == "calc" and arg:
+            try:
+                result = self._evaluate_math_expression(arg)
+                self.status_bar.showMessage(f"計算: {arg} = {result}", 5000)
+                self.url_bar.setText(str(result))
+            except Exception as e:
+                self.status_bar.showMessage(f"計算エラー: {e}", 5000)
+            return True
+        if cmd == "bookmark":
+            self.add_bookmark()
+            return True
+        if cmd == "history":
+            self.show_history_dialog()
+            return True
+        if cmd == "tabman":
+            self.show_tab_manager_dialog()
+            return True
+        if cmd == "copyurl":
+            self.copy_page_url()
+            return True
+        if cmd == "copytitleurl":
+            self.copy_page_title_and_url()
+            return True
+        if cmd == "savehtml":
+            self.save_current_page_html()
+            return True
+        if cmd == "savepdf":
+            self.save_current_page_pdf()
+            return True
+        return False
+
+    def open_tools_panel(self):
+        if not self.require_tool_feature('tools_hub', "ツールハブ"):
+            return
+        self.side_panel_visible = True
+        self.side_panel.show()
+        self.splitter.setSizes([850, 350])
+        tools_panel = self.side_panel.ensure_tools_panel()
+        self.side_panel.panel_tabs.setCurrentWidget(tools_panel)
+
+    def toggle_reader_mode(self):
+        if not self.require_tool_feature('reader_mode', "リーダーモード"):
+            return
+        browser = self.tabs.currentWidget()
+        if not browser:
+            return
+        if browser in self.reader_mode_tabs:
+            js = """
+                (function() {
+                    const id = '__verx_reader_mode_style__';
+                    const el = document.getElementById(id);
+                    if (el) el.remove();
+                    return 'off';
+                })();
+            """
+            browser.page().runJavaScript(js)
+            self.reader_mode_tabs.discard(browser)
+            self.status_bar.showMessage("Reader mode disabled", 2000)
+        else:
+            js = """
+                (function() {
+                    const id = '__verx_reader_mode_style__';
+                    if (!document.getElementById(id)) {
+                        const style = document.createElement('style');
+                        style.id = id;
+                        style.textContent = `
+                            img, video, iframe, aside, nav, footer, header { opacity: 0.15 !important; }
+                            body { max-width: 920px !important; margin: 0 auto !important; line-height: 1.8 !important; font-size: 18px !important; padding: 20px !important; }
+                            p, li, h1, h2, h3, h4 { letter-spacing: 0.01em !important; }
+                        `;
+                        document.head.appendChild(style);
+                    }
+                    return 'on';
+                })();
+            """
+            browser.page().runJavaScript(js)
+            self.reader_mode_tabs.add(browser)
+            self.status_bar.showMessage("Reader mode enabled", 2000)
+
+    def copy_page_markdown_link(self):
+        if not self.require_tool_feature('page_export', "ページ出力機能"):
+            return
+        browser = self.tabs.currentWidget()
+        if not browser:
+            return
+        title = browser.page().title() or "Untitled"
+        url = browser.url().toString()
+        if not url:
+            return
+        markdown = f"[{title}]({url})"
+        QApplication.clipboard().setText(markdown)
+        self.status_bar.showMessage("Markdown link copied", 2000)
+
+    def capture_page_snapshot(self):
+        if not self.require_tool_feature('snapshots', "スナップショット"):
+            return
+        browser = self.tabs.currentWidget()
+        if not browser:
+            return
+        url = browser.url().toString()
+        if not url or url == "about:blank":
+            return
+        title = browser.page().title() or "Untitled"
+        entry = {
+            "title": title,
+            "url": url,
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        }
+        self.page_snapshots.append(entry)
+        if len(self.page_snapshots) > 1000:
+            self.page_snapshots = self.page_snapshots[-1000:]
+        self.save_snapshots()
+        self.status_bar.showMessage(f"Snapshot saved: {title}", 2500)
+
+    def show_find_widget(self):
+        self.find_widget.show()
+        self.find_widget.find_input.selectAll()
+        self.find_widget.find_input.setFocus()
+        if self.find_widget.find_input.text():
+            self.find_text(self.find_widget.find_input.text())
+
+    def hide_find_widget(self):
+        current_browser = self.tabs.currentWidget()
+        if current_browser:
+            current_browser.findText("")
+        self.find_widget.hide()
+
+    def find_text(self, text):
+        current_browser = self.tabs.currentWidget()
+        if current_browser:
+            current_browser.findText(text)
+
+    def find_next(self):
+        current_browser = self.tabs.currentWidget()
+        if current_browser:
+            current_browser.findText(self.find_widget.find_input.text())
+
+    def find_previous(self):
+        current_browser = self.tabs.currentWidget()
+        if current_browser:
+            current_browser.findText(self.find_widget.find_input.text(), QWebEnginePage.FindFlag.FindBackward)
+
+    def open_dev_tools(self):
+        if not self.require_tool_feature('dev_tools', "開発者ツール"):
+            return
+        current_browser = self.tabs.currentWidget()
+        if current_browser:
+            if self.dev_tools_view is None:
+                self.dev_tools_view = WebEngineView()
+                self.dev_tools_view.setWindowTitle("開発者ツール")
+                self.dev_tools_view.resize(800, 600)
+            if not self.dev_tools_view.isVisible():
+                current_browser.page().setDevToolsPage(self.dev_tools_view.page())
+                self.dev_tools_view.show()
+            else:
+                self.dev_tools_view.raise_()
+                self.dev_tools_view.activateWindow()
+
+    def take_screenshot(self):
+        if not self.require_tool_feature('page_export', "ページ出力機能"):
+            return
+        current_browser = self.tabs.currentWidget()
+        if not current_browser:
+            return
+        pixmap = current_browser.grab()
+        default_name = f"screenshot-{datetime.now().strftime('%Y%m%d%H%M%S')}.png"
+        downloads_path = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
+        default_path = os.path.join(downloads_path, default_name)
+        save_path, _ = QFileDialog.getSaveFileName(
+            self, "スクリーンショット保存", default_path, "PNG Image (*.png);;JPEG Image (*.jpg *.jpeg)"
+        )
+        if save_path:
+            if not save_path.lower().endswith(('.png', '.jpg', '.jpeg')):
+                save_path += '.png'
+            if pixmap.save(save_path):
+                self.status_bar.showMessage(f"スクリーンショット保存: {save_path}", 3000)
+            else:
+                QMessageBox.warning(self, "エラー", f"スクリーンショットの保存に失敗しました:\n{save_path}")
+
+    def view_page_source(self):
+        if not self.require_tool_feature('page_export', "ページ出力機能"):
+            return
+        browser = self.tabs.currentWidget()
+        if browser:
+            browser.page().toHtml(self.on_html_load)
+
+    def on_html_load(self, html):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("ページソース")
+        dialog.resize(900, 600)
+        layout = QVBoxLayout(dialog)
+        text_edit = QTextEdit()
+        text_edit.setReadOnly(True)
+        text_edit.setPlainText(html)
+        text_edit.setFont(QFont("Courier New", 10))
+        layout.addWidget(text_edit)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok, dialog)
+        buttons.accepted.connect(dialog.accept)
+        layout.addWidget(buttons)
+        dialog.exec()
+
+    def zoom_in(self):
+        browser = self.tabs.currentWidget()
+        if browser:
+            browser.setZoomFactor(min(browser.zoomFactor() + 0.1, 5.0))
+            self.update_zoom_label(browser)
+
+    def zoom_out(self):
+        browser = self.tabs.currentWidget()
+        if browser:
+            browser.setZoomFactor(max(browser.zoomFactor() - 0.1, 0.25))
+            self.update_zoom_label(browser)
+
+    def reset_zoom(self):
+        browser = self.tabs.currentWidget()
+        if browser:
+            browser.setZoomFactor(1.0)
+            self.update_zoom_label(browser)
+
+    def update_zoom_label(self, browser):
+        self.zoom_label.setText(f"{int(browser.zoomFactor() * 100)}%")
+
+    def toggle_fullscreen(self):
+        if self.isFullScreen():
+            self.showNormal()
+            self.toolbar.show()
+        else:
+            self.showFullScreen()
+            self.toolbar.hide()
+
+    def toggle_side_panel(self):
+        self.side_panel_visible = not self.side_panel_visible
+        if self.side_panel_visible:
+            self.side_panel.show()
+            self.splitter.setSizes([900, 300])
+        else:
+            self.side_panel.hide()
+
+    def toggle_downloads_panel(self):
+        self.side_panel_visible = True
+        self.side_panel.show()
+        self.splitter.setSizes([900, 300])
+        # ダウンロードタブに切り替え
+        self.side_panel.panel_tabs.setCurrentIndex(1)
+
+    def pin_current_tab(self):
+        index = self.tabs.currentIndex()
+        self.toggle_pin_tab(index)
+
+    def toggle_pin_tab(self, index):
+        if index in self.pinned_tabs:
+            self.pinned_tabs.discard(index)
+            # ピン留めマーカーを削除
+            title = self.tabs.tabText(index)
+            if title.startswith("📌 "):
+                self.tabs.setTabText(index, title[3:])
+        else:
+            self.pinned_tabs.add(index)
+            title = self.tabs.tabText(index)
+            if not title.startswith("📌 "):
+                self.tabs.setTabText(index, f"📌 {title}")
+
+    def open_url_in_current_tab(self, url):
+        if self.tabs.currentWidget():
+            self.tabs.currentWidget().setUrl(QUrl(url))
+
+    def hard_reload(self):
+        browser = self.tabs.currentWidget()
+        if browser:
+            browser.page().triggerAction(QWebEnginePage.WebAction.ReloadAndBypassCache)
+
+    def focus_url_bar(self):
+        self.url_bar.selectAll()
+        self.url_bar.setFocus()
+
+    # ============================================================
+    # タブとナビゲーション
+    # ============================================================
+    def _make_browser(self, is_private=False):
+        return WebEngineView(
+            is_private=is_private,
+            download_panel=self.side_panel.download_panel
+        )
+
+    def add_new_tab(self, qurl=None, label="新しいタブ"):
+        if qurl is None:
+            qurl = QUrl(self.new_tab_url)
+        browser = self._make_browser(is_private=False)
+        browser.setUrl(qurl)
+
+        i = self.tabs.addTab(browser, localize_text_value(label, self.language))
+        self.tabs.setCurrentIndex(i)
+
+        browser.page().titleChanged.connect(lambda title, b=browser: self.handle_title_change(title, b))
+        browser.urlChanged.connect(lambda url, b=browser: self.update_url_bar(url, b))
+        browser.urlChanged.connect(lambda url, b=browser: self.update_status_url(url, b))
+        browser.loadFinishedSignal.connect(self.add_history_entry)
+        browser.loadStarted.connect(lambda: self.load_indicator.setText("⟳ 読み込み中..."))
+        browser.loadFinished.connect(lambda ok: self.load_indicator.setText(""))
+
+    def add_private_tab(self, qurl=None):
+        if qurl is None or isinstance(qurl, bool):
+            qurl = QUrl(self.new_tab_url)
+        browser = self._make_browser(is_private=True)
+        browser.setUrl(qurl)
+
+        i = self.tabs.addTab(browser, "🔒 Private")
+        self.tabs.setCurrentIndex(i)
+
+        # プライベートタブのスタイル
+        self.tabs.tabBar().setTabTextColor(i, QColor("#ff9f0a"))
+
+        browser.page().titleChanged.connect(lambda title, b=browser: self.handle_private_title_change(title, b))
+        browser.urlChanged.connect(lambda url, b=browser: self.update_url_bar(url, b))
+        browser.urlChanged.connect(lambda url, b=browser: self.update_status_url(url, b))
+        browser.loadStarted.connect(lambda: self.load_indicator.setText("⟳ 読み込み中..."))
+        browser.loadFinished.connect(lambda ok: self.load_indicator.setText(""))
+        # プライベートタブは履歴に追加しない
+
+    def handle_title_change(self, title, browser):
+        index = self.tabs.indexOf(browser)
+        if index != -1:
+            display_title = title[:30] + "..." if len(title) > 30 else title
+            # ピン留めマーカーを保持
+            if index in self.pinned_tabs:
+                display_title = f"📌 {display_title}"
+            self.tabs.setTabText(index, display_title)
+            if self.tabs.currentWidget() == browser:
+                self.setWindowTitle(f"{title} - VERX")
+
+    def handle_private_title_change(self, title, browser):
+        index = self.tabs.indexOf(browser)
+        if index != -1:
+            short = title[:25] + "..." if len(title) > 25 else title
+            self.tabs.setTabText(index, f"🔒 {short}")
+            if self.tabs.currentWidget() == browser:
+                self.setWindowTitle(f"[Private] {title} - VERX")
+
+    def current_tab_changed(self, i):
+        if i > -1:
+            browser = self.tabs.widget(i)
+            if browser:
+                self.update_url_bar(browser.url(), browser)
+                self.update_security_icon(browser.url())
+                self.update_zoom_label(browser)
+                title = browser.page().title()
+                prefix = "[Private] " if browser.is_private else ""
+                self.setWindowTitle(f"{prefix}{title} - VERX")
+                if self.find_widget.isVisible():
+                    for tab_index in range(self.tabs.count()):
+                        if tab_index != i:
+                            self.tabs.widget(tab_index).findText("")
+                    self.find_text(self.find_widget.find_input.text())
+
+    def close_current_tab(self, i):
+        if self.tabs.count() < 2:
+            return
+        widget = self.tabs.widget(i)
+        if widget:
+            # 閉じたタブをスタックに保存（プライベートでなければ）
+            if not widget.is_private:
+                self.closed_tabs.append((widget.url().toString(), self.tabs.tabText(i)))
+            # ピン留めセットを更新
+            self.pinned_tabs.discard(i)
+            self.reader_mode_tabs.discard(widget)
+        self.tabs.removeTab(i)
+        if widget:
+            widget.deleteLater()
+
+    def close_tab_shortcut(self):
+        self.close_current_tab(self.tabs.currentIndex())
+
+    def reopen_closed_tab(self):
+        if self.closed_tabs:
+            url, title = self.closed_tabs.pop()
+            self.add_new_tab(QUrl(url), title)
+
+    def next_tab(self):
+        i = self.tabs.currentIndex()
+        self.tabs.setCurrentIndex((i + 1) % self.tabs.count())
+
+    def prev_tab(self):
+        i = self.tabs.currentIndex()
+        self.tabs.setCurrentIndex((i - 1) % self.tabs.count())
+
+    def close_other_tabs(self, index_to_keep):
+        for i in range(self.tabs.count() - 1, -1, -1):
+            if i != index_to_keep:
+                self.close_current_tab(i)
+
+    def close_tabs_to_right(self, index):
+        for i in range(self.tabs.count() - 1, index, -1):
+            self.close_current_tab(i)
+
+    def navigate_back(self):
+        if self.tabs.currentWidget():
+            self.tabs.currentWidget().back()
+
+    def navigate_forward(self):
+        if self.tabs.currentWidget():
+            self.tabs.currentWidget().forward()
+
+    def reload_page(self):
+        if self.tabs.currentWidget():
+            self.tabs.currentWidget().reload()
+
+    def navigate_to_url(self):
+        browser = self.tabs.currentWidget()
+        if not browser:
+            return
+        url_text = self.url_bar.text().strip()
+        if not url_text:
+            return
+
+        if self.execute_url_command(url_text):
+            return
+
+        is_url = (
+            '://' in url_text or
+            url_text.startswith('localhost') or
+            url_text.startswith('127.0.0.1') or
+            url_text.startswith('192.168.') or
+            (('.' in url_text or ':' in url_text) and ' ' not in url_text)
+        )
+
+        if not is_url:
+            search_engines = {
+                "Google": "https://www.google.com/search?q=",
+                "DuckDuckGo": "https://duckduckgo.com/?q=",
+                "Bing": "https://www.bing.com/search?q=",
+                "Yahoo": "https://search.yahoo.com/search?p=",
+            }
+            base = search_engines.get(self.search_engine, "https://www.google.com/search?q=")
+            qurl = QUrl(base + url_text.replace(' ', '+'))
+        else:
+            qurl = QUrl.fromUserInput(url_text)
+            if qurl.scheme() == "":
+                qurl.setScheme("https")
+
+        if qurl.isValid():
+            browser.setUrl(qurl)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, 'tabs') and self.tabs.currentWidget():
+            self.update_status_url(self.tabs.currentWidget().url(), self.tabs.currentWidget())
+
+    def update_url_bar(self, q, browser=None):
+        if browser != self.tabs.currentWidget():
+            return
+        self.url_bar.setText(q.toString())
+        self.update_security_icon(q)
+
+    def update_status_url(self, q, browser=None):
+        if browser != self.tabs.currentWidget():
+            return
+        full_url = q.toString()
+        self.status_url_label.setToolTip(full_url)
+        metrics = self.status_url_label.fontMetrics()
+        width = max(self.status_url_label.width() - 12, 80)
+        elided = metrics.elidedText(full_url, Qt.TextElideMode.ElideMiddle, width)
+        self.status_url_label.setText(elided)
+
+    def update_security_icon(self, url):
+        if url.scheme() == 'https':
+            self.security_icon_label.setPixmap(qta.icon('fa5s.lock').pixmap(QSize(16, 16)))
+            self.security_icon_label.setToolTip("安全な接続 (HTTPS)")
+        else:
+            self.security_icon_label.setPixmap(qta.icon('fa5s.globe').pixmap(QSize(16, 16)))
+            self.security_icon_label.setToolTip("安全ではない接続 (HTTP)")
+
+# ============================================================
+# エントリポイント
+# ============================================================
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    app.setStyleSheet(DARK_STYLESHEET)
+    window = MainWindow()
+    window.show()
+    sys.exit(app.exec())

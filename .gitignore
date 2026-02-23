@@ -1,0 +1,11 @@
+/build
+/dist
+/history.json
+/notes.json
+/session.json
+/settings.json
+/snapshots.json
+/VERX
+/verx.html
+/workspaces.json
+/__pycache__
