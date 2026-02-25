@@ -13,6 +13,9 @@ import re
 import zlib
 import tempfile
 import threading
+import statistics
+import platform
+import math
 from functools import partial
 from datetime import datetime
 from urllib.parse import quote_plus, unquote_plus
@@ -402,7 +405,7 @@ UI_TEXT_PAIRS = [
     ("🌐 <b>i18n強化</b> - 日本語/英語の表示を広範囲で統一<br>", "🌐 <b>Improved i18n</b> - More consistent Japanese/English localization<br>"),
     ("🧭 <b>初回セットアップウィザード</b> - Next/Back形式で初期設定を案内<br>", "🧭 <b>First-run Setup Wizard</b> - Guided initial setup with Next/Back flow<br>"),
     ("技術情報", "Technical Information"),
-    ("v0.4の新機能", "New in v0.4"),
+    ("v0.6の新機能", "New in v0.6"),
     ("最新の新機能", "Latest Features"),
     ("クレジットとライセンス", "Credits and License"),
     ("キーボードショートカット", "Keyboard Shortcuts"),
@@ -1446,9 +1449,10 @@ class DownloadManagerPanel(QWidget):
         title = QLabel("ダウンロード")
         title.setStyleSheet("font-weight: bold; font-size: 11pt;")
         header.addWidget(title)
+        header.addStretch()
         clear_btn = QPushButton("すべてクリア")
         clear_btn.setObjectName("secondary_btn")
-        clear_btn.setFixedWidth(80)
+        clear_btn.setMinimumWidth(120)
         clear_btn.clicked.connect(self.clear_all)
         header.addWidget(clear_btn)
         layout.addLayout(header)
@@ -1500,8 +1504,9 @@ class NotesPanel(QWidget):
         title = QLabel("クイックメモ")
         title.setStyleSheet("font-weight: bold; font-size: 11pt;")
         header.addWidget(title)
+        header.addStretch()
         save_btn = QPushButton("保存")
-        save_btn.setFixedWidth(60)
+        save_btn.setMinimumWidth(96)
         save_btn.clicked.connect(self.save_notes)
         header.addWidget(save_btn)
         layout.addLayout(header)
@@ -1818,6 +1823,47 @@ class ToolsHubPanel(QWidget):
         self.time_result = QLabel("結果: -")
         time_layout.addWidget(self.time_result)
         layout.addWidget(time_group)
+
+        quick_group = QGroupBox("クイック文字列ユーティリティ")
+        quick_layout = QVBoxLayout(quick_group)
+        self.quick_input = QTextEdit()
+        self.quick_input.setPlaceholderText("テキストを入力...")
+        quick_layout.addWidget(self.quick_input)
+        quick_btn_row1 = QHBoxLayout()
+        stats_btn = QPushButton("統計")
+        stats_btn.clicked.connect(self.quick_text_stats)
+        quick_btn_row1.addWidget(stats_btn)
+        slug_btn = QPushButton("Slug化")
+        slug_btn.setObjectName("secondary_btn")
+        slug_btn.clicked.connect(self.quick_slugify)
+        quick_btn_row1.addWidget(slug_btn)
+        sha_btn = QPushButton("SHA256")
+        sha_btn.setObjectName("secondary_btn")
+        sha_btn.clicked.connect(self.quick_sha256)
+        quick_btn_row1.addWidget(sha_btn)
+        quick_layout.addLayout(quick_btn_row1)
+        quick_btn_row2 = QHBoxLayout()
+        sort_btn = QPushButton("行をソート")
+        sort_btn.setObjectName("secondary_btn")
+        sort_btn.clicked.connect(self.quick_sort_lines)
+        quick_btn_row2.addWidget(sort_btn)
+        uniq_btn = QPushButton("重複行を除去")
+        uniq_btn.setObjectName("secondary_btn")
+        uniq_btn.clicked.connect(self.quick_unique_lines)
+        quick_btn_row2.addWidget(uniq_btn)
+        reverse_btn = QPushButton("行を逆順")
+        reverse_btn.setObjectName("secondary_btn")
+        reverse_btn.clicked.connect(self.quick_reverse_lines)
+        quick_btn_row2.addWidget(reverse_btn)
+        quick_layout.addLayout(quick_btn_row2)
+        self.quick_output = QTextEdit()
+        self.quick_output.setPlaceholderText("結果...")
+        quick_layout.addWidget(self.quick_output)
+        quick_copy_btn = QPushButton("結果をコピー")
+        quick_copy_btn.setObjectName("secondary_btn")
+        quick_copy_btn.clicked.connect(lambda: QApplication.clipboard().setText(self.quick_output.toPlainText()))
+        quick_layout.addWidget(quick_copy_btn)
+        layout.addWidget(quick_group)
         layout.addStretch()
 
     def _open_url(self, url):
@@ -1958,6 +2004,11 @@ class ToolsHubPanel(QWidget):
 
     def generate_hashes(self):
         text = self.hash_input.toPlainText()
+        if not text.strip():
+            self.hash_md5.clear()
+            self.hash_sha1.clear()
+            self.hash_sha256.clear()
+            return
         data = text.encode('utf-8')
         self.hash_md5.setText(hashlib.md5(data).hexdigest())
         self.hash_sha1.setText(hashlib.sha1(data).hexdigest())
@@ -2039,6 +2090,58 @@ class ToolsHubPanel(QWidget):
         unix_value = int(parsed.timestamp())
         self.unix_input.setText(str(unix_value))
         self.time_result.setText(f"結果: {unix_value}")
+
+    def quick_text_stats(self):
+        text = self.quick_input.toPlainText()
+        if not text:
+            self.quick_output.setPlainText("文字数: 0\n文字数(空白除く): 0\n単語数: 0\n行数: 0\nUTF-8バイト数: 0")
+            return
+        char_count = len(text)
+        non_ws_count = len(re.sub(r"\s+", "", text))
+        words = [w for w in re.split(r"\s+", text.strip()) if w]
+        line_count = text.count("\n") + 1
+        byte_count = len(text.encode("utf-8"))
+        result = (
+            f"文字数: {char_count}\n"
+            f"文字数(空白除く): {non_ws_count}\n"
+            f"単語数: {len(words)}\n"
+            f"行数: {line_count}\n"
+            f"UTF-8バイト数: {byte_count}"
+        )
+        self.quick_output.setPlainText(result)
+
+    def quick_slugify(self):
+        text = self.quick_input.toPlainText().strip().lower()
+        if not text:
+            self.quick_output.clear()
+            return
+        slug = re.sub(r"[^a-z0-9]+", "-", text).strip("-")
+        self.quick_output.setPlainText(slug or "n-a")
+
+    def quick_sha256(self):
+        text = self.quick_input.toPlainText()
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        self.quick_output.setPlainText(digest)
+
+    def quick_sort_lines(self):
+        lines = [line for line in self.quick_input.toPlainText().splitlines() if line.strip()]
+        lines.sort(key=lambda s: s.lower())
+        self.quick_output.setPlainText("\n".join(lines))
+
+    def quick_unique_lines(self):
+        lines = self.quick_input.toPlainText().splitlines()
+        seen = set()
+        uniq = []
+        for line in lines:
+            if line in seen:
+                continue
+            seen.add(line)
+            uniq.append(line)
+        self.quick_output.setPlainText("\n".join(uniq))
+
+    def quick_reverse_lines(self):
+        lines = self.quick_input.toPlainText().splitlines()
+        self.quick_output.setPlainText("\n".join(reversed(lines)))
 
 # ============================================================
 # タブマネージャーダイアログ
@@ -2491,10 +2594,10 @@ class BenchmarkDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("PCベンチマーク")
-        self.resize(760, 560)
+        self.resize(860, 620)
         layout = QVBoxLayout(self)
 
-        desc = QLabel("CPU・ハッシュ・JSON・正規表現・圧縮・メモリ・I/O を計測します。")
+        desc = QLabel("CPU整数/浮動小数点・ハッシュ・JSON・正規表現・圧縮・メモリ帯域・I/O を計測します。")
         desc.setWordWrap(True)
         layout.addWidget(desc)
 
@@ -2505,7 +2608,8 @@ class BenchmarkDialog(QDialog):
         self.mode_combo.setCurrentText("Standard")
         top_row.addWidget(self.mode_combo)
         top_row.addStretch()
-        self.info_label = QLabel(f"CPU: {os.cpu_count() or 1} logical cores")
+        cpu_name = platform.processor() or "Unknown CPU"
+        self.info_label = QLabel(f"CPU: {cpu_name} / {os.cpu_count() or 1} logical cores")
         self.info_label.setStyleSheet("color:#a0a0a0;")
         top_row.addWidget(self.info_label)
         layout.addLayout(top_row)
@@ -2515,14 +2619,13 @@ class BenchmarkDialog(QDialog):
         self.mode_combo.currentTextChanged.connect(self._update_eta)
 
         self.result_table = QTableWidget()
-        self.result_table.setColumnCount(4)
-        self.result_table.setHorizontalHeaderLabels(["項目", "時間(ms)", "スコア", "評価"])
+        self.result_table.setColumnCount(7)
+        self.result_table.setHorizontalHeaderLabels(["項目", "平均(ms)", "最速", "最遅", "σ", "スコア", "評価"])
         self.result_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.result_table.verticalHeader().setVisible(False)
         self.result_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.result_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.result_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.result_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        for c in range(1, 7):
+            self.result_table.horizontalHeader().setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
         layout.addWidget(self.result_table)
 
         self.progress = QProgressBar()
@@ -2543,12 +2646,18 @@ class BenchmarkDialog(QDialog):
         self.copy_btn.setEnabled(False)
         self.copy_btn.clicked.connect(self.copy_result_text)
         row.addWidget(self.copy_btn)
+        self.export_btn = QPushButton("CSV保存")
+        self.export_btn.setObjectName("secondary_btn")
+        self.export_btn.setEnabled(False)
+        self.export_btn.clicked.connect(self.export_result_csv)
+        row.addWidget(self.export_btn)
         close_btn = QPushButton("閉じる")
         close_btn.setObjectName("secondary_btn")
         close_btn.clicked.connect(self.accept)
         row.addWidget(close_btn)
         layout.addLayout(row)
         self.last_report = ""
+        self.last_rows = []
         self._update_eta()
 
     def _mode_factor(self):
@@ -2566,39 +2675,61 @@ class BenchmarkDialog(QDialog):
     def _mode_repeat(self):
         mode = self.mode_combo.currentText()
         if mode == "Quick":
-            return 1
-        if mode == "Standard":
             return 2
+        if mode == "Standard":
+            return 4
         if mode == "Extreme":
-            return 3
+            return 6
         if mode == "Long":
-            return 5
-        return 2
+            return 9
+        return 4
+
+    def _mode_warmup(self):
+        mode = self.mode_combo.currentText()
+        if mode == "Quick":
+            return 0
+        if mode == "Standard":
+            return 1
+        if mode == "Extreme":
+            return 2
+        if mode == "Long":
+            return 3
+        return 1
 
     def _update_eta(self):
         mode = self.mode_combo.currentText()
         eta_map = {
-            "Quick": "目安: 10-25秒",
-            "Standard": "目安: 30-90秒",
-            "Extreme": "目安: 2-5分",
-            "Long": "目安: 5-15分",
+            "Quick": "目安: 15-35秒",
+            "Standard": "目安: 40-110秒",
+            "Extreme": "目安: 2-6分",
+            "Long": "目安: 6-18分",
         }
-        self.eta_label.setText(f"実行時間 {eta_map.get(mode, '不明')}")
+        self.eta_label.setText(f"実行時間 {eta_map.get(mode, '不明')} / サンプル {self._mode_repeat()} 回")
 
     def _bench_prime(self):
         start = time.perf_counter()
         limit = int(28000 * self._mode_factor())
-        count = 0
-        for n in range(2, limit):
+        count = 1
+        for n in range(3, limit, 2):
             is_prime = True
             r = int(n ** 0.5) + 1
-            for d in range(2, r):
+            for d in range(3, r, 2):
                 if n % d == 0:
                     is_prime = False
                     break
             if is_prime:
                 count += 1
         _ = count
+        return (time.perf_counter() - start) * 1000.0
+
+    def _bench_cpu_float(self):
+        start = time.perf_counter()
+        loops = int(1800000 * self._mode_factor())
+        acc = 0.0
+        for i in range(1, loops):
+            x = (i % 360) * 0.017453292519943295
+            acc += math.sin(x) * math.cos(x) + math.sqrt((i % 997) + 1.0)
+        _ = acc
         return (time.perf_counter() - start) * 1000.0
 
     def _bench_hash(self):
@@ -2662,26 +2793,30 @@ class BenchmarkDialog(QDialog):
 
     def _bench_memory(self):
         start = time.perf_counter()
-        blocks = []
-        n = int(220 * self._mode_factor())
-        for i in range(n):
-            blocks.append(("x" * 2048) + str(i))
-        joined = "".join(blocks)
-        _ = joined[::-1]
+        size = int(8 * 1024 * 1024 * self._mode_factor())
+        rounds = max(4, int(6 * self._mode_factor()))
+        src = bytearray(os.urandom(size))
+        dst = bytearray(size)
+        for _ in range(rounds):
+            dst[:] = src
+            src, dst = dst, src
+        _ = src[0]
         return (time.perf_counter() - start) * 1000.0
 
     def _bench_io(self):
         start = time.perf_counter()
-        loops = max(6, int(12 * self._mode_factor()))
-        chunk = ("verx-io-benchmark\n" * 5000).encode("utf-8")
+        loops = max(8, int(14 * self._mode_factor()))
+        chunk = os.urandom(1024 * 1024)
         total = 0
         for i in range(loops):
             p = os.path.join(tempfile.gettempdir(), f"verx-bench-{os.getpid()}-{i}.bin")
             with open(p, "wb") as f:
                 f.write(chunk)
-                f.write(chunk[::-1])
+                f.write(chunk)
             with open(p, "rb") as f:
                 total += len(f.read())
+                f.seek(0, os.SEEK_SET)
+                _ = f.read(4096)
             try:
                 os.remove(p)
             except OSError:
@@ -2692,6 +2827,7 @@ class BenchmarkDialog(QDialog):
     def _calc_score(self, key, ms):
         baseline = {
             "CPU": 1200.0,
+            "CPU-FP": 1400.0,
             "HASH": 900.0,
             "HASH-MT": 1200.0,
             "JSON": 1400.0,
@@ -2705,72 +2841,170 @@ class BenchmarkDialog(QDialog):
             baseline *= 0.75
         elif mode == "Extreme":
             baseline *= 1.55
+        elif mode == "Long":
+            baseline *= 2.1
         raw = (baseline / max(ms, 1.0)) * 1000.0
-        return int(max(50.0, min(raw, 100000.0)))
+        return int(max(50.0, raw))
 
     def _grade(self, score):
-        if score >= 18000:
+        if score >= 22000:
             return "S"
-        if score >= 13000:
+        if score >= 16000:
             return "A"
-        if score >= 9000:
+        if score >= 11000:
             return "B"
-        if score >= 6000:
+        if score >= 7000:
             return "C"
         return "D"
+
+    def _stability_tag(self, samples):
+        if len(samples) < 2:
+            return "N/A"
+        mean = statistics.mean(samples)
+        std = statistics.pstdev(samples)
+        cv = (std / max(mean, 1e-6))
+        if cv < 0.05:
+            return "安定"
+        if cv < 0.10:
+            return "普通"
+        return "揺れ大"
+
+    def _robust_mean(self, samples):
+        if not samples:
+            return 0.0
+        if len(samples) <= 3:
+            return statistics.mean(samples)
+        ordered = sorted(samples)
+        trimmed = ordered[1:-1]
+        return statistics.mean(trimmed)
 
     def copy_result_text(self):
         if self.last_report:
             QApplication.clipboard().setText(self.last_report)
 
+    def export_result_csv(self):
+        if not self.last_rows:
+            return
+        default_name = f"verx-benchmark-{datetime.now().strftime('%Y%m%d%H%M%S')}.csv"
+        downloads_path = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
+        default_path = os.path.join(downloads_path, default_name)
+        save_path, _ = QFileDialog.getSaveFileName(
+            self, "ベンチマーク結果をCSV保存", default_path, "CSV Files (*.csv);;All Files (*)"
+        )
+        if not save_path:
+            return
+        headers = ["項目", "平均(ms)", "最速(ms)", "最遅(ms)", "σ", "スコア", "評価", "安定性"]
+        lines = [",".join(headers)]
+        for row in self.last_rows:
+            fields = [
+                row["name"],
+                f"{row['mean_ms']:.1f}",
+                f"{row['min_ms']:.1f}",
+                f"{row['max_ms']:.1f}",
+                f"{row['sigma']:.2f}",
+                str(row["score"]),
+                row["grade"],
+                row["stability"],
+            ]
+            escaped = []
+            for value in fields:
+                text = str(value)
+                if any(ch in text for ch in [",", "\"", "\n"]):
+                    text = "\"" + text.replace("\"", "\"\"") + "\""
+                escaped.append(text)
+            lines.append(",".join(escaped))
+        try:
+            with open(save_path, "w", encoding="utf-8-sig", newline="") as f:
+                f.write("\n".join(lines))
+            QMessageBox.information(self, "保存完了", f"CSVを保存しました:\n{save_path}")
+        except Exception as e:
+            QMessageBox.warning(self, "保存エラー", f"CSV保存に失敗しました。\n{e}")
+
     def run_benchmark(self):
         self.run_btn.setEnabled(False)
         self.copy_btn.setEnabled(False)
+        self.export_btn.setEnabled(False)
         self.result_table.setRowCount(0)
         self.progress.setValue(0)
         QApplication.processEvents()
 
         tests = [
-            ("CPU", self._bench_prime),
-            ("HASH", self._bench_hash),
-            ("HASH-MT", self._bench_hash_mt),
-            ("JSON", self._bench_json),
-            ("REGEX", self._bench_regex),
-            ("COMP", self._bench_compress),
-            ("MEM", self._bench_memory),
-            ("IO", self._bench_io),
+            ("CPU", self._bench_prime, 1.4),
+            ("CPU-FP", self._bench_cpu_float, 1.2),
+            ("HASH", self._bench_hash, 1.0),
+            ("HASH-MT", self._bench_hash_mt, 1.2),
+            ("JSON", self._bench_json, 1.0),
+            ("REGEX", self._bench_regex, 0.8),
+            ("COMP", self._bench_compress, 1.0),
+            ("MEM", self._bench_memory, 1.1),
+            ("IO", self._bench_io, 1.0),
         ]
-        scores = []
+        weighted_scores = []
         rows_for_report = []
+        csv_rows = []
         repeat = self._mode_repeat()
-        for idx, (name, fn) in enumerate(tests):
-            total_ms = 0.0
+        warmup = self._mode_warmup()
+        total_steps = len(tests) * (repeat + warmup)
+        done = 0
+        for name, fn, weight in tests:
+            for _ in range(warmup):
+                fn()
+                done += 1
+                self.progress.setValue(int((done / total_steps) * 100))
+                QApplication.processEvents()
+
+            samples = []
             for _ in range(repeat):
-                total_ms += fn()
-            ms = total_ms / float(repeat)
+                samples.append(fn())
+                done += 1
+                self.progress.setValue(int((done / total_steps) * 100))
+                QApplication.processEvents()
+
+            ms = self._robust_mean(samples)
             score = self._calc_score(name, ms)
-            scores.append(score)
+            weighted_scores.append(score * weight)
             grade = self._grade(score)
+            min_ms = min(samples) if samples else ms
+            max_ms = max(samples) if samples else ms
+            sigma = statistics.pstdev(samples) if len(samples) > 1 else 0.0
+            stability = self._stability_tag(samples)
             row = self.result_table.rowCount()
             self.result_table.insertRow(row)
             self.result_table.setItem(row, 0, QTableWidgetItem(name))
             self.result_table.setItem(row, 1, QTableWidgetItem(f"{ms:.1f}"))
-            self.result_table.setItem(row, 2, QTableWidgetItem(str(score)))
-            self.result_table.setItem(row, 3, QTableWidgetItem(grade))
-            rows_for_report.append(f"{name}: {ms:.1f} ms / {score} ({grade})")
-            self.progress.setValue(int(((idx + 1) / len(tests)) * 100))
-            QApplication.processEvents()
+            self.result_table.setItem(row, 2, QTableWidgetItem(f"{min_ms:.1f}"))
+            self.result_table.setItem(row, 3, QTableWidgetItem(f"{max_ms:.1f}"))
+            self.result_table.setItem(row, 4, QTableWidgetItem(f"{sigma:.2f}"))
+            self.result_table.setItem(row, 5, QTableWidgetItem(str(score)))
+            self.result_table.setItem(row, 6, QTableWidgetItem(f"{grade} / {stability}"))
+            csv_rows.append({
+                "name": name,
+                "mean_ms": ms,
+                "min_ms": min_ms,
+                "max_ms": max_ms,
+                "sigma": sigma,
+                "score": score,
+                "grade": grade,
+                "stability": stability,
+            })
+            rows_for_report.append(
+                f"{name}: mean={ms:.1f} ms, min={min_ms:.1f}, max={max_ms:.1f}, sigma={sigma:.2f}, score={score}, grade={grade}, stability={stability}"
+            )
 
-        total = int(sum(scores) / len(scores)) if scores else 0
+        total = int(sum(weighted_scores) / max(sum(w for _, _, w in tests), 1.0)) if weighted_scores else 0
         total_grade = self._grade(total)
-        self.summary.setText(f"総合スコア: {total} ({total_grade})")
+        self.summary.setText(f"総合スコア: {total} ({total_grade}) / repeat={repeat}, warmup={warmup}")
         report = [
             f"VERX Benchmark [{self.mode_combo.currentText()}]",
-            f"CPU logical cores: {os.cpu_count() or 1}",
+            f"CPU: {platform.processor() or 'Unknown CPU'}",
+            f"Logical cores: {os.cpu_count() or 1}",
+            f"OS: {platform.system()} {platform.release()}",
             f"Total: {total} ({total_grade})",
         ] + rows_for_report
         self.last_report = "\n".join(report)
+        self.last_rows = csv_rows
         self.copy_btn.setEnabled(True)
+        self.export_btn.setEnabled(True)
         self.run_btn.setEnabled(True)
 
 # ============================================================
@@ -3411,6 +3645,33 @@ class WebEngineView(QWebEngineView):
             return self.auto_refresh_timer.interval() // 1000
         return 0
 
+    def createWindow(self, window_type):
+        if not self.main_window:
+            return super().createWindow(window_type)
+        page = QWebEnginePage
+        tab_types = {
+            page.WebWindowType.WebBrowserTab,
+            page.WebWindowType.WebBrowserBackgroundTab,
+            page.WebWindowType.WebBrowserWindow,
+            page.WebWindowType.WebDialog,
+        }
+        if window_type not in tab_types:
+            return super().createWindow(window_type)
+
+        current_index = self.main_window.tabs.currentIndex()
+        if self.is_private:
+            self.main_window.add_private_tab(QUrl("about:blank"))
+        else:
+            self.main_window.add_new_tab(QUrl("about:blank"), "新しいタブ")
+        new_browser = self.main_window.tabs.currentWidget()
+
+        if window_type == page.WebWindowType.WebBrowserBackgroundTab and current_index >= 0:
+            self.main_window.tabs.setCurrentIndex(current_index)
+
+        if isinstance(new_browser, QWebEngineView):
+            return new_browser
+        return super().createWindow(window_type)
+
 # ============================================================
 # ページ内検索ウィジェット
 # ============================================================
@@ -3465,7 +3726,7 @@ class SidePanel(QWidget):
         self.main_window = main_window
         self.setObjectName("SidePanel")
         self.setMinimumWidth(250)
-        self.setMaximumWidth(400)
+        self.setMaximumWidth(1200)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -3474,6 +3735,9 @@ class SidePanel(QWidget):
         # Tab switcher for side panel
         self.panel_tabs = QTabWidget()
         self.panel_tabs.setTabPosition(QTabWidget.TabPosition.North)
+        self.panel_tabs.tabBar().setExpanding(False)
+        self.panel_tabs.tabBar().setUsesScrollButtons(True)
+        self.panel_tabs.tabBar().setElideMode(Qt.TextElideMode.ElideRight)
 
         self.notes_panel = NotesPanel()
         self.download_panel = DownloadManagerPanel()
@@ -3484,15 +3748,27 @@ class SidePanel(QWidget):
         self.panel_tabs.addTab(self.download_panel, qta.icon('fa5s.download'), "ダウンロード")
         self.panel_tabs.addTab(self.tools_placeholder, qta.icon('fa5s.toolbox'), "Tools Hub")
         self.tools_tab_index = self.panel_tabs.indexOf(self.tools_placeholder)
+        self.panel_tabs.currentChanged.connect(self._on_tab_changed)
 
         layout.addWidget(self.panel_tabs)
+
+    def _on_tab_changed(self, index):
+        if index != self.tools_tab_index or self.tools_panel is not None:
+            return
+        if self.main_window and not self.main_window.is_tool_feature_enabled('tools_hub'):
+            return
+        self.ensure_tools_panel()
 
     def ensure_tools_panel(self):
         if self.tools_panel is not None:
             return self.tools_panel
         current_index = self.panel_tabs.currentIndex()
+        placeholder_index = self.panel_tabs.indexOf(self.tools_placeholder)
+        if placeholder_index != -1:
+            self.tools_tab_index = placeholder_index
         self.tools_panel = ToolsHubPanel(main_window=self.main_window)
-        self.panel_tabs.removeTab(self.tools_tab_index)
+        if placeholder_index != -1:
+            self.panel_tabs.removeTab(placeholder_index)
         self.panel_tabs.insertTab(self.tools_tab_index, self.tools_panel, qta.icon('fa5s.toolbox'), "Tools Hub")
         if current_index == self.tools_tab_index:
             self.panel_tabs.setCurrentWidget(self.tools_panel)
@@ -3712,6 +3988,7 @@ class MainWindow(QMainWindow):
         make_action("Ctrl+K", self.open_command_palette)
         make_action("Ctrl+Alt+L", self.show_reading_list_dialog)
         make_action("Ctrl+Alt+B", self.open_benchmark_dialog)
+        make_action("Ctrl+Shift+D", self.duplicate_current_tab)
 
     def setup_main_menu(self):
         self.main_menu = QMenu(self)
@@ -3815,6 +4092,10 @@ class MainWindow(QMainWindow):
         pin_action.triggered.connect(self.pin_current_tab)
         tools_menu.addAction(pin_action)
 
+        duplicate_tab_action = QAction(qta.icon('fa5s.clone'), "現在タブを複製 (Ctrl+Shift+D)", self)
+        duplicate_tab_action.triggered.connect(self.duplicate_current_tab)
+        tools_menu.addAction(duplicate_tab_action)
+
         reload_all_action = QAction(qta.icon('fa5s.sync'), "全タブを再読み込み", self)
         reload_all_action.triggered.connect(self.reload_all_tabs)
         tools_menu.addAction(reload_all_action)
@@ -3872,6 +4153,10 @@ class MainWindow(QMainWindow):
         benchmark_action = QAction(qta.icon('fa5s.tachometer-alt'), "PCベンチマーク (Ctrl+Alt+B)", self)
         benchmark_action.triggered.connect(self.open_benchmark_dialog)
         tools_menu.addAction(benchmark_action)
+
+        random_bookmark_action = QAction(qta.icon('fa5s.star'), "ランダムなブックマークを開く", self)
+        random_bookmark_action.triggered.connect(self.open_random_bookmark)
+        tools_menu.addAction(random_bookmark_action)
 
         customize_home_action = QAction(qta.icon('fa5s.sliders-h'), "ホームをカスタマイズ", self)
         customize_home_action.triggered.connect(self.customize_verx_home)
@@ -3969,10 +4254,6 @@ class MainWindow(QMainWindow):
         verx_home_btn = QAction(qta.icon('fa5s.home'), "VerX Homeを開く (Ctrl+Alt+H)", self)
         verx_home_btn.triggered.connect(self.open_verx_home)
         self.toolbar.addAction(verx_home_btn)
-
-        dashboard_btn = QAction(qta.icon('fa5s.tachometer-alt'), "ダッシュボードを開く (Ctrl+Shift+E)", self)
-        dashboard_btn.triggered.connect(self.open_dashboard_tab)
-        self.toolbar.addAction(dashboard_btn)
 
         workspace_btn = QAction(qta.icon('fa5s.layer-group'), "ワークスペース管理 (Ctrl+Alt+W)", self)
         workspace_btn.triggered.connect(self.show_workspace_manager_dialog)
@@ -4639,6 +4920,9 @@ class MainWindow(QMainWindow):
         close_others_action = context_menu.addAction("他のタブを閉じる")
         close_others_action.triggered.connect(lambda: self.close_other_tabs(index))
 
+        close_left_action = context_menu.addAction("左側のタブを閉じる")
+        close_left_action.triggered.connect(lambda: self.close_tabs_to_left(index))
+
         close_right_action = context_menu.addAction("右側のタブを閉じる")
         close_right_action.triggered.connect(lambda: self.close_tabs_to_right(index))
 
@@ -4655,6 +4939,9 @@ class MainWindow(QMainWindow):
             {"label": "開く: ワークスペース管理", "search": "workspace", "kind": "action", "action": "open_workspaces"},
             {"label": "開く: リーディングリスト", "search": "reading list", "kind": "action", "action": "open_reading_list"},
             {"label": "開く: PCベンチマーク", "search": "benchmark pc speed", "kind": "action", "action": "open_benchmark"},
+            {"label": "実行: 現在タブを複製", "search": "duplicate clone tab", "kind": "action", "action": "duplicate_tab"},
+            {"label": "実行: ランダムなブックマークを開く", "search": "bookmark random", "kind": "action", "action": "open_random_bookmark"},
+            {"label": "実行: 右側のタブを閉じる", "search": "close right tabs", "kind": "action", "action": "close_tabs_right"},
             {"label": "実行: 現在ページをリーディングリストへ追加", "search": "read later save", "kind": "action", "action": "add_reading"},
             {"label": "開く: ホームカスタマイズ", "search": "home customize", "kind": "action", "action": "customize_home"},
             {"label": "開く: コマンドヘルプ", "search": "url command help", "kind": "action", "action": "url_help"},
@@ -4730,6 +5017,12 @@ class MainWindow(QMainWindow):
             self.show_url_command_help()
         elif action == "open_benchmark":
             self.open_benchmark_dialog()
+        elif action == "duplicate_tab":
+            self.duplicate_current_tab()
+        elif action == "open_random_bookmark":
+            self.open_random_bookmark()
+        elif action == "close_tabs_right":
+            self.close_tabs_to_right(self.tabs.currentIndex())
 
     def open_command_palette(self):
         dialog = CommandPaletteDialog(self, self)
@@ -4757,6 +5050,24 @@ class MainWindow(QMainWindow):
         })
         self.save_reading_list()
         self.status_bar.showMessage("リーディングリストに追加しました", 2200)
+
+    def duplicate_current_tab(self):
+        browser = self.tabs.currentWidget()
+        if not browser:
+            return
+        title = browser.page().title() or self.tabs.tabText(self.tabs.currentIndex()) or "複製"
+        self.add_new_tab(browser.url(), title)
+
+    def open_random_bookmark(self):
+        if not self.bookmarks:
+            self.status_bar.showMessage("ブックマークがありません", 2200)
+            return
+        selected = random.choice(self.bookmarks)
+        url = str(selected.get("url", "")).strip()
+        if not url:
+            self.status_bar.showMessage("有効なブックマークURLがありません", 2200)
+            return
+        self.add_new_tab(QUrl(url), str(selected.get("title", "Bookmark")))
 
     def show_reading_list_dialog(self):
         dialog = ReadingListDialog(self, self)
@@ -5297,11 +5608,13 @@ class MainWindow(QMainWindow):
         browser.setHtml(home_html, QUrl("verx://home"))
         i = self.tabs.addTab(browser, localize_text_value("VerX Home", self.language))
         self.tabs.setCurrentIndex(i)
-        browser.page().titleChanged.connect(lambda title, b=browser: self.handle_title_change(title, b))
-        browser.urlChanged.connect(lambda url, b=browser: self.update_url_bar(url, b))
-        browser.urlChanged.connect(lambda url, b=browser: self.update_status_url(url, b))
-        browser.loadStarted.connect(lambda: self.load_indicator.setText("⟳ 読み込み中..."))
-        browser.loadFinished.connect(lambda ok: self.load_indicator.setText(""))
+        self._connect_browser_signals(browser, track_history=False)
+        self.save_session(dirty=True)
+
+    def _is_verx_home_url(self, qurl):
+        if not isinstance(qurl, QUrl):
+            return False
+        return qurl.scheme() == "verx" and qurl.host() == "home"
 
     def open_dashboard_tab(self):
         self.open_verx_home()
@@ -5420,13 +5733,16 @@ class MainWindow(QMainWindow):
             ":download-sort\n"
             ":benchmark\n"
             ":reader / :snapshot / :snapshots\n"
-            ":reloadall / :muteall / :unmuteall\n"
+            ":reloadall / :muteall / :unmuteall / :mute\n"
+            ":dup / :closeleft / :closeright / :closeothers\n"
             ":site-save / :site-clear / :site-notify on|off\n"
             ":yt <query> / :wiki <query> / :gh <query>\n"
             ":new <url> / :private <url>\n"
-            ":calc <expr>\n"
+            ":calc <expr> / :zoom in|out|reset|<percent>\n"
+            ":randpw [len] / :hash <text>\n"
+            ":bookmark-random / :today\n"
             ":bookmark / :history / :tabman\n"
-            ":copyurl / :copytitleurl\n"
+            ":copyurl / :copytitleurl / :copymd\n"
             ":savehtml / :savepdf"
         )
         QMessageBox.information(self, "URLコマンド", help_text)
@@ -5534,11 +5850,30 @@ class MainWindow(QMainWindow):
         if cmd in ("reloadall", "ra"):
             self.reload_all_tabs()
             return True
+        if cmd == "dup":
+            self.duplicate_current_tab()
+            return True
+        if cmd == "closeleft":
+            self.close_tabs_to_left(self.tabs.currentIndex())
+            return True
+        if cmd in ("closeright", "cright"):
+            self.close_tabs_to_right(self.tabs.currentIndex())
+            return True
+        if cmd in ("closeothers", "conly"):
+            self.close_other_tabs(self.tabs.currentIndex())
+            return True
         if cmd == "muteall":
             self.mute_all_tabs()
             return True
         if cmd == "unmuteall":
             self.unmute_all_tabs()
+            return True
+        if cmd == "mute":
+            browser = self.tabs.currentWidget()
+            if browser:
+                now_muted = not browser.page().isAudioMuted()
+                browser.page().setAudioMuted(now_muted)
+                self.status_bar.showMessage("現在タブをミュート" if now_muted else "現在タブのミュート解除", 2000)
             return True
         if cmd == "yt" and arg:
             self.add_new_tab(QUrl(f"https://www.youtube.com/results?search_query={quote_plus(arg)}"), "YouTube")
@@ -5563,6 +5898,55 @@ class MainWindow(QMainWindow):
             except Exception as e:
                 self.status_bar.showMessage(f"計算エラー: {e}", 5000)
             return True
+        if cmd == "zoom":
+            v = arg.strip().lower()
+            if v in ("in", "+"):
+                self.zoom_in()
+                return True
+            if v in ("out", "-"):
+                self.zoom_out()
+                return True
+            if v in ("reset", "100"):
+                self.reset_zoom()
+                return True
+            try:
+                percent = float(v.replace("%", ""))
+                browser = self.tabs.currentWidget()
+                if browser:
+                    factor = max(25.0, min(percent, 500.0)) / 100.0
+                    browser.setZoomFactor(factor)
+                    self.update_zoom_label(browser)
+                return True
+            except ValueError:
+                self.status_bar.showMessage("Usage: :zoom in|out|reset|<percent>", 3000)
+                return True
+        if cmd == "randpw":
+            try:
+                length = int(arg) if arg else 20
+            except ValueError:
+                length = 20
+            length = max(8, min(length, 128))
+            alphabet = string.ascii_letters + string.digits + "!@#$%^&*()-_=+[]{};:,.?"
+            password = "".join(random.choice(alphabet) for _ in range(length))
+            QApplication.clipboard().setText(password)
+            self.url_bar.setText(password)
+            self.status_bar.showMessage(f"ランダムパスワードを生成してコピーしました (len={length})", 3000)
+            return True
+        if cmd == "hash" and arg:
+            digest = hashlib.sha256(arg.encode("utf-8")).hexdigest()
+            QApplication.clipboard().setText(digest)
+            self.url_bar.setText(digest)
+            self.status_bar.showMessage("SHA256を生成してコピーしました", 3000)
+            return True
+        if cmd == "bookmark-random":
+            self.open_random_bookmark()
+            return True
+        if cmd == "today":
+            now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            QApplication.clipboard().setText(now)
+            self.url_bar.setText(now)
+            self.status_bar.showMessage("現在日時をコピーしました", 2500)
+            return True
         if cmd == "bookmark":
             self.add_bookmark()
             return True
@@ -5577,6 +5961,9 @@ class MainWindow(QMainWindow):
             return True
         if cmd == "copytitleurl":
             self.copy_page_title_and_url()
+            return True
+        if cmd in ("copymd", "md"):
+            self.copy_page_markdown_link()
             return True
         if cmd == "savehtml":
             self.save_current_page_html()
@@ -5877,7 +6264,16 @@ class MainWindow(QMainWindow):
         browser.loadFinished.connect(lambda ok: self.save_session(dirty=True))
 
     def add_new_tab(self, qurl=None, label="新しいタブ"):
-        if qurl is None:
+        if qurl is None or isinstance(qurl, bool):
+            qurl = QUrl(self.new_tab_url)
+        elif isinstance(qurl, str):
+            qurl = QUrl.fromUserInput(qurl)
+        elif not isinstance(qurl, QUrl):
+            qurl = QUrl(self.new_tab_url)
+        if self._is_verx_home_url(qurl):
+            self.open_verx_home()
+            return
+        if not qurl.isValid() or not qurl.toString().strip():
             qurl = QUrl(self.new_tab_url)
         browser = self._make_browser(is_private=False)
         browser.setUrl(qurl)
@@ -5979,6 +6375,10 @@ class MainWindow(QMainWindow):
         for i in range(self.tabs.count() - 1, -1, -1):
             if i != index_to_keep:
                 self.close_current_tab(i)
+
+    def close_tabs_to_left(self, index):
+        for i in range(index - 1, -1, -1):
+            self.close_current_tab(i)
 
     def close_tabs_to_right(self, index):
         for i in range(self.tabs.count() - 1, index, -1):
