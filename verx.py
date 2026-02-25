@@ -16,6 +16,8 @@ import threading
 import statistics
 import platform
 import math
+import difflib
+from collections import Counter
 from functools import partial
 from datetime import datetime
 from urllib.parse import quote_plus, unquote_plus
@@ -1864,6 +1866,34 @@ class ToolsHubPanel(QWidget):
         quick_copy_btn.clicked.connect(lambda: QApplication.clipboard().setText(self.quick_output.toPlainText()))
         quick_layout.addWidget(quick_copy_btn)
         layout.addWidget(quick_group)
+
+        diff_group = QGroupBox("テキスト差分チェッカー")
+        diff_layout = QVBoxLayout(diff_group)
+        diff_row = QHBoxLayout()
+        self.diff_left = QTextEdit()
+        self.diff_left.setPlaceholderText("テキストA")
+        diff_row.addWidget(self.diff_left)
+        self.diff_right = QTextEdit()
+        self.diff_right.setPlaceholderText("テキストB")
+        diff_row.addWidget(self.diff_right)
+        diff_layout.addLayout(diff_row)
+        diff_btn_row = QHBoxLayout()
+        diff_btn = QPushButton("差分を比較")
+        diff_btn.clicked.connect(self.compare_text_diff)
+        diff_btn_row.addWidget(diff_btn)
+        swap_diff_btn = QPushButton("左右を入れ替え")
+        swap_diff_btn.setObjectName("secondary_btn")
+        swap_diff_btn.clicked.connect(self.swap_diff_inputs)
+        diff_btn_row.addWidget(swap_diff_btn)
+        copy_diff_btn = QPushButton("差分をコピー")
+        copy_diff_btn.setObjectName("secondary_btn")
+        copy_diff_btn.clicked.connect(lambda: QApplication.clipboard().setText(self.diff_output.toPlainText()))
+        diff_btn_row.addWidget(copy_diff_btn)
+        diff_layout.addLayout(diff_btn_row)
+        self.diff_output = QTextEdit()
+        self.diff_output.setPlaceholderText("差分結果...")
+        diff_layout.addWidget(self.diff_output)
+        layout.addWidget(diff_group)
         layout.addStretch()
 
     def _open_url(self, url):
@@ -2142,6 +2172,24 @@ class ToolsHubPanel(QWidget):
     def quick_reverse_lines(self):
         lines = self.quick_input.toPlainText().splitlines()
         self.quick_output.setPlainText("\n".join(reversed(lines)))
+
+    def compare_text_diff(self):
+        left_lines = self.diff_left.toPlainText().splitlines()
+        right_lines = self.diff_right.toPlainText().splitlines()
+        if not left_lines and not right_lines:
+            self.diff_output.setPlainText("比較対象テキストがありません")
+            return
+        diff = list(difflib.unified_diff(left_lines, right_lines, fromfile="A", tofile="B", lineterm=""))
+        if not diff:
+            self.diff_output.setPlainText("差分はありません")
+            return
+        self.diff_output.setPlainText("\n".join(diff))
+
+    def swap_diff_inputs(self):
+        left_text = self.diff_left.toPlainText()
+        right_text = self.diff_right.toPlainText()
+        self.diff_left.setPlainText(right_text)
+        self.diff_right.setPlainText(left_text)
 
 # ============================================================
 # タブマネージャーダイアログ
@@ -4158,6 +4206,22 @@ class MainWindow(QMainWindow):
         random_bookmark_action.triggered.connect(self.open_random_bookmark)
         tools_menu.addAction(random_bookmark_action)
 
+        cleanup_tabs_action = QAction(qta.icon('fa5s.broom'), "重複タブを整理", self)
+        cleanup_tabs_action.triggered.connect(self.cleanup_duplicate_tabs)
+        tools_menu.addAction(cleanup_tabs_action)
+
+        tab_roulette_action = QAction(qta.icon('fa5s.dice'), "タブルーレット", self)
+        tab_roulette_action.triggered.connect(self.tab_roulette)
+        tools_menu.addAction(tab_roulette_action)
+
+        focus_mode_action = QAction(qta.icon('fa5s.bullseye'), "フォーカスモード開始", self)
+        focus_mode_action.triggered.connect(self.enter_focus_mode)
+        tools_menu.addAction(focus_mode_action)
+
+        session_report_action = QAction(qta.icon('fa5s.chart-pie'), "セッション分析レポートを作成", self)
+        session_report_action.triggered.connect(self.show_session_insight_report)
+        tools_menu.addAction(session_report_action)
+
         customize_home_action = QAction(qta.icon('fa5s.sliders-h'), "ホームをカスタマイズ", self)
         customize_home_action.triggered.connect(self.customize_verx_home)
         tools_menu.addAction(customize_home_action)
@@ -4652,7 +4716,7 @@ class MainWindow(QMainWindow):
                 self.status_bar.hide()
 
             # タブ幅更新
-            self.tabs.tabBar().setStyleSheet(f"QTabBar::tab {{ max-width: {self.max_tab_width}px; }}")
+            self.apply_tab_bar_style()
             self.apply_tab_bar_position()
             self.apply_localization_ui()
             self.apply_tool_settings_ui()
@@ -4744,6 +4808,25 @@ class MainWindow(QMainWindow):
         self.tab_bar_position = pos_key
         if hasattr(self, 'tabs') and self.tabs:
             self.tabs.setTabPosition(pos_map[pos_key])
+            self.apply_tab_bar_style()
+
+    def apply_tab_bar_style(self):
+        if not hasattr(self, 'tabs') or not self.tabs:
+            return
+        is_vertical = self.tab_bar_position in ('left', 'right')
+        if is_vertical:
+            # Vertical tabs become visually too thick with wide desktop tab widths.
+            vertical_max = max(96, min(int(self.max_tab_width), 140))
+            style = (
+                "QTabBar::tab { "
+                f"max-width: {vertical_max}px; "
+                "min-width: 96px; "
+                "padding: 6px 10px; "
+                "}"
+            )
+        else:
+            style = f"QTabBar::tab {{ max-width: {int(self.max_tab_width)}px; }}"
+        self.tabs.tabBar().setStyleSheet(style)
 
     def is_tool_feature_enabled(self, key):
         return bool(self.tool_feature_flags.get(key, True))
@@ -4945,6 +5028,10 @@ class MainWindow(QMainWindow):
             {"label": "実行: 現在ページをリーディングリストへ追加", "search": "read later save", "kind": "action", "action": "add_reading"},
             {"label": "開く: ホームカスタマイズ", "search": "home customize", "kind": "action", "action": "customize_home"},
             {"label": "開く: コマンドヘルプ", "search": "url command help", "kind": "action", "action": "url_help"},
+            {"label": "実行: 重複タブを整理", "search": "cleanup duplicate tabs", "kind": "action", "action": "cleanup_tabs"},
+            {"label": "実行: タブルーレット", "search": "tab roulette random jump", "kind": "action", "action": "tab_roulette"},
+            {"label": "実行: フォーカスモード開始", "search": "focus mode distraction", "kind": "action", "action": "focus_mode"},
+            {"label": "実行: セッション分析レポート", "search": "session insight report analytics", "kind": "action", "action": "session_report"},
         ]
         for b in self.bookmarks[-80:]:
             title = str(b.get("title", "Untitled"))
@@ -5023,6 +5110,14 @@ class MainWindow(QMainWindow):
             self.open_random_bookmark()
         elif action == "close_tabs_right":
             self.close_tabs_to_right(self.tabs.currentIndex())
+        elif action == "cleanup_tabs":
+            self.cleanup_duplicate_tabs()
+        elif action == "tab_roulette":
+            self.tab_roulette()
+        elif action == "focus_mode":
+            self.enter_focus_mode()
+        elif action == "session_report":
+            self.show_session_insight_report()
 
     def open_command_palette(self):
         dialog = CommandPaletteDialog(self, self)
@@ -5068,6 +5163,104 @@ class MainWindow(QMainWindow):
             self.status_bar.showMessage("有効なブックマークURLがありません", 2200)
             return
         self.add_new_tab(QUrl(url), str(selected.get("title", "Bookmark")))
+
+    def cleanup_duplicate_tabs(self):
+        if self.tabs.count() < 2:
+            self.status_bar.showMessage("整理対象のタブがありません", 2200)
+            return
+        seen = set()
+        targets = []
+        for i in range(self.tabs.count()):
+            browser = self.tabs.widget(i)
+            if not browser or browser.is_private or i in self.pinned_tabs:
+                continue
+            url = browser.url().toString().strip()
+            if not url or url == "about:blank":
+                continue
+            key = url.lower()
+            if key in seen:
+                targets.append(i)
+            else:
+                seen.add(key)
+        for i in reversed(targets):
+            self.close_current_tab(i)
+        self.status_bar.showMessage(f"重複タブを{len(targets)}個整理しました", 2600)
+
+    def tab_roulette(self):
+        candidates = []
+        for i in range(self.tabs.count()):
+            browser = self.tabs.widget(i)
+            if not browser:
+                continue
+            url = browser.url().toString().strip()
+            if not url or url == "about:blank":
+                continue
+            candidates.append(i)
+        if not candidates:
+            self.status_bar.showMessage("移動できるタブがありません", 2200)
+            return
+        target = random.choice(candidates)
+        self.tabs.setCurrentIndex(target)
+        self.status_bar.showMessage(f"タブルーレット: タブ {target + 1} へ移動", 2200)
+
+    def enter_focus_mode(self):
+        current = self.tabs.currentIndex()
+        if current < 0:
+            return
+        closed = 0
+        for i in range(self.tabs.count() - 1, -1, -1):
+            if i == current:
+                continue
+            if i in self.pinned_tabs:
+                continue
+            browser = self.tabs.widget(i)
+            if not browser or browser.is_private:
+                continue
+            self.close_current_tab(i)
+            closed += 1
+        self.status_bar.showMessage(f"フォーカスモード: {closed} タブを閉じました", 2600)
+
+    def build_session_insight_report(self):
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        open_tabs = self.tabs.count()
+        private_tabs = 0
+        regular_domains = []
+        for i in range(self.tabs.count()):
+            browser = self.tabs.widget(i)
+            if not browser:
+                continue
+            if browser.is_private:
+                private_tabs += 1
+                continue
+            host = (browser.url().host() or "").lower()
+            if host:
+                regular_domains.append(host)
+        bookmark_domains = [(QUrl(str(b.get("url", ""))).host() or "").lower() for b in self.bookmarks]
+        history_domains = [(QUrl(str(h.get("url", ""))).host() or "").lower() for h in self.history[-300:]]
+        counter = Counter(x for x in (regular_domains + bookmark_domains + history_domains) if x)
+        top_domains = counter.most_common(8)
+        lines = [
+            f"VERX Session Insight - {now}",
+            f"Open Tabs: {open_tabs}",
+            f"Private Tabs: {private_tabs}",
+            f"Bookmarks: {len(self.bookmarks)}",
+            f"History Items: {len(self.history)}",
+            f"Workspaces: {len(self.workspaces)}",
+            f"Reading List: {len(self.reading_list)}",
+            "",
+            "Top Domains:",
+        ]
+        if top_domains:
+            lines.extend([f"- {domain}: {count}" for domain, count in top_domains])
+        else:
+            lines.append("- (none)")
+        return "\n".join(lines)
+
+    def show_session_insight_report(self):
+        report = self.build_session_insight_report()
+        QApplication.clipboard().setText(report)
+        QMessageBox.information(self, "セッション分析レポート", report)
+        self.status_bar.showMessage("セッション分析レポートをクリップボードへコピーしました", 2600)
 
     def show_reading_list_dialog(self):
         dialog = ReadingListDialog(self, self)
@@ -5429,7 +5622,7 @@ class MainWindow(QMainWindow):
                 self.status_bar.show()
             else:
                 self.status_bar.hide()
-            self.tabs.tabBar().setStyleSheet(f"QTabBar::tab {{ max-width: {self.max_tab_width}px; }}")
+            self.apply_tab_bar_style()
             self.apply_tab_bar_position()
             self.apply_localization_ui()
             self.apply_tool_settings_ui()
@@ -5741,6 +5934,8 @@ class MainWindow(QMainWindow):
             ":calc <expr> / :zoom in|out|reset|<percent>\n"
             ":randpw [len] / :hash <text>\n"
             ":bookmark-random / :today\n"
+            ":tab-cleanup / :tab-roulette / :focus\n"
+            ":session-report\n"
             ":bookmark / :history / :tabman\n"
             ":copyurl / :copytitleurl / :copymd\n"
             ":savehtml / :savepdf"
@@ -5940,6 +6135,18 @@ class MainWindow(QMainWindow):
             return True
         if cmd == "bookmark-random":
             self.open_random_bookmark()
+            return True
+        if cmd in ("tab-cleanup", "cleanup-tabs"):
+            self.cleanup_duplicate_tabs()
+            return True
+        if cmd in ("tab-roulette", "roulette"):
+            self.tab_roulette()
+            return True
+        if cmd in ("focus", "focus-mode"):
+            self.enter_focus_mode()
+            return True
+        if cmd in ("session-report", "insight"):
+            self.show_session_insight_report()
             return True
         if cmd == "today":
             now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
