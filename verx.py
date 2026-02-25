@@ -8,6 +8,11 @@ import base64
 import hashlib
 import uuid
 import html
+import time
+import re
+import zlib
+import tempfile
+import threading
 from functools import partial
 from datetime import datetime
 from urllib.parse import quote_plus, unquote_plus
@@ -24,7 +29,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QToolBar,
                                QSpinBox, QComboBox, QProgressBar, QListWidget, QListWidgetItem,
                                QDockWidget, QSlider, QStatusBar, QRadioButton, QButtonGroup, QStackedWidget,
                                QInputDialog, QColorDialog)
-from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineUrlRequestInterceptor
+from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineUrlRequestInterceptor, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtGui import QAction, QKeySequence, QColor, QPalette, QFont, QIcon
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
@@ -33,9 +38,11 @@ SETTINGS_FILE = "settings.json"
 BOOKMARKS_FILE = "bookmarks.json"
 HISTORY_FILE = "history.json"
 SESSION_FILE = "session.json"
+SESSION_STATE_FILE = "session_state.json"
 NOTES_FILE = "notes.json"
 SNAPSHOTS_FILE = "snapshots.json"
 WORKSPACES_FILE = "workspaces.json"
+READING_LIST_FILE = "reading_list.json"
 DEFAULT_URL = "https://www.google.com"
 
 MAX_HISTORY_ENTRIES = 1000
@@ -51,6 +58,15 @@ DEFAULT_TOOL_FEATURE_FLAGS = {
     'translate': True,
     'bulk_tab_tools': True,
     'url_commands': True,
+}
+
+DEFAULT_HOME_CARD_VISIBILITY = {
+    "kpis": True,
+    "quick_actions": True,
+    "recent_bookmarks": True,
+    "recent_history": True,
+    "workspaces": True,
+    "search_results": True,
 }
 
 SUPPORTED_LANGUAGES = ("ja", "en")
@@ -206,7 +222,7 @@ UI_TEXT_PAIRS = [
     ("ホーム", "Home"),
     ("ブックマーク", "Bookmarks"),
     ("ワークスペース", "Workspace"),
-    ("Workspaces", "ワークスペース"),
+    ("ワークスペース一覧", "Workspaces"),
     ("ページ翻訳", "Translate Page"),
     ("スクリーンショット", "Screenshot"),
     ("ページソース表示", "View Page Source"),
@@ -336,22 +352,58 @@ UI_TEXT_PAIRS = [
     ("スクリーンショットの保存に失敗しました:", "Failed to save screenshot:"),
     ("エラー", "Error"),
     ("クイックリンク", "Quick Links"),
+    ("クイックアクション", "Quick Actions"),
+    ("ホームをカスタマイズ", "Customize Home"),
+    ("このサイト設定を保存", "Save Site Settings"),
+    ("このサイト設定を削除", "Clear Site Settings"),
+    ("このサイトの通知を許可", "Allow Notifications for This Site"),
+    ("このサイトの通知をブロック", "Block Notifications for This Site"),
+    ("セッション復元", "Session Restore"),
+    ("前回の終了が異常だったため、タブを復元しました。", "Previous shutdown was unexpected. Tabs were restored."),
+    ("サイト別設定を保存しました: ", "Saved site settings: "),
+    ("サイト別設定を削除しました: ", "Cleared site settings: "),
+    ("通知設定を保存しました: ", "Saved notification setting: "),
+    ("VerXホーム表示を更新しました", "Updated VerX Home layout"),
+    ("ホームカード表示", "Home Card Visibility"),
+    ("クイックリンク固定 (1行: 名前|URL)", "Pinned Quick Links (one per line: Name|URL)"),
+    ("ホームカスタマイズ", "Customize Home"),
+    ("検索結果", "Search Results"),
+    ("検索一致なし", "No matching results"),
+    ("検索結果を開く", "Open Search Result"),
+    ("PCベンチマーク", "PC Benchmark"),
+    ("PCベンチマーク (Ctrl+Alt+B)", "PC Benchmark (Ctrl+Alt+B)"),
+    ("コマンドパレット", "Command Palette"),
+    ("コマンドパレット (Ctrl+K)", "Command Palette (Ctrl+K)"),
+    ("リーディングリスト", "Reading List"),
+    ("リーディングリストを開く (Ctrl+Alt+L)", "Open Reading List (Ctrl+Alt+L)"),
+    ("現在ページをリーディングリストへ追加", "Add Current Page to Reading List"),
+    ("ダウンロード自動仕分け設定", "Download Auto-sort Settings"),
     ("最近のブックマーク", "Recent Bookmarks"),
     ("最近の履歴", "Recent History"),
+    ("統合ホーム + ダッシュボード（ローカル検索対応）", "Unified Home + Dashboard with local search."),
+    ("カード、リンク、ブックマーク、履歴を検索...", "Search cards, links, bookmarks, history..."),
+    ("Web検索", "Web Search"),
+    ("開いているタブ", "Open Tabs"),
+    ("通常タブ", "Regular Tabs"),
+    ("履歴件数", "History Items"),
+    ("スナップショット", "Snapshots"),
+    ("タブ", "tabs"),
+    ("無題", "Untitled"),
     ("ブックマーク・履歴・ワークスペースへのクイックアクセス。", "Quick access to bookmarks, history, and workspaces."),
     ("VERXは、PythonとQtフレームワーク（PySide6）で構築された、多機能なウェブブラウザです。シークレットブラウジング、ダウンロードマネージャー、クイックメモ、テーマ切り替えなど多数の機能を搭載しています。", "VERX is a multi-feature web browser built with Python and Qt (PySide6). It includes private browsing, a download manager, quick notes, theme switching, and many more features."),
-    ("🎨 <b>テーマ切り替え</b> - ダーク/ライトモード対応<br>", "🎨 <b>Theme Switching</b> - Supports dark/light mode<br>"),
-    ("🔒 <b>シークレットタブ</b> - プライベートブラウジング<br>", "🔒 <b>Private Tabs</b> - Private browsing<br>"),
-    ("📥 <b>ダウンロードマネージャー</b> - 進捗表示付き<br>", "📥 <b>Download Manager</b> - With progress display<br>"),
-    ("📝 <b>クイックメモ</b> - サイドパネルでメモを管理<br>", "📝 <b>Quick Notes</b> - Manage notes in side panel<br>"),
-    ("🔄 <b>自動更新タイマー</b> - 指定間隔でページを自動更新<br>", "🔄 <b>Auto-refresh Timer</b> - Auto-reload pages at intervals<br>"),
-    ("📌 <b>タブのピン留め</b> - 重要なタブを固定<br>", "📌 <b>Pin Tabs</b> - Keep important tabs fixed<br>"),
-    ("🌐 <b>翻訳機能</b> - Google翻訳へのクイックアクセス<br>", "🌐 <b>Translation</b> - Quick access to Google Translate<br>"),
-    ("⌨️ <b>ショートカット一覧</b> - 全ショートカットを確認<br>", "⌨️ <b>Shortcut List</b> - View all shortcuts<br>"),
-    ("📊 <b>ステータスバー</b> - ロード状態・ズーム表示<br>", "📊 <b>Status Bar</b> - Load status and zoom display<br>"),
-    ("🎯 <b>スプリットビュー</b> - サイドパネルで情報整理<br>", "🎯 <b>Split View</b> - Organize info in side panel<br>"),
+    ("🏠 <b>VerXホーム統合</b> - ダッシュボードを統合し、ローカル検索を強化<br>", "🏠 <b>Unified VerX Home</b> - Merged dashboard and enhanced local search<br>"),
+    ("🔁 <b>セッション復元強化</b> - 異常終了後の復元と定期自動保存に対応<br>", "🔁 <b>Enhanced Session Restore</b> - Crash recovery and periodic auto-save<br>"),
+    ("🌍 <b>サイト別設定</b> - JavaScript・ズーム・ミュート・通知をサイトごとに保存<br>", "🌍 <b>Per-site Settings</b> - Save JavaScript, zoom, mute, and notifications per site<br>"),
+    ("🎛️ <b>ホームカスタマイズ</b> - カード表示切替とクイックリンク固定に対応<br>", "🎛️ <b>Home Customization</b> - Toggle cards and pin quick links<br>"),
+    ("🔎 <b>横断検索結果</b> - 履歴・ブックマーク・リンクを一括検索<br>", "🔎 <b>Cross-source Search</b> - Search history, bookmarks, and links together<br>"),
+    ("📐 <b>タブバー位置変更</b> - 上/左/右/下から選択可能<br>", "📐 <b>Tab Bar Position</b> - Choose top/left/right/bottom<br>"),
+    ("🎨 <b>アクセントカラー設定</b> - 好みの色に変更可能（再起動で完全反映）<br>", "🎨 <b>Accent Color</b> - Customize color (fully applied after restart)<br>"),
+    ("🧰 <b>ツール機能の個別ON/OFF</b> - 設定で各ツールを無効化可能<br>", "🧰 <b>Per-tool Enable/Disable</b> - Disable individual tools in settings<br>"),
+    ("🌐 <b>i18n強化</b> - 日本語/英語の表示を広範囲で統一<br>", "🌐 <b>Improved i18n</b> - More consistent Japanese/English localization<br>"),
+    ("🧭 <b>初回セットアップウィザード</b> - Next/Back形式で初期設定を案内<br>", "🧭 <b>First-run Setup Wizard</b> - Guided initial setup with Next/Back flow<br>"),
     ("技術情報", "Technical Information"),
-    ("v0.3の新機能", "New in v0.3"),
+    ("v0.4の新機能", "New in v0.4"),
+    ("最新の新機能", "Latest Features"),
     ("クレジットとライセンス", "Credits and License"),
     ("キーボードショートカット", "Keyboard Shortcuts"),
     ("操作", "Action"),
@@ -422,6 +474,9 @@ UI_TEXT_PAIRS = [
     ("履歴を検索...", "Search history..."),
     ("メモ", "Notes"),
     ("ダッシュボードを開く", "Open Dashboard"),
+    ("VerX Homeを開く", "Open VerX Home"),
+    ("VerX Homeを開く (Ctrl+Alt+H)", "Open VerX Home (Ctrl+Alt+H)"),
+    ("VerXホーム", "VerX Home"),
     ("現在のタブをワークスペース保存", "Save Current Tabs as Workspace"),
     ("ページ出力機能", "Page Export"),
     ("翻訳機能", "Translation"),
@@ -446,7 +501,7 @@ def localize_text_value(text, lang):
     if text in m:
         return m[text]
     out = text
-    for src, dst in m.items():
+    for src, dst in sorted(m.items(), key=lambda x: len(x[0]), reverse=True):
         if src and src in out:
             out = out.replace(src, dst)
     return out
@@ -1177,7 +1232,7 @@ class AboutTab(QWidget):
         title_text_layout.setSpacing(0)
         title_label = QLabel("VERX")
         title_label.setStyleSheet("font-size: 24pt; font-weight: bold;")
-        version_label = QLabel("Version 0.3")
+        version_label = QLabel("Version 4")
         version_label.setStyleSheet("font-size: 10pt; color: #a0a0a0;")
         title_text_layout.addWidget(title_label)
         title_text_layout.addWidget(version_label)
@@ -1200,19 +1255,19 @@ class AboutTab(QWidget):
         details_layout.addRow("PySide6 Version:", QLabel(PySide6Version))
         layout.addWidget(details_group)
 
-        features_group = QGroupBox("v0.3の新機能")
+        features_group = QGroupBox("最新の新機能")
         features_layout = QVBoxLayout(features_group)
         features_label = QLabel(
-            "🎨 <b>テーマ切り替え</b> - ダーク/ライトモード対応<br>"
-            "🔒 <b>シークレットタブ</b> - プライベートブラウジング<br>"
-            "📥 <b>ダウンロードマネージャー</b> - 進捗表示付き<br>"
-            "📝 <b>クイックメモ</b> - サイドパネルでメモを管理<br>"
-            "🔄 <b>自動更新タイマー</b> - 指定間隔でページを自動更新<br>"
-            "📌 <b>タブのピン留め</b> - 重要なタブを固定<br>"
-            "🌐 <b>翻訳機能</b> - Google翻訳へのクイックアクセス<br>"
-            "⌨️ <b>ショートカット一覧</b> - 全ショートカットを確認<br>"
-            "📊 <b>ステータスバー</b> - ロード状態・ズーム表示<br>"
-            "🎯 <b>スプリットビュー</b> - サイドパネルで情報整理<br>"
+            "🏠 <b>VerXホーム統合</b> - ダッシュボードを統合し、ローカル検索を強化<br>"
+            "🔁 <b>セッション復元強化</b> - 異常終了後の復元と定期自動保存に対応<br>"
+            "🌍 <b>サイト別設定</b> - JavaScript・ズーム・ミュート・通知をサイトごとに保存<br>"
+            "🎛️ <b>ホームカスタマイズ</b> - カード表示切替とクイックリンク固定に対応<br>"
+            "🔎 <b>横断検索結果</b> - 履歴・ブックマーク・リンクを一括検索<br>"
+            "📐 <b>タブバー位置変更</b> - 上/左/右/下から選択可能<br>"
+            "🎨 <b>アクセントカラー設定</b> - 好みの色に変更可能（再起動で完全反映）<br>"
+            "🧰 <b>ツール機能の個別ON/OFF</b> - 設定で各ツールを無効化可能<br>"
+            "🌐 <b>i18n強化</b> - 日本語/英語の表示を広範囲で統一<br>"
+            "🧭 <b>初回セットアップウィザード</b> - Next/Back形式で初期設定を案内<br>"
         )
         features_label.setWordWrap(True)
         features_layout.addWidget(features_label)
@@ -1288,6 +1343,9 @@ class ShortcutsDialog(QDialog):
             ("全タブをミュート", "Ctrl+Alt+M"),
             ("全タブのミュート解除", "Ctrl+Alt+U"),
             ("ダッシュボードを開く", "Ctrl+Shift+E"),
+            ("コマンドパレット", "Ctrl+K"),
+            ("リーディングリストを開く", "Ctrl+Alt+L"),
+            ("PCベンチマーク", "Ctrl+Alt+B"),
         ]
 
         table.setRowCount(len(shortcuts))
@@ -2259,6 +2317,463 @@ class WorkspaceManagerDialog(QDialog):
             self.populate()
 
 # ============================================================
+# コマンドパレット
+# ============================================================
+class CommandPaletteDialog(QDialog):
+    def __init__(self, main_window, parent=None):
+        super().__init__(parent)
+        self.main_window = main_window
+        self.setWindowTitle("コマンドパレット")
+        self.resize(700, 520)
+        layout = QVBoxLayout(self)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("機能・履歴・ブックマーク・ワークスペースを検索...")
+        layout.addWidget(self.search)
+        self.list_widget = QListWidget()
+        layout.addWidget(self.list_widget)
+        row = QHBoxLayout()
+        open_btn = QPushButton("実行")
+        open_btn.clicked.connect(self.execute_selected)
+        row.addWidget(open_btn)
+        close_btn = QPushButton("閉じる")
+        close_btn.setObjectName("secondary_btn")
+        close_btn.clicked.connect(self.reject)
+        row.addWidget(close_btn)
+        layout.addLayout(row)
+        self.items = []
+        self.search.textChanged.connect(self.populate)
+        self.search.returnPressed.connect(self.execute_selected)
+        self.list_widget.itemDoubleClicked.connect(lambda _item: self.execute_selected())
+        self.populate("")
+        self.search.setFocus()
+
+    def set_items(self, items):
+        self.items = items if isinstance(items, list) else []
+        self.populate(self.search.text())
+
+    def populate(self, query):
+        q = (query or "").strip().lower()
+        self.list_widget.clear()
+        for item in self.items:
+            if not isinstance(item, dict):
+                continue
+            text = str(item.get("label", ""))
+            key = str(item.get("search", text)).lower()
+            if q and q not in key:
+                continue
+            lw = QListWidgetItem(text)
+            lw.setData(Qt.ItemDataRole.UserRole, item)
+            self.list_widget.addItem(lw)
+        if self.list_widget.count() > 0:
+            self.list_widget.setCurrentRow(0)
+
+    def execute_selected(self):
+        item = self.list_widget.currentItem()
+        if not item:
+            return
+        payload = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(payload, dict):
+            self.main_window.execute_palette_item(payload)
+            self.accept()
+
+# ============================================================
+# リーディングリスト
+# ============================================================
+class ReadingListDialog(QDialog):
+    def __init__(self, main_window, parent=None):
+        super().__init__(parent)
+        self.main_window = main_window
+        self.setWindowTitle("リーディングリスト")
+        self.resize(700, 520)
+        layout = QVBoxLayout(self)
+        self.filter = QLineEdit()
+        self.filter.setPlaceholderText("タイトルまたはURLで検索...")
+        layout.addWidget(self.filter)
+        self.list_widget = QListWidget()
+        layout.addWidget(self.list_widget)
+        row1 = QHBoxLayout()
+        open_btn = QPushButton("開く")
+        open_btn.clicked.connect(self.open_selected)
+        row1.addWidget(open_btn)
+        toggle_btn = QPushButton("既読/未読")
+        toggle_btn.setObjectName("secondary_btn")
+        toggle_btn.clicked.connect(self.toggle_read_state)
+        row1.addWidget(toggle_btn)
+        priority_btn = QPushButton("優先度+1")
+        priority_btn.setObjectName("secondary_btn")
+        priority_btn.clicked.connect(self.bump_priority)
+        row1.addWidget(priority_btn)
+        layout.addLayout(row1)
+        row2 = QHBoxLayout()
+        remove_btn = QPushButton("削除")
+        remove_btn.setObjectName("danger_btn")
+        remove_btn.clicked.connect(self.remove_selected)
+        row2.addWidget(remove_btn)
+        clear_read_btn = QPushButton("既読を一括削除")
+        clear_read_btn.setObjectName("secondary_btn")
+        clear_read_btn.clicked.connect(self.clear_read_items)
+        row2.addWidget(clear_read_btn)
+        layout.addLayout(row2)
+        self.filter.textChanged.connect(self.populate)
+        self.list_widget.itemDoubleClicked.connect(lambda _item: self.open_selected())
+        self.populate("")
+
+    def populate(self, query):
+        q = (query or "").strip().lower()
+        self.list_widget.clear()
+        indexed = list(enumerate(self.main_window.reading_list))
+        indexed.sort(key=lambda x: (x[1].get("is_read", False), -int(x[1].get("priority", 0)), x[1].get("added_at", "")))
+        for idx, item in indexed:
+            title = str(item.get("title", "Untitled"))
+            url = str(item.get("url", ""))
+            search = f"{title} {url}".lower()
+            if q and q not in search:
+                continue
+            state = "✓" if item.get("is_read", False) else "•"
+            pr = int(item.get("priority", 0))
+            lw = QListWidgetItem(f"{state} [P{pr}] {title}")
+            lw.setToolTip(url)
+            lw.setData(Qt.ItemDataRole.UserRole, idx)
+            self.list_widget.addItem(lw)
+
+    def _selected_index(self):
+        item = self.list_widget.currentItem()
+        if not item:
+            return -1
+        idx = item.data(Qt.ItemDataRole.UserRole)
+        return idx if isinstance(idx, int) else -1
+
+    def open_selected(self):
+        idx = self._selected_index()
+        if idx < 0 or idx >= len(self.main_window.reading_list):
+            return
+        item = self.main_window.reading_list[idx]
+        self.main_window.add_new_tab(QUrl(item.get("url", "")), item.get("title", "Untitled"))
+        self.main_window.reading_list[idx]["is_read"] = True
+        self.main_window.save_reading_list()
+        self.populate(self.filter.text())
+
+    def toggle_read_state(self):
+        idx = self._selected_index()
+        if idx < 0 or idx >= len(self.main_window.reading_list):
+            return
+        current = bool(self.main_window.reading_list[idx].get("is_read", False))
+        self.main_window.reading_list[idx]["is_read"] = not current
+        self.main_window.save_reading_list()
+        self.populate(self.filter.text())
+
+    def bump_priority(self):
+        idx = self._selected_index()
+        if idx < 0 or idx >= len(self.main_window.reading_list):
+            return
+        p = int(self.main_window.reading_list[idx].get("priority", 0))
+        self.main_window.reading_list[idx]["priority"] = min(p + 1, 9)
+        self.main_window.save_reading_list()
+        self.populate(self.filter.text())
+
+    def remove_selected(self):
+        idx = self._selected_index()
+        if idx < 0 or idx >= len(self.main_window.reading_list):
+            return
+        self.main_window.reading_list.pop(idx)
+        self.main_window.save_reading_list()
+        self.populate(self.filter.text())
+
+    def clear_read_items(self):
+        self.main_window.reading_list = [x for x in self.main_window.reading_list if not bool(x.get("is_read", False))]
+        self.main_window.save_reading_list()
+        self.populate(self.filter.text())
+
+# ============================================================
+# ベンチマーク
+# ============================================================
+class BenchmarkDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("PCベンチマーク")
+        self.resize(760, 560)
+        layout = QVBoxLayout(self)
+
+        desc = QLabel("CPU・ハッシュ・JSON・正規表現・圧縮・メモリ・I/O を計測します。")
+        desc.setWordWrap(True)
+        layout.addWidget(desc)
+
+        top_row = QHBoxLayout()
+        top_row.addWidget(QLabel("プリセット:"))
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItems(["Quick", "Standard", "Extreme", "Long"])
+        self.mode_combo.setCurrentText("Standard")
+        top_row.addWidget(self.mode_combo)
+        top_row.addStretch()
+        self.info_label = QLabel(f"CPU: {os.cpu_count() or 1} logical cores")
+        self.info_label.setStyleSheet("color:#a0a0a0;")
+        top_row.addWidget(self.info_label)
+        layout.addLayout(top_row)
+        self.eta_label = QLabel("")
+        self.eta_label.setStyleSheet("color:#a0a0a0;")
+        layout.addWidget(self.eta_label)
+        self.mode_combo.currentTextChanged.connect(self._update_eta)
+
+        self.result_table = QTableWidget()
+        self.result_table.setColumnCount(4)
+        self.result_table.setHorizontalHeaderLabels(["項目", "時間(ms)", "スコア", "評価"])
+        self.result_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.result_table.verticalHeader().setVisible(False)
+        self.result_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.result_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.result_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.result_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        layout.addWidget(self.result_table)
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        layout.addWidget(self.progress)
+
+        self.summary = QLabel("総合スコア: -")
+        self.summary.setStyleSheet("font-size: 11pt; font-weight: bold;")
+        layout.addWidget(self.summary)
+
+        row = QHBoxLayout()
+        self.run_btn = QPushButton("実行")
+        self.run_btn.clicked.connect(self.run_benchmark)
+        row.addWidget(self.run_btn)
+        self.copy_btn = QPushButton("結果をコピー")
+        self.copy_btn.setObjectName("secondary_btn")
+        self.copy_btn.setEnabled(False)
+        self.copy_btn.clicked.connect(self.copy_result_text)
+        row.addWidget(self.copy_btn)
+        close_btn = QPushButton("閉じる")
+        close_btn.setObjectName("secondary_btn")
+        close_btn.clicked.connect(self.accept)
+        row.addWidget(close_btn)
+        layout.addLayout(row)
+        self.last_report = ""
+        self._update_eta()
+
+    def _mode_factor(self):
+        mode = self.mode_combo.currentText()
+        if mode == "Quick":
+            return 1.0
+        if mode == "Standard":
+            return 2.0
+        if mode == "Extreme":
+            return 4.0
+        if mode == "Long":
+            return 7.0
+        return 2.0
+
+    def _mode_repeat(self):
+        mode = self.mode_combo.currentText()
+        if mode == "Quick":
+            return 1
+        if mode == "Standard":
+            return 2
+        if mode == "Extreme":
+            return 3
+        if mode == "Long":
+            return 5
+        return 2
+
+    def _update_eta(self):
+        mode = self.mode_combo.currentText()
+        eta_map = {
+            "Quick": "目安: 10-25秒",
+            "Standard": "目安: 30-90秒",
+            "Extreme": "目安: 2-5分",
+            "Long": "目安: 5-15分",
+        }
+        self.eta_label.setText(f"実行時間 {eta_map.get(mode, '不明')}")
+
+    def _bench_prime(self):
+        start = time.perf_counter()
+        limit = int(28000 * self._mode_factor())
+        count = 0
+        for n in range(2, limit):
+            is_prime = True
+            r = int(n ** 0.5) + 1
+            for d in range(2, r):
+                if n % d == 0:
+                    is_prime = False
+                    break
+            if is_prime:
+                count += 1
+        _ = count
+        return (time.perf_counter() - start) * 1000.0
+
+    def _bench_hash(self):
+        start = time.perf_counter()
+        payload = ("verx-benchmark-" * 4096).encode("utf-8")
+        loops = int(300 * self._mode_factor())
+        for _ in range(loops):
+            hashlib.sha256(payload).hexdigest()
+        return (time.perf_counter() - start) * 1000.0
+
+    def _bench_hash_mt(self):
+        start = time.perf_counter()
+        payload = ("verx-benchmark-mt-" * 8192).encode("utf-8")
+        loops = max(100, int(220 * self._mode_factor()))
+        workers = max(2, min(8, os.cpu_count() or 2))
+
+        def worker():
+            h = payload
+            for _ in range(loops):
+                h = hashlib.sha256(h).digest()
+            return h
+
+        threads = []
+        for _ in range(workers):
+            t = threading.Thread(target=worker)
+            t.start()
+            threads.append(t)
+        for t in threads:
+            t.join()
+        return (time.perf_counter() - start) * 1000.0
+
+    def _bench_json(self):
+        start = time.perf_counter()
+        size = int(7000 * self._mode_factor())
+        rounds = max(8, int(15 * self._mode_factor()))
+        data = [{"i": i, "v": str(i * 37), "ok": (i % 2 == 0)} for i in range(size)]
+        for _ in range(rounds):
+            s = json.dumps(data, ensure_ascii=False)
+            _ = json.loads(s)
+        return (time.perf_counter() - start) * 1000.0
+
+    def _bench_regex(self):
+        start = time.perf_counter()
+        rounds = max(120, int(220 * self._mode_factor()))
+        pattern = re.compile(r"(https?://[^\s]+)|([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})")
+        text = ("contact me at dev@example.com and visit https://verx.local/path?x=1 " * 1600)
+        total = 0
+        for _ in range(rounds):
+            total += len(pattern.findall(text))
+        _ = total
+        return (time.perf_counter() - start) * 1000.0
+
+    def _bench_compress(self):
+        start = time.perf_counter()
+        rounds = max(40, int(70 * self._mode_factor()))
+        data = ("VERX-COMPRESS-" * 200000).encode("utf-8")
+        for _ in range(rounds):
+            packed = zlib.compress(data, level=6)
+            _ = zlib.decompress(packed)
+        return (time.perf_counter() - start) * 1000.0
+
+    def _bench_memory(self):
+        start = time.perf_counter()
+        blocks = []
+        n = int(220 * self._mode_factor())
+        for i in range(n):
+            blocks.append(("x" * 2048) + str(i))
+        joined = "".join(blocks)
+        _ = joined[::-1]
+        return (time.perf_counter() - start) * 1000.0
+
+    def _bench_io(self):
+        start = time.perf_counter()
+        loops = max(6, int(12 * self._mode_factor()))
+        chunk = ("verx-io-benchmark\n" * 5000).encode("utf-8")
+        total = 0
+        for i in range(loops):
+            p = os.path.join(tempfile.gettempdir(), f"verx-bench-{os.getpid()}-{i}.bin")
+            with open(p, "wb") as f:
+                f.write(chunk)
+                f.write(chunk[::-1])
+            with open(p, "rb") as f:
+                total += len(f.read())
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+        _ = total
+        return (time.perf_counter() - start) * 1000.0
+
+    def _calc_score(self, key, ms):
+        baseline = {
+            "CPU": 1200.0,
+            "HASH": 900.0,
+            "HASH-MT": 1200.0,
+            "JSON": 1400.0,
+            "REGEX": 1100.0,
+            "COMP": 1300.0,
+            "MEM": 500.0,
+            "IO": 1000.0,
+        }.get(key, 1000.0)
+        mode = self.mode_combo.currentText()
+        if mode == "Quick":
+            baseline *= 0.75
+        elif mode == "Extreme":
+            baseline *= 1.55
+        raw = (baseline / max(ms, 1.0)) * 1000.0
+        return int(max(50.0, min(raw, 100000.0)))
+
+    def _grade(self, score):
+        if score >= 18000:
+            return "S"
+        if score >= 13000:
+            return "A"
+        if score >= 9000:
+            return "B"
+        if score >= 6000:
+            return "C"
+        return "D"
+
+    def copy_result_text(self):
+        if self.last_report:
+            QApplication.clipboard().setText(self.last_report)
+
+    def run_benchmark(self):
+        self.run_btn.setEnabled(False)
+        self.copy_btn.setEnabled(False)
+        self.result_table.setRowCount(0)
+        self.progress.setValue(0)
+        QApplication.processEvents()
+
+        tests = [
+            ("CPU", self._bench_prime),
+            ("HASH", self._bench_hash),
+            ("HASH-MT", self._bench_hash_mt),
+            ("JSON", self._bench_json),
+            ("REGEX", self._bench_regex),
+            ("COMP", self._bench_compress),
+            ("MEM", self._bench_memory),
+            ("IO", self._bench_io),
+        ]
+        scores = []
+        rows_for_report = []
+        repeat = self._mode_repeat()
+        for idx, (name, fn) in enumerate(tests):
+            total_ms = 0.0
+            for _ in range(repeat):
+                total_ms += fn()
+            ms = total_ms / float(repeat)
+            score = self._calc_score(name, ms)
+            scores.append(score)
+            grade = self._grade(score)
+            row = self.result_table.rowCount()
+            self.result_table.insertRow(row)
+            self.result_table.setItem(row, 0, QTableWidgetItem(name))
+            self.result_table.setItem(row, 1, QTableWidgetItem(f"{ms:.1f}"))
+            self.result_table.setItem(row, 2, QTableWidgetItem(str(score)))
+            self.result_table.setItem(row, 3, QTableWidgetItem(grade))
+            rows_for_report.append(f"{name}: {ms:.1f} ms / {score} ({grade})")
+            self.progress.setValue(int(((idx + 1) / len(tests)) * 100))
+            QApplication.processEvents()
+
+        total = int(sum(scores) / len(scores)) if scores else 0
+        total_grade = self._grade(total)
+        self.summary.setText(f"総合スコア: {total} ({total_grade})")
+        report = [
+            f"VERX Benchmark [{self.mode_combo.currentText()}]",
+            f"CPU logical cores: {os.cpu_count() or 1}",
+            f"Total: {total} ({total_grade})",
+        ] + rows_for_report
+        self.last_report = "\n".join(report)
+        self.copy_btn.setEnabled(True)
+        self.run_btn.setEnabled(True)
+
+# ============================================================
 # 設定ダイアログ
 # ============================================================
 class SettingsDialog(QDialog):
@@ -2818,10 +3333,11 @@ class WebEngineView(QWebEngineView):
     loadFinishedSignal = Signal(dict)
     download_item_created = Signal(object, str)
 
-    def __init__(self, is_private=False, download_panel=None, parent=None):
+    def __init__(self, is_private=False, download_panel=None, main_window=None, parent=None):
         super().__init__(parent)
         self.is_private = is_private
         self.download_panel = download_panel
+        self.main_window = main_window
         self.auto_refresh_timer = QTimer(self)
         self.auto_refresh_timer.timeout.connect(self.reload)
 
@@ -2846,13 +3362,31 @@ class WebEngineView(QWebEngineView):
 
     def handle_download(self, download_item):
         filename = download_item.downloadFileName()
-        suggested_path = os.path.join(
-            QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation),
-            filename
-        )
-        save_path, _ = QFileDialog.getSaveFileName(
-            self, "Save File", suggested_path, "All Files (*)"
-        )
+        downloads_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
+        save_path = ""
+        auto_sorted = False
+        if self.main_window and not self.is_private and bool(getattr(self.main_window, "download_auto_sort_enabled", False)):
+            ext = os.path.splitext(filename)[1].lower()
+            rules = getattr(self.main_window, "download_auto_sort_rules", {}) or {}
+            for folder, ext_list in rules.items():
+                try:
+                    norm = [str(x).lower() for x in ext_list]
+                except Exception:
+                    norm = []
+                if ext and ext in norm:
+                    target_dir = os.path.join(downloads_dir, folder)
+                    try:
+                        os.makedirs(target_dir, exist_ok=True)
+                        save_path = os.path.join(target_dir, filename)
+                        auto_sorted = True
+                    except Exception:
+                        save_path = ""
+                    break
+        if not save_path:
+            suggested_path = os.path.join(downloads_dir, filename)
+            save_path, _ = QFileDialog.getSaveFileName(
+                self, "Save File", suggested_path, "All Files (*)"
+            )
         if save_path:
             download_item.setDownloadDirectory(os.path.dirname(save_path))
             download_item.setDownloadFileName(os.path.basename(save_path))
@@ -2862,6 +3396,8 @@ class WebEngineView(QWebEngineView):
                 dl_widget = self.download_panel.add_download(os.path.basename(save_path))
                 download_item.downloadProgress.connect(dl_widget.update_progress)
                 download_item.finished.connect(lambda: dl_widget.mark_finished(save_path))
+            if auto_sorted and self.main_window and hasattr(self.main_window, "status_bar"):
+                self.main_window.status_bar.showMessage(f"自動仕分け保存: {save_path}", 2500)
         else:
             download_item.cancel()
 
@@ -2992,7 +3528,21 @@ class MainWindow(QMainWindow):
         self.reader_mode_tabs = set()
         self.page_snapshots = []
         self.workspaces = {}
+        self.reading_list = []
         self.tool_feature_flags = DEFAULT_TOOL_FEATURE_FLAGS.copy()
+        self.site_preferences = {}
+        self.home_card_visibility = DEFAULT_HOME_CARD_VISIBILITY.copy()
+        self.home_pinned_links = []
+        self.download_auto_sort_enabled = False
+        self.download_auto_sort_rules = {
+            "images": [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"],
+            "videos": [".mp4", ".mkv", ".mov", ".webm", ".avi"],
+            "audio": [".mp3", ".wav", ".flac", ".m4a", ".ogg"],
+            "documents": [".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt"],
+            "archives": [".zip", ".rar", ".7z", ".tar", ".gz"],
+        }
+        self._session_dirty = False
+        self._crash_recovered = False
 
         self.ad_blocker = AdBlocker(self)
         patch_dialog_i18n()
@@ -3006,6 +3556,7 @@ class MainWindow(QMainWindow):
         self.load_history()
         self.load_snapshots()
         self.load_workspaces()
+        self.load_reading_list()
 
         # --- ウィンドウ設定 ---
         self.setWindowTitle("VERX")
@@ -3103,6 +3654,10 @@ class MainWindow(QMainWindow):
         # ショートカット設定
         self.setup_shortcuts()
         self.apply_tool_settings_ui()
+        self.session_timer = QTimer(self)
+        self.session_timer.setInterval(15000)
+        self.session_timer.timeout.connect(lambda: self.save_session(dirty=True))
+        self.session_timer.start()
         if not self.onboarding_completed:
             QTimer.singleShot(0, self.show_welcome_and_initial_settings)
 
@@ -3152,6 +3707,11 @@ class MainWindow(QMainWindow):
         make_action("Ctrl+Alt+M", self.mute_all_tabs)
         make_action("Ctrl+Alt+U", self.unmute_all_tabs)
         make_action("Ctrl+Shift+E", self.open_dashboard_tab)
+        make_action("Ctrl+Alt+H", self.open_verx_home)
+        make_action("Ctrl+Alt+Shift+H", self.customize_verx_home)
+        make_action("Ctrl+K", self.open_command_palette)
+        make_action("Ctrl+Alt+L", self.show_reading_list_dialog)
+        make_action("Ctrl+Alt+B", self.open_benchmark_dialog)
 
     def setup_main_menu(self):
         self.main_menu = QMenu(self)
@@ -3289,6 +3849,34 @@ class MainWindow(QMainWindow):
         tools_hub_action.triggered.connect(self.open_tools_panel)
         tools_menu.addAction(tools_hub_action)
 
+        verx_home_action = QAction(qta.icon('fa5s.home'), "VerX Homeを開く", self)
+        verx_home_action.triggered.connect(self.open_verx_home)
+        tools_menu.addAction(verx_home_action)
+
+        reading_list_action = QAction(qta.icon('fa5s.book-reader'), "リーディングリストを開く (Ctrl+Alt+L)", self)
+        reading_list_action.triggered.connect(self.show_reading_list_dialog)
+        tools_menu.addAction(reading_list_action)
+
+        add_reading_action = QAction(qta.icon('fa5s.bookmark'), "現在ページをリーディングリストへ追加", self)
+        add_reading_action.triggered.connect(self.add_current_to_reading_list)
+        tools_menu.addAction(add_reading_action)
+
+        palette_action = QAction(qta.icon('fa5s.search'), "コマンドパレット (Ctrl+K)", self)
+        palette_action.triggered.connect(self.open_command_palette)
+        tools_menu.addAction(palette_action)
+
+        download_sort_action = QAction(qta.icon('fa5s.sort-amount-down'), "ダウンロード自動仕分け設定", self)
+        download_sort_action.triggered.connect(self.configure_download_auto_sort)
+        tools_menu.addAction(download_sort_action)
+
+        benchmark_action = QAction(qta.icon('fa5s.tachometer-alt'), "PCベンチマーク (Ctrl+Alt+B)", self)
+        benchmark_action.triggered.connect(self.open_benchmark_dialog)
+        tools_menu.addAction(benchmark_action)
+
+        customize_home_action = QAction(qta.icon('fa5s.sliders-h'), "ホームをカスタマイズ", self)
+        customize_home_action.triggered.connect(self.customize_verx_home)
+        tools_menu.addAction(customize_home_action)
+
         workspace_manager_action = QAction(qta.icon('fa5s.layer-group'), "ワークスペース管理", self)
         workspace_manager_action.triggered.connect(self.show_workspace_manager_dialog)
         tools_menu.addAction(workspace_manager_action)
@@ -3378,6 +3966,10 @@ class MainWindow(QMainWindow):
         tools_hub_btn.triggered.connect(self.open_tools_panel)
         self.toolbar.addAction(tools_hub_btn)
 
+        verx_home_btn = QAction(qta.icon('fa5s.home'), "VerX Homeを開く (Ctrl+Alt+H)", self)
+        verx_home_btn.triggered.connect(self.open_verx_home)
+        self.toolbar.addAction(verx_home_btn)
+
         dashboard_btn = QAction(qta.icon('fa5s.tachometer-alt'), "ダッシュボードを開く (Ctrl+Shift+E)", self)
         dashboard_btn.triggered.connect(self.open_dashboard_tab)
         self.toolbar.addAction(dashboard_btn)
@@ -3415,17 +4007,72 @@ class MainWindow(QMainWindow):
                 self.do_not_track = settings.get('do_not_track', False)
                 self.javascript_enabled = settings.get('javascript_enabled', True)
                 self.onboarding_completed = settings.get('onboarding_completed', False)
+                self.download_auto_sort_enabled = bool(settings.get('download_auto_sort_enabled', False))
                 loaded_flags = settings.get('tool_feature_flags', {})
                 self.tool_feature_flags = DEFAULT_TOOL_FEATURE_FLAGS.copy()
                 if isinstance(loaded_flags, dict):
                     for key in self.tool_feature_flags.keys():
                         if key in loaded_flags:
                             self.tool_feature_flags[key] = bool(loaded_flags.get(key))
+                loaded_rules = settings.get('download_auto_sort_rules', {})
+                if isinstance(loaded_rules, dict):
+                    clean_rules = {}
+                    for folder, ext_list in loaded_rules.items():
+                        if isinstance(folder, str) and isinstance(ext_list, list):
+                            clean_ext = []
+                            for ext in ext_list:
+                                if isinstance(ext, str) and ext.strip():
+                                    ex = ext.strip().lower()
+                                    if not ex.startswith("."):
+                                        ex = "." + ex
+                                    clean_ext.append(ex)
+                            if clean_ext:
+                                clean_rules[folder.strip()] = clean_ext
+                    if clean_rules:
+                        self.download_auto_sort_rules = clean_rules
+                loaded_site_prefs = settings.get('site_preferences', {})
+                self.site_preferences = {}
+                if isinstance(loaded_site_prefs, dict):
+                    for host, pref in loaded_site_prefs.items():
+                        if isinstance(host, str) and isinstance(pref, dict):
+                            clean_pref = {}
+                            if 'javascript_enabled' in pref:
+                                clean_pref['javascript_enabled'] = bool(pref.get('javascript_enabled'))
+                            if 'zoom_factor' in pref:
+                                try:
+                                    z = float(pref.get('zoom_factor'))
+                                    clean_pref['zoom_factor'] = max(0.25, min(5.0, z))
+                                except Exception:
+                                    pass
+                            if 'mute_audio' in pref:
+                                clean_pref['mute_audio'] = bool(pref.get('mute_audio'))
+                            if 'notifications_enabled' in pref:
+                                clean_pref['notifications_enabled'] = bool(pref.get('notifications_enabled'))
+                            self.site_preferences[host.lower()] = clean_pref
+                loaded_home_visibility = settings.get('home_card_visibility', {})
+                self.home_card_visibility = DEFAULT_HOME_CARD_VISIBILITY.copy()
+                if isinstance(loaded_home_visibility, dict):
+                    for key in self.home_card_visibility.keys():
+                        if key in loaded_home_visibility:
+                            self.home_card_visibility[key] = bool(loaded_home_visibility.get(key))
+                loaded_home_pins = settings.get('home_pinned_links', [])
+                self.home_pinned_links = []
+                if isinstance(loaded_home_pins, list):
+                    for item in loaded_home_pins:
+                        if isinstance(item, dict):
+                            n = str(item.get('name', '')).strip()
+                            u = str(item.get('url', '')).strip()
+                            if n and u:
+                                self.home_pinned_links.append({'name': n, 'url': u})
         except (FileNotFoundError, json.JSONDecodeError) as e:
             print(f"Settings load failed: {e}, using defaults")
             self.adblock_enabled = True
             self.adblock_lists = ["https://easylist.to/easylist/easylist.txt"]
             self.tool_feature_flags = DEFAULT_TOOL_FEATURE_FLAGS.copy()
+            self.site_preferences = {}
+            self.home_card_visibility = DEFAULT_HOME_CARD_VISIBILITY.copy()
+            self.home_pinned_links = []
+            self.download_auto_sort_enabled = False
 
         self.ad_blocker.set_enabled(self.adblock_enabled)
         self.ad_blocker.set_blocklists(self.adblock_lists)
@@ -3448,6 +4095,11 @@ class MainWindow(QMainWindow):
             'javascript_enabled': self.javascript_enabled,
             'onboarding_completed': self.onboarding_completed,
             'tool_feature_flags': self.tool_feature_flags,
+            'site_preferences': self.site_preferences,
+            'home_card_visibility': self.home_card_visibility,
+            'home_pinned_links': self.home_pinned_links,
+            'download_auto_sort_enabled': self.download_auto_sort_enabled,
+            'download_auto_sort_rules': self.download_auto_sort_rules,
         }
         try:
             with open(SETTINGS_FILE, 'w') as f:
@@ -3527,22 +4179,102 @@ class MainWindow(QMainWindow):
         except IOError as e:
             print(f"ワークスペース保存失敗: {e}")
 
-    def save_session(self):
-        urls = []
+    def load_reading_list(self):
+        try:
+            with open(READING_LIST_FILE, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+                if isinstance(data, list):
+                    clean = []
+                    for item in data:
+                        if not isinstance(item, dict):
+                            continue
+                        url = str(item.get("url", "")).strip()
+                        title = str(item.get("title", "")).strip() or "Untitled"
+                        if not url:
+                            continue
+                        clean.append({
+                            "url": url,
+                            "title": title,
+                            "added_at": str(item.get("added_at", "")),
+                            "is_read": bool(item.get("is_read", False)),
+                            "priority": int(item.get("priority", 0)),
+                        })
+                    self.reading_list = clean
+                else:
+                    self.reading_list = []
+        except (FileNotFoundError, json.JSONDecodeError):
+            self.reading_list = []
+
+    def save_reading_list(self):
+        try:
+            with open(READING_LIST_FILE, 'w', encoding='utf-8') as f:
+                json.dump(self.reading_list, f, indent=4, ensure_ascii=False)
+        except IOError as e:
+            print(f"リーディングリスト保存失敗: {e}")
+
+    def _collect_session_tabs(self):
+        tabs = []
         for i in range(self.tabs.count()):
             browser = self.tabs.widget(i)
-            if browser and browser.url().isValid() and browser.url().toString() != "about:blank":
-                if not browser.is_private:
-                    urls.append(browser.url().toString())
+            if not browser or browser.is_private:
+                continue
+            qurl = browser.url()
+            if qurl and qurl.isValid():
+                u = qurl.toString()
+                if u and u != "about:blank":
+                    tabs.append({
+                        "url": u,
+                        "title": browser.page().title() or self.tabs.tabText(i) or "Untitled",
+                    })
+        return tabs
+
+    def save_session(self, dirty=True):
+        tabs = self._collect_session_tabs()
+        urls = [item.get("url", "") for item in tabs if item.get("url")]
+        session_state = {
+            "dirty": bool(dirty),
+            "saved_at": datetime.now().isoformat(),
+            "current_index": max(self.tabs.currentIndex(), 0),
+            "tabs": tabs,
+        }
         try:
             with open(SESSION_FILE, 'w', encoding='utf-8') as f:
-                json.dump(urls, f, indent=4)
+                json.dump(urls, f, indent=4, ensure_ascii=False)
         except IOError as e:
             print(f"Failed to save session: {e}")
+        try:
+            with open(SESSION_STATE_FILE, 'w', encoding='utf-8') as f:
+                json.dump(session_state, f, indent=4, ensure_ascii=False)
+        except IOError as e:
+            print(f"Failed to save session state: {e}")
+        self._session_dirty = bool(dirty)
 
     def restore_session(self):
         restored = False
-        if os.path.exists(SESSION_FILE):
+        restored_index = 0
+        state = None
+        if os.path.exists(SESSION_STATE_FILE):
+            try:
+                with open(SESSION_STATE_FILE, 'r', encoding='utf-8') as f:
+                    state = json.load(f)
+            except Exception as e:
+                print(f"セッション状態読込失敗: {e}")
+                state = None
+        if isinstance(state, dict):
+            tab_items = state.get("tabs", [])
+            if isinstance(tab_items, list) and tab_items:
+                for item in tab_items:
+                    if isinstance(item, dict):
+                        url = str(item.get("url", "")).strip()
+                        title = str(item.get("title", "")).strip() or "新しいタブ"
+                        if url:
+                            self.add_new_tab(QUrl(url), title)
+                            restored = True
+                if restored:
+                    restored_index = int(state.get("current_index", 0) or 0)
+                    if state.get("dirty", False):
+                        self._crash_recovered = True
+        if not restored and os.path.exists(SESSION_FILE):
             try:
                 with open(SESSION_FILE, 'r', encoding='utf-8') as f:
                     urls = json.load(f)
@@ -3551,11 +4283,17 @@ class MainWindow(QMainWindow):
                         if isinstance(url, str) and url.strip():
                             self.add_new_tab(QUrl(url))
                             restored = True
-                    if restored:
-                        return
             except Exception as e:
                 print(f"セッション復元失敗: {e}")
+        if restored:
+            if self.tabs.count() > 0:
+                self.tabs.setCurrentIndex(min(max(restored_index, 0), self.tabs.count() - 1))
+            self.save_session(dirty=True)
+            if self._crash_recovered:
+                QMessageBox.information(self, "セッション復元", "前回の終了が異常だったため、タブを復元しました。")
+            return
         self.add_new_tab(QUrl(self.new_tab_url), "Home")
+        self.save_session(dirty=True)
 
     def closeEvent(self, event):
         # メモを自動保存
@@ -3563,7 +4301,8 @@ class MainWindow(QMainWindow):
             self.side_panel.notes_panel.save_notes()
         self.save_snapshots()
         self.save_workspaces()
-        self.save_session()
+        self.save_reading_list()
+        self.save_session(dirty=False)
         event.accept()
 
     # ============================================================
@@ -3636,6 +4375,11 @@ class MainWindow(QMainWindow):
             self.apply_tab_bar_position()
             self.apply_localization_ui()
             self.apply_tool_settings_ui()
+            for idx in range(self.tabs.count()):
+                b = self.tabs.widget(idx)
+                if b:
+                    self.apply_site_preferences(b, b.url())
+            self.save_session(dirty=True)
 
     def show_history_dialog(self):
         dialog = HistoryDialog(self.history, self)
@@ -3761,6 +4505,10 @@ class MainWindow(QMainWindow):
         dashboard_action.setIcon(qta.icon('fa5s.tachometer-alt'))
         dashboard_action.triggered.connect(self.open_dashboard_tab)
 
+        home_action = self.workspace_menu.addAction("VerX Homeを開く")
+        home_action.setIcon(qta.icon('fa5s.home'))
+        home_action.triggered.connect(self.open_verx_home)
+
         if self.workspaces:
             self.workspace_menu.addSeparator()
             for name in sorted(self.workspaces.keys(), key=lambda x: x.lower()):
@@ -3862,6 +4610,23 @@ class MainWindow(QMainWindow):
 
         context_menu.addSeparator()
 
+        site_save_action = context_menu.addAction(qta.icon('fa5s.save'), "このサイト設定を保存")
+        site_save_action.triggered.connect(lambda: run_on_tab(self.save_current_site_preferences))
+
+        site_clear_action = context_menu.addAction(qta.icon('fa5s.eraser'), "このサイト設定を削除")
+        site_clear_action.triggered.connect(lambda: run_on_tab(self.clear_current_site_preferences))
+
+        host = self._site_key_from_qurl(browser.url())
+        notif_enabled = bool(self.site_preferences.get(host, {}).get("notifications_enabled", True))
+        notif_text = "このサイトの通知をブロック" if notif_enabled else "このサイトの通知を許可"
+        notif_action = context_menu.addAction(qta.icon('fa5s.bell'), notif_text)
+        notif_action.triggered.connect(lambda: run_on_tab(lambda: self.set_current_site_notifications(not notif_enabled)))
+
+        home_customize_action = context_menu.addAction(qta.icon('fa5s.sliders-h'), "ホームをカスタマイズ")
+        home_customize_action.triggered.connect(self.customize_verx_home)
+
+        context_menu.addSeparator()
+
         # Private
         private_action = context_menu.addAction(qta.icon('fa5s.user-secret'), "プライベートタブで開く")
         private_action.triggered.connect(lambda: self.add_private_tab(browser.url()))
@@ -3882,6 +4647,169 @@ class MainWindow(QMainWindow):
     # ============================================================
     # 機能
     # ============================================================
+    def build_command_palette_items(self):
+        items = [
+            {"label": "開く: VerXホーム", "search": "home dashboard verx", "kind": "action", "action": "open_home"},
+            {"label": "開く: 設定", "search": "settings", "kind": "action", "action": "open_settings"},
+            {"label": "開く: 履歴", "search": "history", "kind": "action", "action": "open_history"},
+            {"label": "開く: ワークスペース管理", "search": "workspace", "kind": "action", "action": "open_workspaces"},
+            {"label": "開く: リーディングリスト", "search": "reading list", "kind": "action", "action": "open_reading_list"},
+            {"label": "開く: PCベンチマーク", "search": "benchmark pc speed", "kind": "action", "action": "open_benchmark"},
+            {"label": "実行: 現在ページをリーディングリストへ追加", "search": "read later save", "kind": "action", "action": "add_reading"},
+            {"label": "開く: ホームカスタマイズ", "search": "home customize", "kind": "action", "action": "customize_home"},
+            {"label": "開く: コマンドヘルプ", "search": "url command help", "kind": "action", "action": "url_help"},
+        ]
+        for b in self.bookmarks[-80:]:
+            title = str(b.get("title", "Untitled"))
+            url = str(b.get("url", ""))
+            if url:
+                items.append({
+                    "label": f"ブックマーク: {title}",
+                    "search": f"{title} {url} bookmark",
+                    "kind": "url",
+                    "url": url,
+                })
+        for h in reversed(self.history[-120:]):
+            title = str(h.get("title", "Untitled"))
+            url = str(h.get("url", ""))
+            if url:
+                items.append({
+                    "label": f"履歴: {title}",
+                    "search": f"{title} {url} history",
+                    "kind": "url",
+                    "url": url,
+                })
+        for name, urls in sorted(self.workspaces.items(), key=lambda x: x[0].lower())[:50]:
+            items.append({
+                "label": f"ワークスペース: {name} ({len(urls)} タブ)",
+                "search": f"{name} workspace",
+                "kind": "workspace",
+                "workspace": name,
+            })
+        for r in self.reading_list[-80:]:
+            title = str(r.get("title", "Untitled"))
+            url = str(r.get("url", ""))
+            if url:
+                items.append({
+                    "label": f"読む: {title}",
+                    "search": f"{title} {url} reading read later",
+                    "kind": "reading",
+                    "url": url,
+                })
+        return items
+
+    def execute_palette_item(self, payload):
+        kind = payload.get("kind")
+        if kind == "url":
+            self.add_new_tab(QUrl(str(payload.get("url", ""))))
+            return
+        if kind == "workspace":
+            name = str(payload.get("workspace", "")).strip()
+            if name:
+                self.open_workspace(name, append=False)
+            return
+        if kind == "reading":
+            self.add_new_tab(QUrl(str(payload.get("url", ""))))
+            return
+        action = payload.get("action")
+        if action == "open_home":
+            self.open_verx_home()
+        elif action == "open_settings":
+            self.open_settings_dialog()
+        elif action == "open_history":
+            self.show_history_dialog()
+        elif action == "open_workspaces":
+            self.show_workspace_manager_dialog()
+        elif action == "open_reading_list":
+            self.show_reading_list_dialog()
+        elif action == "add_reading":
+            self.add_current_to_reading_list()
+        elif action == "customize_home":
+            self.customize_verx_home()
+        elif action == "url_help":
+            self.show_url_command_help()
+        elif action == "open_benchmark":
+            self.open_benchmark_dialog()
+
+    def open_command_palette(self):
+        dialog = CommandPaletteDialog(self, self)
+        dialog.set_items(self.build_command_palette_items())
+        dialog.exec()
+
+    def add_current_to_reading_list(self):
+        browser = self.tabs.currentWidget()
+        if not browser:
+            return
+        url = browser.url().toString()
+        if not url or url == "about:blank":
+            return
+        title = browser.page().title() or self.tabs.tabText(self.tabs.currentIndex()) or "Untitled"
+        for item in self.reading_list:
+            if str(item.get("url", "")) == url:
+                self.status_bar.showMessage("既にリーディングリストに追加済みです", 2200)
+                return
+        self.reading_list.append({
+            "url": url,
+            "title": title,
+            "added_at": datetime.now().isoformat(),
+            "is_read": False,
+            "priority": 0,
+        })
+        self.save_reading_list()
+        self.status_bar.showMessage("リーディングリストに追加しました", 2200)
+
+    def show_reading_list_dialog(self):
+        dialog = ReadingListDialog(self, self)
+        dialog.exec()
+
+    def open_benchmark_dialog(self):
+        dialog = BenchmarkDialog(self)
+        dialog.exec()
+
+    def configure_download_auto_sort(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("ダウンロード自動仕分け")
+        dialog.resize(600, 520)
+        layout = QVBoxLayout(dialog)
+        enabled_cb = QCheckBox("拡張子に応じて自動仕分けを有効化")
+        enabled_cb.setChecked(bool(self.download_auto_sort_enabled))
+        layout.addWidget(enabled_cb)
+        editor = QTextEdit()
+        editor.setPlaceholderText("形式: フォルダ=.拡張子,.拡張子\n例: images=.png,.jpg,.jpeg")
+        lines = []
+        for folder, exts in self.download_auto_sort_rules.items():
+            lines.append(f"{folder}=" + ",".join(exts))
+        editor.setPlainText("\n".join(lines))
+        layout.addWidget(editor)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if not dialog.exec():
+            return
+        self.download_auto_sort_enabled = enabled_cb.isChecked()
+        parsed = {}
+        for line in editor.toPlainText().splitlines():
+            line = line.strip()
+            if not line or "=" not in line:
+                continue
+            folder, right = line.split("=", 1)
+            folder = folder.strip()
+            ext_list = []
+            for raw in right.split(","):
+                ex = raw.strip().lower()
+                if not ex:
+                    continue
+                if not ex.startswith("."):
+                    ex = "." + ex
+                ext_list.append(ex)
+            if folder and ext_list:
+                parsed[folder] = ext_list
+        if parsed:
+            self.download_auto_sort_rules = parsed
+        self.save_settings()
+        self.status_bar.showMessage("ダウンロード自動仕分け設定を保存しました", 2500)
+
     def add_bookmark(self):
         browser = self.tabs.currentWidget()
         if not browser:
@@ -3954,6 +4882,152 @@ class MainWindow(QMainWindow):
             if url and url != "about:blank":
                 urls.append(url)
         return urls
+
+    def _site_key_from_qurl(self, qurl):
+        if not qurl or not isinstance(qurl, QUrl):
+            return ""
+        host = (qurl.host() or "").strip().lower()
+        return host
+
+    def apply_site_preferences(self, browser, qurl):
+        if not browser or not qurl:
+            return
+        host = self._site_key_from_qurl(qurl)
+        browser.current_site_host = host
+        prefs = self.site_preferences.get(host, {}) if host else {}
+        js_enabled = prefs.get("javascript_enabled", self.javascript_enabled)
+        browser.page().settings().setAttribute(
+            QWebEngineSettings.WebAttribute.JavascriptEnabled,
+            bool(js_enabled)
+        )
+        z = prefs.get("zoom_factor", None)
+        if isinstance(z, (int, float)):
+            browser.setZoomFactor(max(0.25, min(5.0, float(z))))
+        muted = prefs.get("mute_audio", None)
+        if isinstance(muted, bool):
+            browser.page().setAudioMuted(muted)
+
+    def on_feature_permission_requested(self, browser, security_origin, feature):
+        if not browser:
+            return
+        host = self._site_key_from_qurl(security_origin)
+        prefs = self.site_preferences.get(host, {}) if host else {}
+        if feature == QWebEnginePage.Feature.Notifications:
+            allowed = bool(prefs.get("notifications_enabled", True))
+            policy = (
+                QWebEnginePage.PermissionPolicy.PermissionGrantedByUser
+                if allowed else
+                QWebEnginePage.PermissionPolicy.PermissionDeniedByUser
+            )
+            browser.page().setFeaturePermission(security_origin, feature, policy)
+
+    def save_current_site_preferences(self):
+        browser = self.tabs.currentWidget()
+        if not browser:
+            return
+        host = self._site_key_from_qurl(browser.url())
+        if not host:
+            return
+        current_pref = self.site_preferences.get(host, {})
+        pref = {
+            "javascript_enabled": bool(
+                browser.page().settings().testAttribute(QWebEngineSettings.WebAttribute.JavascriptEnabled)
+            ),
+            "zoom_factor": round(float(browser.zoomFactor()), 2),
+            "mute_audio": bool(browser.page().isAudioMuted()),
+            "notifications_enabled": bool(current_pref.get("notifications_enabled", True)),
+        }
+        self.site_preferences[host] = pref
+        self.save_settings()
+        self.status_bar.showMessage(f"サイト別設定を保存しました: {host}", 2500)
+
+    def clear_current_site_preferences(self):
+        browser = self.tabs.currentWidget()
+        if not browser:
+            return
+        host = self._site_key_from_qurl(browser.url())
+        if not host:
+            return
+        if host in self.site_preferences:
+            self.site_preferences.pop(host, None)
+            self.save_settings()
+            self.apply_site_preferences(browser, browser.url())
+            self.status_bar.showMessage(f"サイト別設定を削除しました: {host}", 2500)
+
+    def set_current_site_notifications(self, enabled):
+        browser = self.tabs.currentWidget()
+        if not browser:
+            return
+        host = self._site_key_from_qurl(browser.url())
+        if not host:
+            return
+        pref = self.site_preferences.get(host, {})
+        pref["notifications_enabled"] = bool(enabled)
+        self.site_preferences[host] = pref
+        self.save_settings()
+        state = "allow" if enabled else "block"
+        self.status_bar.showMessage(f"通知設定を保存しました: {host} ({state})", 2500)
+
+    def customize_verx_home(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("ホームカスタマイズ")
+        dialog.resize(560, 520)
+        layout = QVBoxLayout(dialog)
+
+        group = QGroupBox("ホームカード表示")
+        g_layout = QVBoxLayout(group)
+        checks = {}
+        labels = {
+            "kpis": "KPI",
+            "quick_actions": "クイックアクション",
+            "recent_bookmarks": "最近のブックマーク",
+            "recent_history": "最近の履歴",
+            "workspaces": "ワークスペース",
+            "search_results": "検索結果",
+        }
+        for key in ("kpis", "quick_actions", "recent_bookmarks", "recent_history", "workspaces", "search_results"):
+            cb = QCheckBox(labels.get(key, key))
+            cb.setChecked(bool(self.home_card_visibility.get(key, True)))
+            checks[key] = cb
+            g_layout.addWidget(cb)
+        layout.addWidget(group)
+
+        pins_group = QGroupBox("クイックリンク固定 (1行: 名前|URL)")
+        pins_layout = QVBoxLayout(pins_group)
+        pins_editor = QTextEdit()
+        pins_editor.setPlaceholderText("例: Docs|https://doc.qt.io")
+        pins_editor.setPlainText(
+            "\n".join(f"{item.get('name', '')}|{item.get('url', '')}" for item in self.home_pinned_links)
+        )
+        pins_layout.addWidget(pins_editor)
+        layout.addWidget(pins_group)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+
+        if not dialog.exec():
+            return
+
+        for key, cb in checks.items():
+            self.home_card_visibility[key] = cb.isChecked()
+
+        parsed = []
+        for line in pins_editor.toPlainText().splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            if "|" not in line:
+                continue
+            name, url = line.split("|", 1)
+            name = name.strip()
+            url = url.strip()
+            if name and url:
+                parsed.append({"name": name, "url": url})
+        self.home_pinned_links = parsed[:30]
+        self.save_settings()
+        self.status_bar.showMessage("VerXホーム表示を更新しました", 2500)
 
     def save_current_as_workspace(self):
         if not self.require_tool_feature('workspace_tools', "ワークスペース機能"):
@@ -4048,12 +5122,39 @@ class MainWindow(QMainWindow):
             self.apply_tab_bar_position()
             self.apply_localization_ui()
             self.apply_tool_settings_ui()
+            for idx in range(self.tabs.count()):
+                b = self.tabs.widget(idx)
+                if b:
+                    self.apply_site_preferences(b, b.url())
+            self.save_session(dirty=True)
             self.status_bar.showMessage(i18n_text(self.language, "msg_onboarding_done", "初期設定が完了しました"), 2500)
 
-    def open_dashboard_tab(self):
-        if not self.require_tool_feature('workspace_tools', "ワークスペース機能"):
-            return
-        quick_links = [
+    def open_verx_home(self):
+        total_tabs = self.tabs.count()
+        regular_tabs = len(self.get_open_regular_tab_urls())
+        bookmarks_count = len(self.bookmarks)
+        history_count = len(self.history)
+        workspaces_count = len(self.workspaces)
+        snapshots_count = len(self.page_snapshots)
+
+        def safe(s):
+            return html.escape(str(s or ""))
+
+        recent_bookmarks = "".join(
+            f"<li class='item' data-search=\"{safe((b.get('title', '')) + ' ' + (b.get('url', '')))}\"><a href=\"{safe(b.get('url', ''))}\">{safe(b.get('title', 'Untitled'))}</a></li>"
+            for b in self.bookmarks[-8:]
+        ) or "<li>-</li>"
+        recent_history = sorted(self.history, key=lambda x: x.get("timestamp", ""), reverse=True)[:8]
+        recent_history_html = "".join(
+            f"<li class='item' data-search=\"{safe((item.get('title', '')) + ' ' + (item.get('url', '')))}\"><a href=\"{safe(item.get('url', ''))}\">{safe(item.get('title', 'Untitled'))}</a></li>"
+            for item in recent_history
+        ) or "<li>-</li>"
+        workspace_html = "".join(
+            f"<li class='item' data-search='{safe(name)}'>{safe(name)} ({len(urls)} tabs)</li>"
+            for name, urls in sorted(self.workspaces.items(), key=lambda x: x[0].lower())[:12]
+        ) or "<li>-</li>"
+
+        default_quick_links = [
             ("Google", "https://www.google.com"),
             ("YouTube", "https://www.youtube.com"),
             ("GitHub", "https://github.com"),
@@ -4061,23 +5162,28 @@ class MainWindow(QMainWindow):
             ("ChatGPT", "https://chat.openai.com"),
             ("Gmail", "https://mail.google.com"),
         ]
+        seen = set()
+        quick_links = []
+        for item in self.home_pinned_links:
+            name = str(item.get("name", "")).strip()
+            url = str(item.get("url", "")).strip()
+            if not name or not url:
+                continue
+            key = url.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            quick_links.append((name, url))
+        for name, url in default_quick_links:
+            key = url.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            quick_links.append((name, url))
         quick_links_html = "".join(
-            f"<a class='chip' href='{html.escape(url)}'>{html.escape(name)}</a>"
+            f"<a class='chip item search-link' data-search='{safe(name + ' ' + url)}' href='{safe(url)}'>{safe(name)}</a>"
             for name, url in quick_links
         )
-        bookmarks_html = "".join(
-            f"<li><a href='{html.escape(b.get('url', ''))}'>{html.escape(b.get('title', 'Untitled'))}</a></li>"
-            for b in self.bookmarks[:10]
-        ) or "<li>No bookmarks yet.</li>"
-        recent_history = sorted(self.history, key=lambda x: x.get("timestamp", ""), reverse=True)[:10]
-        history_html = "".join(
-            f"<li><a href='{html.escape(item.get('url', ''))}'>{html.escape(item.get('title', 'Untitled'))}</a></li>"
-            for item in recent_history
-        ) or "<li>No history yet.</li>"
-        workspace_html = "".join(
-            f"<li>{html.escape(name)} ({len(urls)} tabs)</li>"
-            for name, urls in sorted(self.workspaces.items(), key=lambda x: x[0].lower())[:10]
-        ) or "<li>No workspaces saved.</li>"
 
         bg = "#121214" if self.theme == "dark" else "#f5f5f7"
         card = "#1f1f22" if self.theme == "dark" else "#ffffff"
@@ -4085,61 +5191,120 @@ class MainWindow(QMainWindow):
         sub = "#a0a0a0" if self.theme == "dark" else "#6e6e73"
         border = "#303036" if self.theme == "dark" else "#d1d1d6"
 
-        dashboard_html = f"""
+        home_html = f"""
         <!doctype html>
         <html>
         <head>
           <meta charset="utf-8" />
-          <title>VERX ダッシュボード</title>
+          <title>VerX Home</title>
           <style>
             body {{ background:{bg}; color:{text}; font-family:Segoe UI, sans-serif; margin:0; padding:24px; }}
-            h1 {{ margin:0 0 4px 0; font-size:30px; }}
-            p.sub {{ margin:0 0 20px 0; color:{sub}; }}
-            .grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:14px; }}
+            h1 {{ margin:0; font-size:34px; }}
+            p.sub {{ margin:8px 0 20px 0; color:{sub}; }}
+            .grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr)); gap:14px; }}
             .card {{ background:{card}; border:1px solid {border}; border-radius:12px; padding:14px; }}
-            .card h2 {{ margin:0 0 10px 0; font-size:17px; }}
+            .searchbar {{ display:flex; gap:8px; margin:0 0 14px 0; }}
+            .searchbar input {{ flex:1; border:1px solid {border}; background:{card}; color:{text}; border-radius:10px; padding:10px 12px; }}
+            .searchbar button {{ border:1px solid {border}; background:{card}; color:{text}; border-radius:10px; padding:10px 12px; cursor:pointer; }}
+            .kpis {{ display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; }}
+            .k {{ background:transparent; border:1px solid {border}; border-radius:10px; padding:10px; }}
+            .k .n {{ font-size:22px; font-weight:700; }}
+            .k .t {{ font-size:12px; color:{sub}; }}
             ul {{ margin:0; padding-left:18px; }}
             li {{ margin:6px 0; }}
             a {{ color:{self.accent_color}; text-decoration:none; }}
             a:hover {{ text-decoration:underline; }}
-            .chips {{ display:flex; flex-wrap:wrap; gap:8px; }}
-            .chip {{ border:1px solid {border}; background:transparent; border-radius:999px; padding:6px 11px; }}
+            .actions {{ display:flex; flex-wrap:wrap; gap:8px; }}
+            .chip {{ border:1px solid {border}; border-radius:999px; padding:6px 11px; }}
+            #homeSearchResults li {{ list-style: disc; }}
           </style>
         </head>
         <body>
-          <h1>VERX ダッシュボード</h1>
-          <p class="sub">ブックマーク・履歴・ワークスペースへのクイックアクセス。</p>
-          <div class="grid">
-            <div class="card">
-              <h2>クイックリンク</h2>
-              <div class="chips">{quick_links_html}</div>
-            </div>
-            <div class="card">
-              <h2>最近のブックマーク</h2>
-              <ul>{bookmarks_html}</ul>
-            </div>
-            <div class="card">
-              <h2>最近の履歴</h2>
-              <ul>{history_html}</ul>
-            </div>
-            <div class="card">
-              <h2>Workspaces</h2>
-              <ul>{workspace_html}</ul>
-            </div>
+          <h1>VerX Home</h1>
+          <p class="sub">Unified Home + Dashboard with local search.</p>
+          <div class="searchbar">
+            <input id="homeSearch" type="text" placeholder="Search cards, links, bookmarks, history..." />
+            <button id="webSearchBtn" type="button">Web Search</button>
           </div>
+          <div class="grid">
+            {"<div class='card' style='margin-bottom:14px;'><div class='kpis'><div class='k item' data-search='open tabs total'><div class='n'>%d</div><div class='t'>Open Tabs</div></div><div class='k item' data-search='regular tabs'><div class='n'>%d</div><div class='t'>Regular Tabs</div></div><div class='k item' data-search='bookmarks'><div class='n'>%d</div><div class='t'>Bookmarks</div></div><div class='k item' data-search='history'><div class='n'>%d</div><div class='t'>History Items</div></div><div class='k item' data-search='workspaces'><div class='n'>%d</div><div class='t'>Workspaces</div></div><div class='k item' data-search='snapshots'><div class='n'>%d</div><div class='t'>Snapshots</div></div></div></div>" % (total_tabs, regular_tabs, bookmarks_count, history_count, workspaces_count, snapshots_count) if self.home_card_visibility.get("kpis", True) else ""}
+            {"<div class='card'><h3>Quick Actions</h3><div class='actions'>" + quick_links_html + "</div></div>" if self.home_card_visibility.get("quick_actions", True) else ""}
+            {"<div class='card'><h3>Recent Bookmarks</h3><ul>" + recent_bookmarks + "</ul></div>" if self.home_card_visibility.get("recent_bookmarks", True) else ""}
+            {"<div class='card'><h3>Recent History</h3><ul>" + recent_history_html + "</ul></div>" if self.home_card_visibility.get("recent_history", True) else ""}
+            {"<div class='card'><h3>Workspaces</h3><ul>" + workspace_html + "</ul></div>" if self.home_card_visibility.get("workspaces", True) else ""}
+            {"<div class='card'><h3>Search Results</h3><ul id='homeSearchResults'><li>No matching results</li></ul></div>" if self.home_card_visibility.get("search_results", True) else ""}
+          </div>
+          <script>
+            (function() {{
+              const input = document.getElementById('homeSearch');
+              const webSearchBtn = document.getElementById('webSearchBtn');
+              const items = Array.from(document.querySelectorAll('.item, li[data-search]'));
+              const searchResults = document.getElementById('homeSearchResults');
+              function runFilter() {{
+                const q = (input.value || '').trim().toLowerCase();
+                items.forEach(el => {{
+                  const text = (el.getAttribute('data-search') || el.textContent || '').toLowerCase();
+                  const ok = !q || text.includes(q);
+                  el.style.display = ok ? '' : 'none';
+                }});
+                if (searchResults) {{
+                  const candidates = Array.from(document.querySelectorAll('.search-link, li.item a[href]'));
+                  const rows = [];
+                  candidates.forEach(a => {{
+                    const text = ((a.getAttribute('data-search') || a.textContent || '') + ' ' + (a.getAttribute('href') || '')).toLowerCase();
+                    if (!q || text.includes(q)) {{
+                      rows.push({{
+                        href: a.getAttribute('href') || '',
+                        title: (a.textContent || '').trim() || (a.getAttribute('href') || ''),
+                      }});
+                    }}
+                  }});
+                  searchResults.innerHTML = '';
+                  if (!rows.length) {{
+                    searchResults.innerHTML = '<li>No matching results</li>';
+                  }} else {{
+                    rows.slice(0, 12).forEach(row => {{
+                      const li = document.createElement('li');
+                      const a = document.createElement('a');
+                      a.href = row.href;
+                      a.textContent = row.title;
+                      li.appendChild(a);
+                      searchResults.appendChild(li);
+                    }});
+                  }}
+                }}
+              }}
+              function runWebSearch() {{
+                const q = (input.value || '').trim();
+                if (!q) return;
+                window.location.href = 'https://www.google.com/search?q=' + encodeURIComponent(q);
+              }}
+              input.addEventListener('input', runFilter);
+              input.addEventListener('keydown', (e) => {{
+                if (e.key === 'Enter') {{
+                  e.preventDefault();
+                  runWebSearch();
+                }}
+              }});
+              webSearchBtn.addEventListener('click', runWebSearch);
+            }})();
+          </script>
         </body>
         </html>
         """
-        dashboard_html = localize_text_value(dashboard_html, self.language)
+        home_html = localize_text_value(home_html, self.language)
         browser = self._make_browser(is_private=False)
-        browser.setHtml(dashboard_html, QUrl("https://dashboard.verx.local/"))
-        i = self.tabs.addTab(browser, localize_text_value("ダッシュボード", self.language))
+        browser.setHtml(home_html, QUrl("verx://home"))
+        i = self.tabs.addTab(browser, localize_text_value("VerX Home", self.language))
         self.tabs.setCurrentIndex(i)
         browser.page().titleChanged.connect(lambda title, b=browser: self.handle_title_change(title, b))
         browser.urlChanged.connect(lambda url, b=browser: self.update_url_bar(url, b))
         browser.urlChanged.connect(lambda url, b=browser: self.update_status_url(url, b))
         browser.loadStarted.connect(lambda: self.load_indicator.setText("⟳ 読み込み中..."))
         browser.loadFinished.connect(lambda ok: self.load_indicator.setText(""))
+
+    def open_dashboard_tab(self):
+        self.open_verx_home()
 
     def copy_page_url(self):
         browser = self.tabs.currentWidget()
@@ -4248,11 +5413,15 @@ class MainWindow(QMainWindow):
         help_text = (
             "URLバーコマンド\n\n"
             ":help\n"
-            ":tools / :notes / :downloads / :dashboard\n"
+            ":tools / :notes / :downloads / :dashboard / :home / :home-customize / :palette\n"
             ":workspace (管理) / :workspace-save\n"
             ":workspace-open <name>\n"
+            ":reading / :read-later\n"
+            ":download-sort\n"
+            ":benchmark\n"
             ":reader / :snapshot / :snapshots\n"
             ":reloadall / :muteall / :unmuteall\n"
+            ":site-save / :site-clear / :site-notify on|off\n"
             ":yt <query> / :wiki <query> / :gh <query>\n"
             ":new <url> / :private <url>\n"
             ":calc <expr>\n"
@@ -4319,6 +5488,27 @@ class MainWindow(QMainWindow):
             return True
         if cmd == "dashboard":
             self.open_dashboard_tab()
+            return True
+        if cmd == "home":
+            self.open_verx_home()
+            return True
+        if cmd in ("home-customize", "homecfg"):
+            self.customize_verx_home()
+            return True
+        if cmd in ("palette", "cmd"):
+            self.open_command_palette()
+            return True
+        if cmd in ("reading", "reading-list", "readlist"):
+            self.show_reading_list_dialog()
+            return True
+        if cmd in ("read-later", "readlater"):
+            self.add_current_to_reading_list()
+            return True
+        if cmd in ("download-sort", "dlsort"):
+            self.configure_download_auto_sort()
+            return True
+        if cmd in ("benchmark", "bench"):
+            self.open_benchmark_dialog()
             return True
         if cmd in ("workspace", "ws"):
             self.show_workspace_manager_dialog()
@@ -4393,6 +5583,22 @@ class MainWindow(QMainWindow):
             return True
         if cmd == "savepdf":
             self.save_current_page_pdf()
+            return True
+        if cmd == "site-save":
+            self.save_current_site_preferences()
+            return True
+        if cmd == "site-clear":
+            self.clear_current_site_preferences()
+            return True
+        if cmd == "site-notify":
+            v = arg.strip().lower()
+            if v in ("on", "allow", "true", "1"):
+                self.set_current_site_notifications(True)
+                return True
+            if v in ("off", "block", "false", "0"):
+                self.set_current_site_notifications(False)
+                return True
+            self.status_bar.showMessage("Usage: :site-notify on|off", 3000)
             return True
         return False
 
@@ -4644,10 +5850,31 @@ class MainWindow(QMainWindow):
     # タブとナビゲーション
     # ============================================================
     def _make_browser(self, is_private=False):
-        return WebEngineView(
+        browser = WebEngineView(
             is_private=is_private,
-            download_panel=self.side_panel.download_panel
+            download_panel=self.side_panel.download_panel,
+            main_window=self
         )
+        browser.page().settings().setAttribute(
+            QWebEngineSettings.WebAttribute.JavascriptEnabled,
+            bool(self.javascript_enabled)
+        )
+        browser.page().featurePermissionRequested.connect(
+            lambda origin, feature, b=browser: self.on_feature_permission_requested(b, origin, feature)
+        )
+        return browser
+
+    def _connect_browser_signals(self, browser, track_history=True):
+        browser.page().titleChanged.connect(lambda title, b=browser: self.handle_title_change(title, b))
+        browser.urlChanged.connect(lambda url, b=browser: self.update_url_bar(url, b))
+        browser.urlChanged.connect(lambda url, b=browser: self.update_status_url(url, b))
+        browser.urlChanged.connect(lambda url, b=browser: self.apply_site_preferences(b, url))
+        browser.urlChanged.connect(lambda _url: self.save_session(dirty=True))
+        if track_history:
+            browser.loadFinishedSignal.connect(self.add_history_entry)
+        browser.loadStarted.connect(lambda: self.load_indicator.setText("⟳ 読み込み中..."))
+        browser.loadFinished.connect(lambda ok: self.load_indicator.setText(""))
+        browser.loadFinished.connect(lambda ok: self.save_session(dirty=True))
 
     def add_new_tab(self, qurl=None, label="新しいタブ"):
         if qurl is None:
@@ -4657,13 +5884,9 @@ class MainWindow(QMainWindow):
 
         i = self.tabs.addTab(browser, localize_text_value(label, self.language))
         self.tabs.setCurrentIndex(i)
-
-        browser.page().titleChanged.connect(lambda title, b=browser: self.handle_title_change(title, b))
-        browser.urlChanged.connect(lambda url, b=browser: self.update_url_bar(url, b))
-        browser.urlChanged.connect(lambda url, b=browser: self.update_status_url(url, b))
-        browser.loadFinishedSignal.connect(self.add_history_entry)
-        browser.loadStarted.connect(lambda: self.load_indicator.setText("⟳ 読み込み中..."))
-        browser.loadFinished.connect(lambda ok: self.load_indicator.setText(""))
+        self._connect_browser_signals(browser, track_history=True)
+        self.apply_site_preferences(browser, qurl)
+        self.save_session(dirty=True)
 
     def add_private_tab(self, qurl=None):
         if qurl is None or isinstance(qurl, bool):
@@ -4708,6 +5931,7 @@ class MainWindow(QMainWindow):
             browser = self.tabs.widget(i)
             if browser:
                 self.update_url_bar(browser.url(), browser)
+                self.apply_site_preferences(browser, browser.url())
                 self.update_security_icon(browser.url())
                 self.update_zoom_label(browser)
                 title = browser.page().title()
@@ -4733,6 +5957,7 @@ class MainWindow(QMainWindow):
         self.tabs.removeTab(i)
         if widget:
             widget.deleteLater()
+        self.save_session(dirty=True)
 
     def close_tab_shortcut(self):
         self.close_current_tab(self.tabs.currentIndex())
@@ -4806,6 +6031,7 @@ class MainWindow(QMainWindow):
 
         if qurl.isValid():
             browser.setUrl(qurl)
+            self.save_session(dirty=True)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
