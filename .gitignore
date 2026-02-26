@@ -11,3 +11,4 @@
 /__pycache__
 reading_list.json
 session_state.json
+.DS_Store
