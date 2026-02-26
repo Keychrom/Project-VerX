@@ -1,0 +1,73 @@
+# VERX
+
+VERX は `PySide6` と `QtWebEngine` で構築されたデスクトップブラウザアプリです。  
+単一ファイル実装（`verx.py`）を中心に、タブ操作・ツールハブ・ワークスペース管理などを備えています。
+
+## 主な機能
+
+- マルチタブブラウジング
+- 設定画面（一般/表示/広告ブロック/プライバシー/ツール）
+- Tools Hub / Tab Manager
+- Reader Mode
+- ページスナップショット管理
+- ワークスペース保存・復元
+- ページ翻訳（機能フラグで有効化）
+- 日本語/英語UI切替
+
+## 必要環境
+
+- Python 3.10 以上（推奨）
+- pip
+- OS: macOS / Windows / Linux（PySide6 が動作する環境）
+
+## セットアップ
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -U pip
+pip install -r requirements.txt
+```
+
+## 起動方法
+
+```bash
+python verx.py
+```
+
+## 配布用ビルド（cx_Freeze）
+
+```bash
+python setup.py build
+```
+
+Windows 向け MSI を作る場合:
+
+```bash
+python setup.py bdist_msi
+```
+
+## データ保存ファイル
+
+アプリ実行中に以下の JSON ファイルがプロジェクト直下に生成されます。
+
+- `settings.json`
+- `history.json`
+- `bookmarks.json`
+- `session.json`
+- `session_state.json`
+- `notes.json`
+- `snapshots.json`
+- `workspaces.json`
+- `reading_list.json`
+
+## プロジェクト構成
+
+- `verx.py`: メインアプリケーション本体
+- `setup.py`: cx_Freeze 用ビルド設定
+- `VERX.ico` / `VERX.png`: アプリアセット
+
+## 補足
+
+- 現在のアプリバージョンは `setup.py` 上で `0.6` として定義されています。
+- 依存関係は `requirements.txt` で管理しています。
