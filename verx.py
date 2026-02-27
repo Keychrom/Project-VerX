@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QToolBar,
                                QCheckBox, QGroupBox, QScrollArea, QFrame, QSplitter,
                                QSpinBox, QComboBox, QProgressBar, QListWidget, QListWidgetItem,
                                QDockWidget, QSlider, QStatusBar, QRadioButton, QButtonGroup, QStackedWidget,
-                               QInputDialog, QColorDialog)
+                               QInputDialog, QColorDialog, QTabBar, QStylePainter, QStyleOptionTab, QStyle)
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineUrlRequestInterceptor, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtGui import QAction, QKeySequence, QColor, QPalette, QFont, QIcon
@@ -48,6 +48,7 @@ NOTES_FILE = "notes.json"
 SNAPSHOTS_FILE = "snapshots.json"
 WORKSPACES_FILE = "workspaces.json"
 READING_LIST_FILE = "reading_list.json"
+BENCHMARK_HISTORY_FILE = "benchmark_history.json"
 DEFAULT_URL = "https://www.google.com"
 
 MAX_HISTORY_ENTRIES = 1000
@@ -63,6 +64,17 @@ DEFAULT_TOOL_FEATURE_FLAGS = {
     'translate': True,
     'bulk_tab_tools': True,
     'url_commands': True,
+    'benchmark_tools': True,
+    'bulk_url_tools': True,
+    'tab_health_tools': True,
+    'reading_insight_tools': True,
+    'session_insight_tools': True,
+    'tab_automation_tools': True,
+    'command_palette_tools': True,
+    'reading_list_tools': True,
+    'home_customize_tools': True,
+    'download_sort_tools': True,
+    'duplicate_tab_tools': True,
 }
 
 DEFAULT_HOME_CARD_VISIBILITY = {
@@ -2645,7 +2657,7 @@ class BenchmarkDialog(QDialog):
         self.resize(860, 620)
         layout = QVBoxLayout(self)
 
-        desc = QLabel("CPU整数/浮動小数点・ハッシュ・JSON・正規表現・圧縮・メモリ帯域・I/O を計測します。")
+        desc = QLabel("CPU整数/浮動小数点・ハッシュ・JSON・正規表現・圧縮・メモリ帯域・I/O・AST・ソート・差分解析を計測します。")
         desc.setWordWrap(True)
         layout.addWidget(desc)
 
@@ -2684,6 +2696,9 @@ class BenchmarkDialog(QDialog):
         self.summary = QLabel("総合スコア: -")
         self.summary.setStyleSheet("font-size: 11pt; font-weight: bold;")
         layout.addWidget(self.summary)
+        self.compare_label = QLabel("比較: -")
+        self.compare_label.setStyleSheet("color:#a0a0a0;")
+        layout.addWidget(self.compare_label)
 
         row = QHBoxLayout()
         self.run_btn = QPushButton("実行")
@@ -2706,6 +2721,8 @@ class BenchmarkDialog(QDialog):
         layout.addLayout(row)
         self.last_report = ""
         self.last_rows = []
+        self.last_total_score = 0
+        self.last_mode = ""
         self._update_eta()
 
     def _mode_factor(self):
@@ -2872,6 +2889,39 @@ class BenchmarkDialog(QDialog):
         _ = total
         return (time.perf_counter() - start) * 1000.0
 
+    def _bench_ast(self):
+        start = time.perf_counter()
+        rounds = max(400, int(900 * self._mode_factor()))
+        source = (
+            "def f(x):\n"
+            "    s = 0\n"
+            "    for i in range(200):\n"
+            "        s += (x * i) % 17\n"
+            "    return s\n"
+        )
+        for _ in range(rounds):
+            node = ast.parse(source, mode="exec")
+            compile(node, "<bench>", "exec")
+        return (time.perf_counter() - start) * 1000.0
+
+    def _bench_sort(self):
+        start = time.perf_counter()
+        rounds = max(8, int(16 * self._mode_factor()))
+        size = int(12000 * self._mode_factor())
+        for _ in range(rounds):
+            arr = [random.randint(0, 1_000_000) for _ in range(size)]
+            arr.sort()
+        return (time.perf_counter() - start) * 1000.0
+
+    def _bench_diff(self):
+        start = time.perf_counter()
+        rounds = max(35, int(70 * self._mode_factor()))
+        left = [f"line-{i}-{(i * 13) % 37}" for i in range(2200)]
+        right = [f"line-{i}-{(i * 11) % 43}" for i in range(2200)]
+        for _ in range(rounds):
+            list(difflib.ndiff(left, right))
+        return (time.perf_counter() - start) * 1000.0
+
     def _calc_score(self, key, ms):
         baseline = {
             "CPU": 1200.0,
@@ -2883,6 +2933,9 @@ class BenchmarkDialog(QDialog):
             "COMP": 1300.0,
             "MEM": 500.0,
             "IO": 1000.0,
+            "AST": 800.0,
+            "SORT": 1300.0,
+            "DIFF": 1200.0,
         }.get(key, 1000.0)
         mode = self.mode_combo.currentText()
         if mode == "Quick":
@@ -2925,6 +2978,26 @@ class BenchmarkDialog(QDialog):
         ordered = sorted(samples)
         trimmed = ordered[1:-1]
         return statistics.mean(trimmed)
+
+    def _benchmark_history_path(self):
+        return BENCHMARK_HISTORY_FILE
+
+    def _load_benchmark_history(self):
+        try:
+            with open(self._benchmark_history_path(), "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, list):
+                return data
+        except Exception:
+            pass
+        return []
+
+    def _save_benchmark_history(self, history):
+        try:
+            with open(self._benchmark_history_path(), "w", encoding="utf-8") as f:
+                json.dump(history[-120:], f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
 
     def copy_result_text(self):
         if self.last_report:
@@ -2974,6 +3047,7 @@ class BenchmarkDialog(QDialog):
         self.export_btn.setEnabled(False)
         self.result_table.setRowCount(0)
         self.progress.setValue(0)
+        self.compare_label.setText("比較: 計測中...")
         QApplication.processEvents()
 
         tests = [
@@ -2986,6 +3060,9 @@ class BenchmarkDialog(QDialog):
             ("COMP", self._bench_compress, 1.0),
             ("MEM", self._bench_memory, 1.1),
             ("IO", self._bench_io, 1.0),
+            ("AST", self._bench_ast, 0.9),
+            ("SORT", self._bench_sort, 1.0),
+            ("DIFF", self._bench_diff, 0.9),
         ]
         weighted_scores = []
         rows_for_report = []
@@ -3042,6 +3119,27 @@ class BenchmarkDialog(QDialog):
         total = int(sum(weighted_scores) / max(sum(w for _, _, w in tests), 1.0)) if weighted_scores else 0
         total_grade = self._grade(total)
         self.summary.setText(f"総合スコア: {total} ({total_grade}) / repeat={repeat}, warmup={warmup}")
+        self.last_total_score = total
+        self.last_mode = self.mode_combo.currentText()
+
+        history = self._load_benchmark_history()
+        same_mode = [h for h in history if str(h.get("mode", "")) == self.last_mode]
+        prev = same_mode[-1] if same_mode else (history[-1] if history else None)
+        if prev and isinstance(prev.get("total"), int):
+            delta = total - int(prev.get("total", 0))
+            sign = "+" if delta >= 0 else ""
+            self.compare_label.setText(f"比較: 前回 {prev.get('total')} から {sign}{delta} ({self.last_mode})")
+        else:
+            self.compare_label.setText(f"比較: 初回計測 ({self.last_mode})")
+
+        history.append({
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "mode": self.last_mode,
+            "total": total,
+            "grade": total_grade,
+            "rows": csv_rows,
+        })
+        self._save_benchmark_history(history)
         report = [
             f"VERX Benchmark [{self.mode_combo.currentText()}]",
             f"CPU: {platform.processor() or 'Unknown CPU'}",
@@ -3271,6 +3369,50 @@ class SettingsDialog(QDialog):
         self.url_commands_checkbox = QCheckBox("URLコマンドを有効化（:command）")
         self.url_commands_checkbox.setChecked(tool_flags.get('url_commands', True))
         tools_layout.addWidget(self.url_commands_checkbox)
+
+        self.benchmark_tools_checkbox = QCheckBox("ベンチマーク機能を有効化")
+        self.benchmark_tools_checkbox.setChecked(tool_flags.get('benchmark_tools', True))
+        tools_layout.addWidget(self.benchmark_tools_checkbox)
+
+        self.bulk_url_tools_checkbox = QCheckBox("バルクURLオープナーを有効化")
+        self.bulk_url_tools_checkbox.setChecked(tool_flags.get('bulk_url_tools', True))
+        tools_layout.addWidget(self.bulk_url_tools_checkbox)
+
+        self.tab_health_tools_checkbox = QCheckBox("タブ健全性レポートを有効化")
+        self.tab_health_tools_checkbox.setChecked(tool_flags.get('tab_health_tools', True))
+        tools_layout.addWidget(self.tab_health_tools_checkbox)
+
+        self.reading_insight_tools_checkbox = QCheckBox("読了時間インサイトを有効化")
+        self.reading_insight_tools_checkbox.setChecked(tool_flags.get('reading_insight_tools', True))
+        tools_layout.addWidget(self.reading_insight_tools_checkbox)
+
+        self.session_insight_tools_checkbox = QCheckBox("セッション分析レポートを有効化")
+        self.session_insight_tools_checkbox.setChecked(tool_flags.get('session_insight_tools', True))
+        tools_layout.addWidget(self.session_insight_tools_checkbox)
+
+        self.tab_automation_tools_checkbox = QCheckBox("タブ自動化機能を有効化（重複整理 / ルーレット / フォーカス）")
+        self.tab_automation_tools_checkbox.setChecked(tool_flags.get('tab_automation_tools', True))
+        tools_layout.addWidget(self.tab_automation_tools_checkbox)
+
+        self.command_palette_tools_checkbox = QCheckBox("コマンドパレットを有効化")
+        self.command_palette_tools_checkbox.setChecked(tool_flags.get('command_palette_tools', True))
+        tools_layout.addWidget(self.command_palette_tools_checkbox)
+
+        self.reading_list_tools_checkbox = QCheckBox("リーディングリスト機能を有効化")
+        self.reading_list_tools_checkbox.setChecked(tool_flags.get('reading_list_tools', True))
+        tools_layout.addWidget(self.reading_list_tools_checkbox)
+
+        self.home_customize_tools_checkbox = QCheckBox("ホームカスタマイズ機能を有効化")
+        self.home_customize_tools_checkbox.setChecked(tool_flags.get('home_customize_tools', True))
+        tools_layout.addWidget(self.home_customize_tools_checkbox)
+
+        self.download_sort_tools_checkbox = QCheckBox("ダウンロード自動仕分け設定を有効化")
+        self.download_sort_tools_checkbox.setChecked(tool_flags.get('download_sort_tools', True))
+        tools_layout.addWidget(self.download_sort_tools_checkbox)
+
+        self.duplicate_tab_tools_checkbox = QCheckBox("タブ複製機能を有効化")
+        self.duplicate_tab_tools_checkbox.setChecked(tool_flags.get('duplicate_tab_tools', True))
+        tools_layout.addWidget(self.duplicate_tab_tools_checkbox)
         tools_layout.addStretch()
 
         # --- About Tab ---
@@ -3336,6 +3478,17 @@ class SettingsDialog(QDialog):
                 'translate': self.translate_checkbox.isChecked(),
                 'bulk_tab_tools': self.bulk_tab_tools_checkbox.isChecked(),
                 'url_commands': self.url_commands_checkbox.isChecked(),
+                'benchmark_tools': self.benchmark_tools_checkbox.isChecked(),
+                'bulk_url_tools': self.bulk_url_tools_checkbox.isChecked(),
+                'tab_health_tools': self.tab_health_tools_checkbox.isChecked(),
+                'reading_insight_tools': self.reading_insight_tools_checkbox.isChecked(),
+                'session_insight_tools': self.session_insight_tools_checkbox.isChecked(),
+                'tab_automation_tools': self.tab_automation_tools_checkbox.isChecked(),
+                'command_palette_tools': self.command_palette_tools_checkbox.isChecked(),
+                'reading_list_tools': self.reading_list_tools_checkbox.isChecked(),
+                'home_customize_tools': self.home_customize_tools_checkbox.isChecked(),
+                'download_sort_tools': self.download_sort_tools_checkbox.isChecked(),
+                'duplicate_tab_tools': self.duplicate_tab_tools_checkbox.isChecked(),
             },
         }
 
@@ -3477,9 +3630,27 @@ class OnboardingWizardDialog(QDialog):
         self.workspace_tools_checkbox.setChecked(tool_flags.get('workspace_tools', True))
         self.url_commands_checkbox = QCheckBox("URLコマンドを有効化（:command）")
         self.url_commands_checkbox.setChecked(tool_flags.get('url_commands', True))
+        self.benchmark_tools_checkbox = QCheckBox("ベンチマーク機能を有効化")
+        self.benchmark_tools_checkbox.setChecked(tool_flags.get('benchmark_tools', True))
+        self.bulk_url_tools_checkbox = QCheckBox("バルクURLオープナーを有効化")
+        self.bulk_url_tools_checkbox.setChecked(tool_flags.get('bulk_url_tools', True))
+        self.tab_health_tools_checkbox = QCheckBox("タブ健全性レポートを有効化")
+        self.tab_health_tools_checkbox.setChecked(tool_flags.get('tab_health_tools', True))
+        self.reading_insight_tools_checkbox = QCheckBox("読了時間インサイトを有効化")
+        self.reading_insight_tools_checkbox.setChecked(tool_flags.get('reading_insight_tools', True))
+        self.command_palette_tools_checkbox = QCheckBox("コマンドパレットを有効化")
+        self.command_palette_tools_checkbox.setChecked(tool_flags.get('command_palette_tools', True))
+        self.reading_list_tools_checkbox = QCheckBox("リーディングリスト機能を有効化")
+        self.reading_list_tools_checkbox.setChecked(tool_flags.get('reading_list_tools', True))
         tools_layout.addWidget(self.tools_hub_checkbox)
         tools_layout.addWidget(self.workspace_tools_checkbox)
         tools_layout.addWidget(self.url_commands_checkbox)
+        tools_layout.addWidget(self.benchmark_tools_checkbox)
+        tools_layout.addWidget(self.bulk_url_tools_checkbox)
+        tools_layout.addWidget(self.tab_health_tools_checkbox)
+        tools_layout.addWidget(self.reading_insight_tools_checkbox)
+        tools_layout.addWidget(self.command_palette_tools_checkbox)
+        tools_layout.addWidget(self.reading_list_tools_checkbox)
         v.addWidget(tools_group)
         v.addStretch()
 
@@ -3539,6 +3710,12 @@ class OnboardingWizardDialog(QDialog):
         tool_flags['tools_hub'] = self.tools_hub_checkbox.isChecked()
         tool_flags['workspace_tools'] = self.workspace_tools_checkbox.isChecked()
         tool_flags['url_commands'] = self.url_commands_checkbox.isChecked()
+        tool_flags['benchmark_tools'] = self.benchmark_tools_checkbox.isChecked()
+        tool_flags['bulk_url_tools'] = self.bulk_url_tools_checkbox.isChecked()
+        tool_flags['tab_health_tools'] = self.tab_health_tools_checkbox.isChecked()
+        tool_flags['reading_insight_tools'] = self.reading_insight_tools_checkbox.isChecked()
+        tool_flags['command_palette_tools'] = self.command_palette_tools_checkbox.isChecked()
+        tool_flags['reading_list_tools'] = self.reading_list_tools_checkbox.isChecked()
         out['tool_feature_flags'] = tool_flags
         return out
 
@@ -3765,6 +3942,70 @@ class FindWidget(QWidget):
         else:
             super().keyPressEvent(event)
 
+class HorizontalLabelTabBar(QTabBar):
+    def _is_side_position(self):
+        return self.shape() in (
+            QTabBar.Shape.RoundedWest,
+            QTabBar.Shape.RoundedEast,
+            QTabBar.Shape.TriangularWest,
+            QTabBar.Shape.TriangularEast,
+        )
+
+    def paintEvent(self, event):
+        if not self._is_side_position():
+            super().paintEvent(event)
+            return
+        painter = QStylePainter(self)
+        for i in range(self.count()):
+            option = QStyleOptionTab()
+            self.initStyleOption(option, i)
+            painter.drawControl(QStyle.ControlElement.CE_TabBarTabShape, option)
+            text_rect = option.rect.adjusted(8, 0, -24, 0)
+            if not self.tabIcon(i).isNull():
+                icon_rect = text_rect.adjusted(0, 0, -(text_rect.width() - 14), 0)
+                self.tabIcon(i).paint(painter, icon_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
+                text_rect = text_rect.adjusted(18, 0, 0, 0)
+            if i == self.currentIndex():
+                painter.setPen(option.palette.color(option.palette.ColorRole.BrightText))
+            else:
+                painter.setPen(option.palette.color(option.palette.ColorRole.WindowText))
+            painter.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.tabText(i))
+        self._reposition_close_buttons()
+
+    def tabSizeHint(self, index):
+        size = super().tabSizeHint(index)
+        if not self._is_side_position():
+            return size
+        text_width = self.fontMetrics().horizontalAdvance(self.tabText(index) or "")
+        icon_width = 18 if not self.tabIcon(index).isNull() else 0
+        close_width = 20 if self.tabsClosable() else 0
+        width = max(150, min(300, text_width + icon_width + close_width + 34))
+        return QSize(width, 32)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._is_side_position():
+            self._reposition_close_buttons()
+
+    def tabLayoutChange(self):
+        super().tabLayoutChange()
+        if self._is_side_position():
+            self._reposition_close_buttons()
+
+    def _reposition_close_buttons(self):
+        if not self.tabsClosable():
+            return
+        for i in range(self.count()):
+            btn = self.tabButton(i, QTabBar.ButtonPosition.RightSide)
+            if not btn:
+                continue
+            rect = self.tabRect(i)
+            hint = btn.sizeHint()
+            x = rect.right() - hint.width() - 6
+            y = rect.center().y() - (hint.height() // 2)
+            btn.move(x, y)
+            btn.raise_()
+
 # ============================================================
 # サイドパネル
 # ============================================================
@@ -3917,7 +4158,10 @@ class MainWindow(QMainWindow):
 
         # --- タブウィジェット ---
         self.tabs = QTabWidget()
+        self.tabs.setTabBar(HorizontalLabelTabBar())
         self.tabs.setTabsClosable(True)
+        self.tabs.tabBar().setMovable(True)
+        self.tabs.tabBar().tabMoved.connect(self.on_tab_moved)
         self.tabs.tabCloseRequested.connect(self.close_current_tab)
         self.tabs.currentChanged.connect(self.current_tab_changed)
         self.tabs.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -4201,6 +4445,15 @@ class MainWindow(QMainWindow):
         benchmark_action = QAction(qta.icon('fa5s.tachometer-alt'), "PCベンチマーク (Ctrl+Alt+B)", self)
         benchmark_action.triggered.connect(self.open_benchmark_dialog)
         tools_menu.addAction(benchmark_action)
+        bulk_open_action = QAction(qta.icon('fa5s.stream'), "バルクURLオープナー", self)
+        bulk_open_action.triggered.connect(self.open_bulk_url_dialog)
+        tools_menu.addAction(bulk_open_action)
+        tab_health_action = QAction(qta.icon('fa5s.heartbeat'), "タブ健全性レポート", self)
+        tab_health_action.triggered.connect(self.show_tab_health_report)
+        tools_menu.addAction(tab_health_action)
+        reading_time_action = QAction(qta.icon('fa5s.hourglass-half'), "読了時間インサイト", self)
+        reading_time_action.triggered.connect(self.analyze_current_page_read_time)
+        tools_menu.addAction(reading_time_action)
 
         random_bookmark_action = QAction(qta.icon('fa5s.star'), "ランダムなブックマークを開く", self)
         random_bookmark_action.triggered.connect(self.open_random_bookmark)
@@ -4808,6 +5061,10 @@ class MainWindow(QMainWindow):
         self.tab_bar_position = pos_key
         if hasattr(self, 'tabs') and self.tabs:
             self.tabs.setTabPosition(pos_map[pos_key])
+            tab_bar = self.tabs.tabBar()
+            tab_bar.setExpanding(False)
+            tab_bar.setUsesScrollButtons(True)
+            tab_bar.setElideMode(Qt.TextElideMode.ElideRight)
             self.apply_tab_bar_style()
 
     def apply_tab_bar_style(self):
@@ -4815,13 +5072,19 @@ class MainWindow(QMainWindow):
             return
         is_vertical = self.tab_bar_position in ('left', 'right')
         if is_vertical:
-            # Vertical tabs become visually too thick with wide desktop tab widths.
-            vertical_max = max(96, min(int(self.max_tab_width), 140))
+            vertical_max = max(150, min(int(self.max_tab_width), 300))
             style = (
                 "QTabBar::tab { "
                 f"max-width: {vertical_max}px; "
-                "min-width: 96px; "
-                "padding: 6px 10px; "
+                "min-width: 150px; "
+                "min-height: 30px; "
+                "max-height: 34px; "
+                "padding: 4px 24px 4px 10px; "
+                "}"
+                "QTabBar::close-button { "
+                "width: 14px; "
+                "height: 14px; "
+                "margin-right: 6px; "
                 "}"
             )
         else:
@@ -5022,6 +5285,9 @@ class MainWindow(QMainWindow):
             {"label": "開く: ワークスペース管理", "search": "workspace", "kind": "action", "action": "open_workspaces"},
             {"label": "開く: リーディングリスト", "search": "reading list", "kind": "action", "action": "open_reading_list"},
             {"label": "開く: PCベンチマーク", "search": "benchmark pc speed", "kind": "action", "action": "open_benchmark"},
+            {"label": "開く: バルクURLオープナー", "search": "bulk url open batch", "kind": "action", "action": "bulk_url_open"},
+            {"label": "開く: タブ健全性レポート", "search": "tab health security duplicate", "kind": "action", "action": "tab_health_report"},
+            {"label": "実行: 読了時間インサイト", "search": "reading time estimate", "kind": "action", "action": "read_time_insight"},
             {"label": "実行: 現在タブを複製", "search": "duplicate clone tab", "kind": "action", "action": "duplicate_tab"},
             {"label": "実行: ランダムなブックマークを開く", "search": "bookmark random", "kind": "action", "action": "open_random_bookmark"},
             {"label": "実行: 右側のタブを閉じる", "search": "close right tabs", "kind": "action", "action": "close_tabs_right"},
@@ -5104,6 +5370,12 @@ class MainWindow(QMainWindow):
             self.show_url_command_help()
         elif action == "open_benchmark":
             self.open_benchmark_dialog()
+        elif action == "bulk_url_open":
+            self.open_bulk_url_dialog()
+        elif action == "tab_health_report":
+            self.show_tab_health_report()
+        elif action == "read_time_insight":
+            self.analyze_current_page_read_time()
         elif action == "duplicate_tab":
             self.duplicate_current_tab()
         elif action == "open_random_bookmark":
@@ -5120,11 +5392,15 @@ class MainWindow(QMainWindow):
             self.show_session_insight_report()
 
     def open_command_palette(self):
+        if not self.require_tool_feature('command_palette_tools', "コマンドパレット"):
+            return
         dialog = CommandPaletteDialog(self, self)
         dialog.set_items(self.build_command_palette_items())
         dialog.exec()
 
     def add_current_to_reading_list(self):
+        if not self.require_tool_feature('reading_list_tools', "リーディングリスト"):
+            return
         browser = self.tabs.currentWidget()
         if not browser:
             return
@@ -5147,6 +5423,8 @@ class MainWindow(QMainWindow):
         self.status_bar.showMessage("リーディングリストに追加しました", 2200)
 
     def duplicate_current_tab(self):
+        if not self.require_tool_feature('duplicate_tab_tools', "タブ複製機能"):
+            return
         browser = self.tabs.currentWidget()
         if not browser:
             return
@@ -5154,6 +5432,8 @@ class MainWindow(QMainWindow):
         self.add_new_tab(browser.url(), title)
 
     def open_random_bookmark(self):
+        if not self.require_tool_feature('tab_automation_tools', "タブ自動化機能"):
+            return
         if not self.bookmarks:
             self.status_bar.showMessage("ブックマークがありません", 2200)
             return
@@ -5165,6 +5445,8 @@ class MainWindow(QMainWindow):
         self.add_new_tab(QUrl(url), str(selected.get("title", "Bookmark")))
 
     def cleanup_duplicate_tabs(self):
+        if not self.require_tool_feature('tab_automation_tools', "タブ自動化機能"):
+            return
         if self.tabs.count() < 2:
             self.status_bar.showMessage("整理対象のタブがありません", 2200)
             return
@@ -5187,6 +5469,8 @@ class MainWindow(QMainWindow):
         self.status_bar.showMessage(f"重複タブを{len(targets)}個整理しました", 2600)
 
     def tab_roulette(self):
+        if not self.require_tool_feature('tab_automation_tools', "タブ自動化機能"):
+            return
         candidates = []
         for i in range(self.tabs.count()):
             browser = self.tabs.widget(i)
@@ -5204,6 +5488,8 @@ class MainWindow(QMainWindow):
         self.status_bar.showMessage(f"タブルーレット: タブ {target + 1} へ移動", 2200)
 
     def enter_focus_mode(self):
+        if not self.require_tool_feature('tab_automation_tools', "タブ自動化機能"):
+            return
         current = self.tabs.currentIndex()
         if current < 0:
             return
@@ -5257,20 +5543,150 @@ class MainWindow(QMainWindow):
         return "\n".join(lines)
 
     def show_session_insight_report(self):
+        if not self.require_tool_feature('session_insight_tools', "セッション分析"):
+            return
         report = self.build_session_insight_report()
         QApplication.clipboard().setText(report)
         QMessageBox.information(self, "セッション分析レポート", report)
         self.status_bar.showMessage("セッション分析レポートをクリップボードへコピーしました", 2600)
 
+    def open_bulk_url_dialog(self):
+        if not self.require_tool_feature('bulk_url_tools', "バルクURLオープナー"):
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("バルクURLオープナー")
+        dialog.resize(720, 520)
+        layout = QVBoxLayout(dialog)
+        info = QLabel("1行に1URLを入力してください。空行・#コメント行は無視されます。")
+        info.setStyleSheet("color:#a0a0a0;")
+        layout.addWidget(info)
+        editor = QTextEdit()
+        editor.setPlaceholderText("https://example.com\nhttps://github.com\nhttps://doc.qt.io")
+        layout.addWidget(editor)
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        btns.accepted.connect(dialog.accept)
+        btns.rejected.connect(dialog.reject)
+        layout.addWidget(btns)
+        if not dialog.exec():
+            return
+        opened = 0
+        for line in editor.toPlainText().splitlines():
+            raw = line.strip()
+            if not raw or raw.startswith("#"):
+                continue
+            qurl = QUrl.fromUserInput(raw)
+            if not qurl.isValid() or not qurl.toString().strip():
+                continue
+            self.add_new_tab(qurl, "Bulk")
+            opened += 1
+        self.status_bar.showMessage(f"バルクオープン: {opened} 件", 2600)
+
+    def show_tab_health_report(self):
+        if not self.require_tool_feature('tab_health_tools', "タブ健全性レポート"):
+            return
+        rows = []
+        domain_counter = Counter()
+        url_seen = {}
+        for i in range(self.tabs.count()):
+            browser = self.tabs.widget(i)
+            if not browser:
+                continue
+            url = browser.url().toString().strip()
+            if not url or url == "about:blank":
+                continue
+            host = (browser.url().host() or "").lower()
+            domain_counter[host] += 1
+            dup = ""
+            key = url.lower()
+            if key in url_seen:
+                dup = f"重複(#{url_seen[key] + 1})"
+            else:
+                url_seen[key] = i
+            security = "HTTPS" if browser.url().scheme() == "https" else "HTTP"
+            title = self.tabs.tabText(i)
+            rows.append((i + 1, title, host or "-", security, dup, url))
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("タブ健全性レポート")
+        dialog.resize(940, 620)
+        layout = QVBoxLayout(dialog)
+        summary = [
+            f"総タブ: {self.tabs.count()}",
+            f"重複URL: {max(0, len(rows) - len(url_seen))}",
+            f"HTTP(非TLS): {sum(1 for r in rows if r[3] == 'HTTP')}",
+            f"ユニークドメイン: {len(domain_counter)}",
+        ]
+        summary_label = QLabel(" / ".join(summary))
+        summary_label.setStyleSheet("font-weight:bold;")
+        layout.addWidget(summary_label)
+        table = QTableWidget()
+        table.setColumnCount(6)
+        table.setHorizontalHeaderLabels(["#", "タブ名", "ドメイン", "接続", "重複", "URL"])
+        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        table.verticalHeader().setVisible(False)
+        table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        table.setRowCount(len(rows))
+        for r, row in enumerate(rows):
+            for c, value in enumerate(row):
+                table.setItem(r, c, QTableWidgetItem(str(value)))
+        layout.addWidget(table)
+        copy_btn = QPushButton("サマリーをコピー")
+        copy_btn.setObjectName("secondary_btn")
+        copy_btn.clicked.connect(lambda: QApplication.clipboard().setText("\n".join(summary)))
+        layout.addWidget(copy_btn)
+        dialog.exec()
+
+    def analyze_current_page_read_time(self):
+        if not self.require_tool_feature('reading_insight_tools', "読了時間インサイト"):
+            return
+        browser = self.tabs.currentWidget()
+        if not browser:
+            return
+        browser.page().toPlainText(self._on_page_text_for_read_time)
+
+    def _on_page_text_for_read_time(self, text):
+        content = (text or "").strip()
+        if not content:
+            QMessageBox.information(self, "読了時間インサイト", "本文テキストを取得できませんでした。")
+            return
+        en_words = len(re.findall(r"[A-Za-z0-9_]+", content))
+        ja_chars = len(re.findall(r"[ぁ-んァ-ン一-龯]", content))
+        total_chars = len(content)
+        minutes = max(1.0, (en_words / 220.0) + (ja_chars / 500.0))
+        quick = max(1.0, minutes * 0.75)
+        careful = max(1.0, minutes * 1.4)
+        msg = (
+            "読了時間インサイト\n\n"
+            f"推定読了(標準): {minutes:.1f} 分\n"
+            f"推定読了(速読): {quick:.1f} 分\n"
+            f"推定読了(精読): {careful:.1f} 分\n"
+            f"英数字トークン: {en_words}\n"
+            f"日本語文字: {ja_chars}\n"
+            f"総文字数: {total_chars}"
+        )
+        QApplication.clipboard().setText(msg)
+        QMessageBox.information(self, "読了時間インサイト", msg)
+        self.status_bar.showMessage("読了時間インサイトをクリップボードへコピーしました", 2600)
+
     def show_reading_list_dialog(self):
+        if not self.require_tool_feature('reading_list_tools', "リーディングリスト"):
+            return
         dialog = ReadingListDialog(self, self)
         dialog.exec()
 
     def open_benchmark_dialog(self):
+        if not self.require_tool_feature('benchmark_tools', "ベンチマーク機能"):
+            return
         dialog = BenchmarkDialog(self)
         dialog.exec()
 
     def configure_download_auto_sort(self):
+        if not self.require_tool_feature('download_sort_tools', "ダウンロード自動仕分け"):
+            return
         dialog = QDialog(self)
         dialog.setWindowTitle("ダウンロード自動仕分け")
         dialog.resize(600, 520)
@@ -5473,6 +5889,8 @@ class MainWindow(QMainWindow):
         self.status_bar.showMessage(f"通知設定を保存しました: {host} ({state})", 2500)
 
     def customize_verx_home(self):
+        if not self.require_tool_feature('home_customize_tools', "ホームカスタマイズ"):
+            return
         dialog = QDialog(self)
         dialog.setWindowTitle("ホームカスタマイズ")
         dialog.resize(560, 520)
@@ -5925,6 +6343,9 @@ class MainWindow(QMainWindow):
             ":reading / :read-later\n"
             ":download-sort\n"
             ":benchmark\n"
+            ":bulkopen\n"
+            ":tabhealth\n"
+            ":readtime\n"
             ":reader / :snapshot / :snapshots\n"
             ":reloadall / :muteall / :unmuteall / :mute\n"
             ":dup / :closeleft / :closeright / :closeothers\n"
@@ -6020,6 +6441,15 @@ class MainWindow(QMainWindow):
             return True
         if cmd in ("benchmark", "bench"):
             self.open_benchmark_dialog()
+            return True
+        if cmd in ("bulkopen", "bulk-open", "openmany"):
+            self.open_bulk_url_dialog()
+            return True
+        if cmd in ("tabhealth", "tab-health"):
+            self.show_tab_health_report()
+            return True
+        if cmd in ("readtime", "read-time"):
+            self.analyze_current_page_read_time()
             return True
         if cmd in ("workspace", "ws"):
             self.show_workspace_manager_dialog()
@@ -6560,6 +6990,22 @@ class MainWindow(QMainWindow):
         self.tabs.removeTab(i)
         if widget:
             widget.deleteLater()
+        self.save_session(dirty=True)
+
+    def on_tab_moved(self, from_index, to_index):
+        if from_index == to_index:
+            return
+        remapped = set()
+        for index in self.pinned_tabs:
+            if index == from_index:
+                remapped.add(to_index)
+            elif from_index < to_index and from_index < index <= to_index:
+                remapped.add(index - 1)
+            elif to_index < from_index and to_index <= index < from_index:
+                remapped.add(index + 1)
+            else:
+                remapped.add(index)
+        self.pinned_tabs = remapped
         self.save_session(dirty=True)
 
     def close_tab_shortcut(self):
