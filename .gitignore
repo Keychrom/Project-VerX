@@ -1,5 +1,6 @@
 /build
 /dist
+/html
 /history.json
 /notes.json
 /session.json
