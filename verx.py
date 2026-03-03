@@ -20,11 +20,12 @@ import difflib
 from collections import Counter
 from functools import partial
 from datetime import datetime
-from urllib.parse import quote_plus, unquote_plus
+from urllib.parse import quote_plus, unquote_plus, quote
+from urllib.request import Request, urlopen
 
 import qtawesome as qta
 from PySide6 import __version__ as PySide6Version
-from PySide6.QtCore import QUrl, QSize, Qt, QStandardPaths, Signal, QTimer, QPropertyAnimation, QRect, QEvent
+from PySide6.QtCore import QUrl, QSize, Qt, QStandardPaths, Signal, QTimer, QPropertyAnimation, QRect, QEvent, QThread
 from PySide6.QtWidgets import (QApplication, QMainWindow, QToolBar,
                                QLineEdit, QTabWidget, QVBoxLayout, QWidget,
                                QDialog, QDialogButtonBox, QFormLayout, QMenu, QFileDialog,
@@ -50,8 +51,10 @@ WORKSPACES_FILE = "workspaces.json"
 READING_LIST_FILE = "reading_list.json"
 BENCHMARK_HISTORY_FILE = "benchmark_history.json"
 DEFAULT_URL = "https://www.google.com"
+DEFAULT_STOCK_SYMBOLS = ["AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "TSLA", "BRK-B"]
 
 MAX_HISTORY_ENTRIES = 1000
+MAX_SESSION_RESTORE_TABS = 120
 
 DEFAULT_TOOL_FEATURE_FLAGS = {
     'tools_hub': True,
@@ -75,6 +78,7 @@ DEFAULT_TOOL_FEATURE_FLAGS = {
     'home_customize_tools': True,
     'download_sort_tools': True,
     'duplicate_tab_tools': True,
+    'stock_tools': True,
 }
 
 DEFAULT_HOME_CARD_VISIBILITY = {
@@ -84,9 +88,37 @@ DEFAULT_HOME_CARD_VISIBILITY = {
     "recent_history": True,
     "workspaces": True,
     "search_results": True,
+    "market_watch": True,
 }
 
 SUPPORTED_LANGUAGES = ("ja", "en")
+STARTUP_SPLASH_STYLES = (
+    "studio_nosa",
+    "classic",
+    "minimal",
+    "neon",
+    "sunrise",
+    "mono",
+    "none",
+)
+
+
+def normalize_startup_splash_style(value):
+    key = str(value or "").strip().lower().replace("-", "_")
+    if key in STARTUP_SPLASH_STYLES:
+        return key
+    return "studio_nosa"
+
+
+def load_startup_splash_style_from_file():
+    try:
+        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return normalize_startup_splash_style(data.get("startup_splash_style", "studio_nosa"))
+    except Exception:
+        pass
+    return "studio_nosa"
 
 I18N = {
     "ja": {
@@ -419,7 +451,7 @@ UI_TEXT_PAIRS = [
     ("🌐 <b>i18n強化</b> - 日本語/英語の表示を広範囲で統一<br>", "🌐 <b>Improved i18n</b> - More consistent Japanese/English localization<br>"),
     ("🧭 <b>初回セットアップウィザード</b> - Next/Back形式で初期設定を案内<br>", "🧭 <b>First-run Setup Wizard</b> - Guided initial setup with Next/Back flow<br>"),
     ("技術情報", "Technical Information"),
-    ("v0.6の新機能", "New in v0.6"),
+    ("v0.7の新機能", "New in v0.7"),
     ("最新の新機能", "Latest Features"),
     ("クレジットとライセンス", "Credits and License"),
     ("キーボードショートカット", "Keyboard Shortcuts"),
@@ -2650,6 +2682,93 @@ class ReadingListDialog(QDialog):
 # ============================================================
 # ベンチマーク
 # ============================================================
+class BenchmarkWorker(QThread):
+    progress_changed = Signal(int)
+    row_ready = Signal(dict)
+    completed = Signal(dict)
+    cancelled = Signal()
+    failed = Signal(str)
+
+    def __init__(self, owner, tests, repeat, warmup, mode):
+        super().__init__(owner)
+        self.owner = owner
+        self.tests = tests
+        self.repeat = int(repeat)
+        self.warmup = int(warmup)
+        self.mode = str(mode)
+
+    def run(self):
+        try:
+            weighted_scores = []
+            rows_for_report = []
+            csv_rows = []
+            total_steps = len(self.tests) * (self.repeat + self.warmup)
+            done = 0
+
+            for name, fn, weight in self.tests:
+                for _ in range(self.warmup):
+                    if self.owner._cancel_requested:
+                        self.cancelled.emit()
+                        return
+                    fn()
+                    done += 1
+                    self.progress_changed.emit(int((done / max(total_steps, 1)) * 100))
+
+                samples = []
+                for _ in range(self.repeat):
+                    if self.owner._cancel_requested:
+                        self.cancelled.emit()
+                        return
+                    samples.append(fn())
+                    done += 1
+                    self.progress_changed.emit(int((done / max(total_steps, 1)) * 100))
+
+                ms = self.owner._robust_mean(samples)
+                score = self.owner._calc_score(name, ms)
+                weighted_scores.append(score * weight)
+                grade = self.owner._grade(score)
+                min_ms = min(samples) if samples else ms
+                max_ms = max(samples) if samples else ms
+                sigma = statistics.pstdev(samples) if len(samples) > 1 else 0.0
+                stability = self.owner._stability_tag(samples)
+                row_payload = {
+                    "name": name,
+                    "mean_ms": ms,
+                    "min_ms": min_ms,
+                    "max_ms": max_ms,
+                    "sigma": sigma,
+                    "score": score,
+                    "grade": grade,
+                    "stability": stability,
+                }
+                self.row_ready.emit(row_payload)
+                csv_rows.append(row_payload)
+                rows_for_report.append(
+                    f"{name}: mean={ms:.1f} ms, min={min_ms:.1f}, max={max_ms:.1f}, sigma={sigma:.2f}, score={score}, grade={grade}, stability={stability}"
+                )
+
+            total = int(sum(weighted_scores) / max(sum(w for _, _, w in self.tests), 1.0)) if weighted_scores else 0
+            total_grade = self.owner._grade(total)
+            report = [
+                f"VERX Benchmark [{self.mode}]",
+                f"CPU: {platform.processor() or 'Unknown CPU'}",
+                f"Logical cores: {os.cpu_count() or 1}",
+                f"OS: {platform.system()} {platform.release()}",
+                f"Total: {total} ({total_grade})",
+            ] + rows_for_report
+
+            self.completed.emit({
+                "mode": self.mode,
+                "total": total,
+                "total_grade": total_grade,
+                "repeat": self.repeat,
+                "warmup": self.warmup,
+                "report": "\n".join(report),
+                "rows": csv_rows,
+            })
+        except Exception as e:
+            self.failed.emit(str(e))
+
 class BenchmarkDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -2704,6 +2823,11 @@ class BenchmarkDialog(QDialog):
         self.run_btn = QPushButton("実行")
         self.run_btn.clicked.connect(self.run_benchmark)
         row.addWidget(self.run_btn)
+        self.cancel_btn = QPushButton("中断")
+        self.cancel_btn.setObjectName("secondary_btn")
+        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.clicked.connect(self.request_cancel_benchmark)
+        row.addWidget(self.cancel_btn)
         self.copy_btn = QPushButton("結果をコピー")
         self.copy_btn.setObjectName("secondary_btn")
         self.copy_btn.setEnabled(False)
@@ -2723,10 +2847,25 @@ class BenchmarkDialog(QDialog):
         self.last_rows = []
         self.last_total_score = 0
         self.last_mode = ""
+        self._cancel_requested = False
+        self._benchmark_worker = None
+        self._bench_mode = None
+        self._bench_factor = None
         self._update_eta()
 
-    def _mode_factor(self):
-        mode = self.mode_combo.currentText()
+    def request_cancel_benchmark(self):
+        self._cancel_requested = True
+        self.cancel_btn.setEnabled(False)
+        self.compare_label.setText("比較: 中断要求を送信しました...")
+
+    def _set_benchmark_running(self, running):
+        self.run_btn.setEnabled(not running)
+        self.cancel_btn.setEnabled(running)
+        self.mode_combo.setEnabled(not running)
+        self.copy_btn.setEnabled(False if running else bool(self.last_report))
+        self.export_btn.setEnabled(False if running else bool(self.last_rows))
+
+    def _mode_factor_for(self, mode):
         if mode == "Quick":
             return 1.0
         if mode == "Standard":
@@ -2737,8 +2876,7 @@ class BenchmarkDialog(QDialog):
             return 7.0
         return 2.0
 
-    def _mode_repeat(self):
-        mode = self.mode_combo.currentText()
+    def _mode_repeat_for(self, mode):
         if mode == "Quick":
             return 2
         if mode == "Standard":
@@ -2749,8 +2887,7 @@ class BenchmarkDialog(QDialog):
             return 9
         return 4
 
-    def _mode_warmup(self):
-        mode = self.mode_combo.currentText()
+    def _mode_warmup_for(self, mode):
         if mode == "Quick":
             return 0
         if mode == "Standard":
@@ -2761,8 +2898,21 @@ class BenchmarkDialog(QDialog):
             return 3
         return 1
 
+    def _mode_factor(self):
+        if self._bench_factor is not None:
+            return float(self._bench_factor)
+        return self._mode_factor_for(self.mode_combo.currentText())
+
+    def _mode_repeat(self):
+        mode = self._bench_mode if self._bench_mode else self.mode_combo.currentText()
+        return self._mode_repeat_for(mode)
+
+    def _mode_warmup(self):
+        mode = self._bench_mode if self._bench_mode else self.mode_combo.currentText()
+        return self._mode_warmup_for(mode)
+
     def _update_eta(self):
-        mode = self.mode_combo.currentText()
+        mode = self._bench_mode if self._bench_mode else self.mode_combo.currentText()
         eta_map = {
             "Quick": "目安: 15-35秒",
             "Standard": "目安: 40-110秒",
@@ -3042,14 +3192,21 @@ class BenchmarkDialog(QDialog):
             QMessageBox.warning(self, "保存エラー", f"CSV保存に失敗しました。\n{e}")
 
     def run_benchmark(self):
-        self.run_btn.setEnabled(False)
-        self.copy_btn.setEnabled(False)
-        self.export_btn.setEnabled(False)
+        if self._benchmark_worker is not None and self._benchmark_worker.isRunning():
+            return
+        self._cancel_requested = False
+        self._set_benchmark_running(True)
         self.result_table.setRowCount(0)
         self.progress.setValue(0)
         self.compare_label.setText("比較: 計測中...")
-        QApplication.processEvents()
+        self.summary.setText("総合スコア: -")
+        self.last_report = ""
+        self.last_rows = []
 
+        self._bench_mode = self.mode_combo.currentText()
+        self._bench_factor = self._mode_factor_for(self._bench_mode)
+        repeat = self._mode_repeat_for(self._bench_mode)
+        warmup = self._mode_warmup_for(self._bench_mode)
         tests = [
             ("CPU", self._bench_prime, 1.4),
             ("CPU-FP", self._bench_cpu_float, 1.2),
@@ -3064,63 +3221,64 @@ class BenchmarkDialog(QDialog):
             ("SORT", self._bench_sort, 1.0),
             ("DIFF", self._bench_diff, 0.9),
         ]
-        weighted_scores = []
-        rows_for_report = []
-        csv_rows = []
-        repeat = self._mode_repeat()
-        warmup = self._mode_warmup()
-        total_steps = len(tests) * (repeat + warmup)
-        done = 0
-        for name, fn, weight in tests:
-            for _ in range(warmup):
-                fn()
-                done += 1
-                self.progress.setValue(int((done / total_steps) * 100))
-                QApplication.processEvents()
 
-            samples = []
-            for _ in range(repeat):
-                samples.append(fn())
-                done += 1
-                self.progress.setValue(int((done / total_steps) * 100))
-                QApplication.processEvents()
+        self._benchmark_worker = BenchmarkWorker(self, tests, repeat, warmup, self._bench_mode)
+        self._benchmark_worker.progress_changed.connect(self._on_benchmark_progress)
+        self._benchmark_worker.row_ready.connect(self._on_benchmark_row_ready)
+        self._benchmark_worker.completed.connect(self._on_benchmark_completed)
+        self._benchmark_worker.cancelled.connect(self._on_benchmark_cancelled)
+        self._benchmark_worker.failed.connect(self._on_benchmark_failed)
+        self._benchmark_worker.start()
 
-            ms = self._robust_mean(samples)
-            score = self._calc_score(name, ms)
-            weighted_scores.append(score * weight)
-            grade = self._grade(score)
-            min_ms = min(samples) if samples else ms
-            max_ms = max(samples) if samples else ms
-            sigma = statistics.pstdev(samples) if len(samples) > 1 else 0.0
-            stability = self._stability_tag(samples)
-            row = self.result_table.rowCount()
-            self.result_table.insertRow(row)
-            self.result_table.setItem(row, 0, QTableWidgetItem(name))
-            self.result_table.setItem(row, 1, QTableWidgetItem(f"{ms:.1f}"))
-            self.result_table.setItem(row, 2, QTableWidgetItem(f"{min_ms:.1f}"))
-            self.result_table.setItem(row, 3, QTableWidgetItem(f"{max_ms:.1f}"))
-            self.result_table.setItem(row, 4, QTableWidgetItem(f"{sigma:.2f}"))
-            self.result_table.setItem(row, 5, QTableWidgetItem(str(score)))
-            self.result_table.setItem(row, 6, QTableWidgetItem(f"{grade} / {stability}"))
-            csv_rows.append({
-                "name": name,
-                "mean_ms": ms,
-                "min_ms": min_ms,
-                "max_ms": max_ms,
-                "sigma": sigma,
-                "score": score,
-                "grade": grade,
-                "stability": stability,
-            })
-            rows_for_report.append(
-                f"{name}: mean={ms:.1f} ms, min={min_ms:.1f}, max={max_ms:.1f}, sigma={sigma:.2f}, score={score}, grade={grade}, stability={stability}"
-            )
+    def _on_benchmark_progress(self, value):
+        self.progress.setValue(max(0, min(100, int(value))))
 
-        total = int(sum(weighted_scores) / max(sum(w for _, _, w in tests), 1.0)) if weighted_scores else 0
-        total_grade = self._grade(total)
+    def _on_benchmark_row_ready(self, row):
+        row_index = self.result_table.rowCount()
+        self.result_table.insertRow(row_index)
+        self.result_table.setItem(row_index, 0, QTableWidgetItem(str(row.get("name", ""))))
+        self.result_table.setItem(row_index, 1, QTableWidgetItem(f"{float(row.get('mean_ms', 0.0)):.1f}"))
+        self.result_table.setItem(row_index, 2, QTableWidgetItem(f"{float(row.get('min_ms', 0.0)):.1f}"))
+        self.result_table.setItem(row_index, 3, QTableWidgetItem(f"{float(row.get('max_ms', 0.0)):.1f}"))
+        self.result_table.setItem(row_index, 4, QTableWidgetItem(f"{float(row.get('sigma', 0.0)):.2f}"))
+        self.result_table.setItem(row_index, 5, QTableWidgetItem(str(int(row.get("score", 0)))))
+        self.result_table.setItem(
+            row_index,
+            6,
+            QTableWidgetItem(f"{row.get('grade', '')} / {row.get('stability', '')}")
+        )
+
+    def _finalize_benchmark_run(self):
+        self._set_benchmark_running(False)
+        self._bench_factor = None
+        self._bench_mode = None
+        if self._benchmark_worker is not None:
+            self._benchmark_worker.deleteLater()
+            self._benchmark_worker = None
+
+    def _on_benchmark_cancelled(self):
+        self.compare_label.setText("比較: ユーザーにより中断")
+        self.summary.setText("総合スコア: - (中断)")
+        self._finalize_benchmark_run()
+
+    def _on_benchmark_failed(self, message):
+        self.compare_label.setText("比較: 実行エラー")
+        self.summary.setText("総合スコア: - (失敗)")
+        QMessageBox.warning(self, "ベンチマークエラー", f"実行中にエラーが発生しました。\n{message}")
+        self._finalize_benchmark_run()
+
+    def _on_benchmark_completed(self, payload):
+        total = int(payload.get("total", 0))
+        total_grade = str(payload.get("total_grade", "D"))
+        repeat = int(payload.get("repeat", 0))
+        warmup = int(payload.get("warmup", 0))
+        mode = str(payload.get("mode", ""))
+        rows = payload.get("rows", [])
+        if not isinstance(rows, list):
+            rows = []
         self.summary.setText(f"総合スコア: {total} ({total_grade}) / repeat={repeat}, warmup={warmup}")
         self.last_total_score = total
-        self.last_mode = self.mode_combo.currentText()
+        self.last_mode = mode
 
         history = self._load_benchmark_history()
         same_mode = [h for h in history if str(h.get("mode", "")) == self.last_mode]
@@ -3137,21 +3295,13 @@ class BenchmarkDialog(QDialog):
             "mode": self.last_mode,
             "total": total,
             "grade": total_grade,
-            "rows": csv_rows,
+            "rows": rows,
         })
         self._save_benchmark_history(history)
-        report = [
-            f"VERX Benchmark [{self.mode_combo.currentText()}]",
-            f"CPU: {platform.processor() or 'Unknown CPU'}",
-            f"Logical cores: {os.cpu_count() or 1}",
-            f"OS: {platform.system()} {platform.release()}",
-            f"Total: {total} ({total_grade})",
-        ] + rows_for_report
-        self.last_report = "\n".join(report)
-        self.last_rows = csv_rows
-        self.copy_btn.setEnabled(True)
-        self.export_btn.setEnabled(True)
-        self.run_btn.setEnabled(True)
+
+        self.last_rows = rows
+        self.last_report = str(payload.get("report", ""))
+        self._finalize_benchmark_run()
 
 # ============================================================
 # 設定ダイアログ
@@ -3213,6 +3363,23 @@ class SettingsDialog(QDialog):
         self.show_status_bar_checkbox = QCheckBox(i18n_text(self.language, "label_show_status", "ステータスバーを表示する"))
         self.show_status_bar_checkbox.setChecked(self.settings.get('show_status_bar', True))
         general_layout.addRow("", self.show_status_bar_checkbox)
+
+        self.startup_splash_style_combo = QComboBox()
+        self.startup_splash_style_combo.addItem("Studio Nosa", "studio_nosa")
+        self.startup_splash_style_combo.addItem("Classic", "classic")
+        self.startup_splash_style_combo.addItem("Minimal", "minimal")
+        self.startup_splash_style_combo.addItem("Neon", "neon")
+        self.startup_splash_style_combo.addItem("Sunrise", "sunrise")
+        self.startup_splash_style_combo.addItem("Mono", "mono")
+        self.startup_splash_style_combo.addItem("なし", "none")
+        splash_style = normalize_startup_splash_style(self.settings.get("startup_splash_style", "studio_nosa"))
+        splash_index = self.startup_splash_style_combo.findData(splash_style)
+        if splash_index >= 0:
+            self.startup_splash_style_combo.setCurrentIndex(splash_index)
+        general_layout.addRow("起動スプラッシュ:", self.startup_splash_style_combo)
+        splash_note = QLabel("※次回起動時に反映されます。")
+        splash_note.setStyleSheet("color: #a0a0a0; font-size: 9pt;")
+        general_layout.addRow("", splash_note)
 
         # --- Appearance Tab ---
         appearance_layout = QVBoxLayout(appearance_tab)
@@ -3413,6 +3580,10 @@ class SettingsDialog(QDialog):
         self.duplicate_tab_tools_checkbox = QCheckBox("タブ複製機能を有効化")
         self.duplicate_tab_tools_checkbox.setChecked(tool_flags.get('duplicate_tab_tools', True))
         tools_layout.addWidget(self.duplicate_tab_tools_checkbox)
+
+        self.stock_tools_checkbox = QCheckBox("株価表示ツールを有効化")
+        self.stock_tools_checkbox.setChecked(tool_flags.get('stock_tools', True))
+        tools_layout.addWidget(self.stock_tools_checkbox)
         tools_layout.addStretch()
 
         # --- About Tab ---
@@ -3465,6 +3636,7 @@ class SettingsDialog(QDialog):
             'search_engine': self.search_engine_combo.currentText(),
             'restore_session': self.restore_session_checkbox.isChecked(),
             'show_status_bar': self.show_status_bar_checkbox.isChecked(),
+            'startup_splash_style': self.startup_splash_style_combo.currentData() or "studio_nosa",
             'do_not_track': self.do_not_track_checkbox.isChecked(),
             'javascript_enabled': self.javascript_enabled_checkbox.isChecked(),
             'tool_feature_flags': {
@@ -3489,6 +3661,7 @@ class SettingsDialog(QDialog):
                 'home_customize_tools': self.home_customize_tools_checkbox.isChecked(),
                 'download_sort_tools': self.download_sort_tools_checkbox.isChecked(),
                 'duplicate_tab_tools': self.duplicate_tab_tools_checkbox.isChecked(),
+                'stock_tools': self.stock_tools_checkbox.isChecked(),
             },
         }
 
@@ -3642,6 +3815,8 @@ class OnboardingWizardDialog(QDialog):
         self.command_palette_tools_checkbox.setChecked(tool_flags.get('command_palette_tools', True))
         self.reading_list_tools_checkbox = QCheckBox("リーディングリスト機能を有効化")
         self.reading_list_tools_checkbox.setChecked(tool_flags.get('reading_list_tools', True))
+        self.stock_tools_checkbox = QCheckBox("株価表示ツールを有効化")
+        self.stock_tools_checkbox.setChecked(tool_flags.get('stock_tools', True))
         tools_layout.addWidget(self.tools_hub_checkbox)
         tools_layout.addWidget(self.workspace_tools_checkbox)
         tools_layout.addWidget(self.url_commands_checkbox)
@@ -3651,6 +3826,7 @@ class OnboardingWizardDialog(QDialog):
         tools_layout.addWidget(self.reading_insight_tools_checkbox)
         tools_layout.addWidget(self.command_palette_tools_checkbox)
         tools_layout.addWidget(self.reading_list_tools_checkbox)
+        tools_layout.addWidget(self.stock_tools_checkbox)
         v.addWidget(tools_group)
         v.addStretch()
 
@@ -3716,6 +3892,7 @@ class OnboardingWizardDialog(QDialog):
         tool_flags['reading_insight_tools'] = self.reading_insight_tools_checkbox.isChecked()
         tool_flags['command_palette_tools'] = self.command_palette_tools_checkbox.isChecked()
         tool_flags['reading_list_tools'] = self.reading_list_tools_checkbox.isChecked()
+        tool_flags['stock_tools'] = self.stock_tools_checkbox.isChecked()
         out['tool_feature_flags'] = tool_flags
         return out
 
@@ -4067,8 +4244,10 @@ class SidePanel(QWidget):
 # メインウィンドウ
 # ============================================================
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, startup_progress_callback=None):
         super().__init__()
+        self._startup_progress_callback = startup_progress_callback
+        self._report_startup_progress(3, "起動準備中...")
 
         # --- データ初期化 ---
         self.bookmarks = []
@@ -4085,6 +4264,7 @@ class MainWindow(QMainWindow):
         self.search_engine = "Google"
         self.restore_session_on_start = True
         self.show_status_bar_setting = True
+        self.startup_splash_style = "studio_nosa"
         self.do_not_track = False
         self.javascript_enabled = True
         self.onboarding_completed = False
@@ -4094,6 +4274,7 @@ class MainWindow(QMainWindow):
         self.page_snapshots = []
         self.workspaces = {}
         self.reading_list = []
+        self.stock_favorites = DEFAULT_STOCK_SYMBOLS[:6]
         self.tool_feature_flags = DEFAULT_TOOL_FEATURE_FLAGS.copy()
         self.site_preferences = {}
         self.home_card_visibility = DEFAULT_HOME_CARD_VISIBILITY.copy()
@@ -4116,14 +4297,21 @@ class MainWindow(QMainWindow):
             app.setProperty("verx_lang", self.language)
             app.installEventFilter(self)
 
+        self._report_startup_progress(12, "設定を読み込み中...")
         self.load_settings()
+        self._report_startup_progress(20, "ブックマークを読み込み中...")
         self.load_bookmarks()
+        self._report_startup_progress(26, "履歴を読み込み中...")
         self.load_history()
+        self._report_startup_progress(31, "スナップショットを読み込み中...")
         self.load_snapshots()
+        self._report_startup_progress(35, "ワークスペースを読み込み中...")
         self.load_workspaces()
+        self._report_startup_progress(39, "リーディングリストを読み込み中...")
         self.load_reading_list()
 
         # --- ウィンドウ設定 ---
+        self._report_startup_progress(46, "ウィンドウを初期化中...")
         self.setWindowTitle("VERX")
         self.setWindowIcon(qta.icon('fa5s.globe-americas'))
         self.resize(1280, 800)
@@ -4150,13 +4338,16 @@ class MainWindow(QMainWindow):
         content_layout.setSpacing(0)
 
         # --- メニューバー ---
+        self._report_startup_progress(55, "メニューを構成中...")
         self.setup_main_menu()
 
         # --- ツールバー ---
+        self._report_startup_progress(61, "ツールバーを構成中...")
         self.setup_toolbar()
         self.apply_localization_ui()
 
         # --- タブウィジェット ---
+        self._report_startup_progress(67, "タブを準備中...")
         self.tabs = QTabWidget()
         self.tabs.setTabBar(HorizontalLabelTabBar())
         self.tabs.setTabsClosable(True)
@@ -4183,6 +4374,7 @@ class MainWindow(QMainWindow):
         self.side_panel.hide()
 
         # --- ステータスバー ---
+        self._report_startup_progress(76, "ステータスバーを準備中...")
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
         self._status_show_message_orig = self.status_bar.showMessage
@@ -4204,9 +4396,31 @@ class MainWindow(QMainWindow):
         self.load_indicator = QLabel("")
         self.load_indicator.setStyleSheet(f"color: {self.accent_color}; font-size: 9pt;")
         self.status_bar.addPermanentWidget(self.load_indicator)
+        self.page_load_progress = QProgressBar()
+        self.page_load_progress.setRange(0, 100)
+        self.page_load_progress.setTextVisible(False)
+        self.page_load_progress.setFixedWidth(130)
+        self.page_load_progress.setFixedHeight(10)
+        self.page_load_progress.setStyleSheet(
+            f"""
+            QProgressBar {{
+                border: 1px solid #3a3a3a;
+                border-radius: 5px;
+                background-color: #1b1b1b;
+            }}
+            QProgressBar::chunk {{
+                background-color: {self.accent_color};
+                border-radius: 4px;
+            }}
+            """
+        )
+        self.page_load_progress.hide()
+        self.status_bar.addPermanentWidget(self.page_load_progress)
+        self._browser_load_state = {}
 
         if not self.show_status_bar_setting:
             self.status_bar.hide()
+        self._report_startup_progress(84, "テーマを適用中...")
         self.apply_theme()
         self.apply_localization_ui()
 
@@ -4214,12 +4428,14 @@ class MainWindow(QMainWindow):
         self.dev_tools_view = None
 
         # セッション復元 or 新規タブ
+        self._report_startup_progress(90, "タブを復元中...")
         if self.restore_session_on_start:
             self.restore_session()
         else:
             self.add_new_tab(QUrl(self.new_tab_url), "ホーム")
 
         # ショートカット設定
+        self._report_startup_progress(96, "最終設定を適用中...")
         self.setup_shortcuts()
         self.apply_tool_settings_ui()
         self.session_timer = QTimer(self)
@@ -4228,6 +4444,15 @@ class MainWindow(QMainWindow):
         self.session_timer.start()
         if not self.onboarding_completed:
             QTimer.singleShot(0, self.show_welcome_and_initial_settings)
+        self._report_startup_progress(100, "起動完了")
+
+    def _report_startup_progress(self, value, message):
+        if not callable(self._startup_progress_callback):
+            return
+        try:
+            self._startup_progress_callback(int(value), str(message))
+        except Exception:
+            pass
 
     # ============================================================
     # セットアップ
@@ -4280,6 +4505,8 @@ class MainWindow(QMainWindow):
         make_action("Ctrl+K", self.open_command_palette)
         make_action("Ctrl+Alt+L", self.show_reading_list_dialog)
         make_action("Ctrl+Alt+B", self.open_benchmark_dialog)
+        make_action("Ctrl+Alt+/", self.open_verx_help)
+        make_action("F1", self.open_verx_help)
         make_action("Ctrl+Shift+D", self.duplicate_current_tab)
 
     def setup_main_menu(self):
@@ -4445,6 +4672,9 @@ class MainWindow(QMainWindow):
         benchmark_action = QAction(qta.icon('fa5s.tachometer-alt'), "PCベンチマーク (Ctrl+Alt+B)", self)
         benchmark_action.triggered.connect(self.open_benchmark_dialog)
         tools_menu.addAction(benchmark_action)
+        stock_action = QAction(qta.icon('fa5s.chart-line'), "株価表示ツール", self)
+        stock_action.triggered.connect(self.open_stock_quotes_tool)
+        tools_menu.addAction(stock_action)
         bulk_open_action = QAction(qta.icon('fa5s.stream'), "バルクURLオープナー", self)
         bulk_open_action.triggered.connect(self.open_bulk_url_dialog)
         tools_menu.addAction(bulk_open_action)
@@ -4504,7 +4734,9 @@ class MainWindow(QMainWindow):
         settings_action.triggered.connect(self.open_settings_dialog)
         self.main_menu.addAction(settings_action)
 
-        self.main_menu.addSeparator()
+        help_action = QAction(qta.icon('fa5s.question-circle'), "ヘルプ", self)
+        help_action.triggered.connect(self.open_verx_help)
+        self.main_menu.addAction(help_action)
 
         about_action = QAction(qta.icon('fa5s.info-circle'), "VERXについて", self)
         about_action.triggered.connect(lambda: self.open_settings_dialog(open_to_tab="about"))
@@ -4602,6 +4834,9 @@ class MainWindow(QMainWindow):
                 self.search_engine = settings.get('search_engine', 'Google')
                 self.restore_session_on_start = settings.get('restore_session', True)
                 self.show_status_bar_setting = settings.get('show_status_bar', True)
+                self.startup_splash_style = normalize_startup_splash_style(
+                    settings.get('startup_splash_style', 'studio_nosa')
+                )
                 self.do_not_track = settings.get('do_not_track', False)
                 self.javascript_enabled = settings.get('javascript_enabled', True)
                 self.onboarding_completed = settings.get('onboarding_completed', False)
@@ -4662,6 +4897,9 @@ class MainWindow(QMainWindow):
                             u = str(item.get('url', '')).strip()
                             if n and u:
                                 self.home_pinned_links.append({'name': n, 'url': u})
+                self.stock_favorites = self._sanitize_stock_favorites(
+                    settings.get('stock_favorites', DEFAULT_STOCK_SYMBOLS[:6])
+                )
         except (FileNotFoundError, json.JSONDecodeError) as e:
             print(f"Settings load failed: {e}, using defaults")
             self.adblock_enabled = True
@@ -4670,7 +4908,9 @@ class MainWindow(QMainWindow):
             self.site_preferences = {}
             self.home_card_visibility = DEFAULT_HOME_CARD_VISIBILITY.copy()
             self.home_pinned_links = []
+            self.stock_favorites = DEFAULT_STOCK_SYMBOLS[:6]
             self.download_auto_sort_enabled = False
+            self.startup_splash_style = "studio_nosa"
 
         self.ad_blocker.set_enabled(self.adblock_enabled)
         self.ad_blocker.set_blocklists(self.adblock_lists)
@@ -4689,6 +4929,7 @@ class MainWindow(QMainWindow):
             'search_engine': self.search_engine,
             'restore_session': self.restore_session_on_start,
             'show_status_bar': self.show_status_bar_setting,
+            'startup_splash_style': self.startup_splash_style,
             'do_not_track': self.do_not_track,
             'javascript_enabled': self.javascript_enabled,
             'onboarding_completed': self.onboarding_completed,
@@ -4696,6 +4937,7 @@ class MainWindow(QMainWindow):
             'site_preferences': self.site_preferences,
             'home_card_visibility': self.home_card_visibility,
             'home_pinned_links': self.home_pinned_links,
+            'stock_favorites': self.stock_favorites,
             'download_auto_sort_enabled': self.download_auto_sort_enabled,
             'download_auto_sort_rules': self.download_auto_sort_rules,
         }
@@ -4847,10 +5089,26 @@ class MainWindow(QMainWindow):
             print(f"Failed to save session state: {e}")
         self._session_dirty = bool(dirty)
 
+    def _normalize_session_restore_url(self, raw_url):
+        text = str(raw_url or "").strip()
+        if not text:
+            return None, ""
+        qurl = QUrl.fromUserInput(text)
+        if not qurl.isValid() or not qurl.toString().strip():
+            return None, ""
+        key_url = QUrl(qurl)
+        key_url.setFragment("")
+        key_url.setUserName("")
+        key_url.setPassword("")
+        key = key_url.toString().strip().lower()
+        return qurl, key
+
     def restore_session(self):
         restored = False
         restored_index = 0
         state = None
+        seen_keys = set()
+        restored_count = 0
         if os.path.exists(SESSION_STATE_FILE):
             try:
                 with open(SESSION_STATE_FILE, 'r', encoding='utf-8') as f:
@@ -4865,9 +5123,15 @@ class MainWindow(QMainWindow):
                     if isinstance(item, dict):
                         url = str(item.get("url", "")).strip()
                         title = str(item.get("title", "")).strip() or "新しいタブ"
-                        if url:
-                            self.add_new_tab(QUrl(url), title)
-                            restored = True
+                        qurl, key = self._normalize_session_restore_url(url)
+                        if not qurl or not key or key in seen_keys:
+                            continue
+                        seen_keys.add(key)
+                        self.add_new_tab(qurl, title)
+                        restored = True
+                        restored_count += 1
+                        if restored_count >= MAX_SESSION_RESTORE_TABS:
+                            break
                 if restored:
                     restored_index = int(state.get("current_index", 0) or 0)
                     if state.get("dirty", False):
@@ -4878,15 +5142,26 @@ class MainWindow(QMainWindow):
                     urls = json.load(f)
                 if urls and isinstance(urls, list):
                     for url in urls:
-                        if isinstance(url, str) and url.strip():
-                            self.add_new_tab(QUrl(url))
-                            restored = True
+                        qurl, key = self._normalize_session_restore_url(url)
+                        if not qurl or not key or key in seen_keys:
+                            continue
+                        seen_keys.add(key)
+                        self.add_new_tab(qurl)
+                        restored = True
+                        restored_count += 1
+                        if restored_count >= MAX_SESSION_RESTORE_TABS:
+                            break
             except Exception as e:
                 print(f"セッション復元失敗: {e}")
         if restored:
             if self.tabs.count() > 0:
                 self.tabs.setCurrentIndex(min(max(restored_index, 0), self.tabs.count() - 1))
             self.save_session(dirty=True)
+            if restored_count >= MAX_SESSION_RESTORE_TABS:
+                self.status_bar.showMessage(
+                    f"セッション復元は上限 {MAX_SESSION_RESTORE_TABS} タブまでに制限しました",
+                    3200
+                )
             if self._crash_recovered:
                 QMessageBox.information(self, "セッション復元", "前回の終了が異常だったため、タブを復元しました。")
             return
@@ -4920,6 +5195,7 @@ class MainWindow(QMainWindow):
             'search_engine': self.search_engine,
             'restore_session': self.restore_session_on_start,
             'show_status_bar': self.show_status_bar_setting,
+            'startup_splash_style': self.startup_splash_style,
             'do_not_track': self.do_not_track,
             'javascript_enabled': self.javascript_enabled,
             'tool_feature_flags': self.tool_feature_flags,
@@ -4949,6 +5225,9 @@ class MainWindow(QMainWindow):
             self.search_engine = new_settings['search_engine']
             self.restore_session_on_start = new_settings['restore_session']
             self.show_status_bar_setting = new_settings['show_status_bar']
+            self.startup_splash_style = normalize_startup_splash_style(
+                new_settings.get('startup_splash_style', self.startup_splash_style)
+            )
             self.do_not_track = new_settings['do_not_track']
             self.javascript_enabled = new_settings['javascript_enabled']
             self.tool_feature_flags = new_settings.get('tool_feature_flags', DEFAULT_TOOL_FEATURE_FLAGS.copy())
@@ -5280,11 +5559,13 @@ class MainWindow(QMainWindow):
     def build_command_palette_items(self):
         items = [
             {"label": "開く: VerXホーム", "search": "home dashboard verx", "kind": "action", "action": "open_home"},
+            {"label": "開く: ヘルプ", "search": "help manual guide docs", "kind": "action", "action": "open_help"},
             {"label": "開く: 設定", "search": "settings", "kind": "action", "action": "open_settings"},
             {"label": "開く: 履歴", "search": "history", "kind": "action", "action": "open_history"},
             {"label": "開く: ワークスペース管理", "search": "workspace", "kind": "action", "action": "open_workspaces"},
             {"label": "開く: リーディングリスト", "search": "reading list", "kind": "action", "action": "open_reading_list"},
             {"label": "開く: PCベンチマーク", "search": "benchmark pc speed", "kind": "action", "action": "open_benchmark"},
+            {"label": "開く: 株価表示ツール", "search": "stock quote market finance", "kind": "action", "action": "open_stock_tool"},
             {"label": "開く: バルクURLオープナー", "search": "bulk url open batch", "kind": "action", "action": "bulk_url_open"},
             {"label": "開く: タブ健全性レポート", "search": "tab health security duplicate", "kind": "action", "action": "tab_health_report"},
             {"label": "実行: 読了時間インサイト", "search": "reading time estimate", "kind": "action", "action": "read_time_insight"},
@@ -5354,6 +5635,8 @@ class MainWindow(QMainWindow):
         action = payload.get("action")
         if action == "open_home":
             self.open_verx_home()
+        elif action == "open_help":
+            self.open_verx_help()
         elif action == "open_settings":
             self.open_settings_dialog()
         elif action == "open_history":
@@ -5370,6 +5653,8 @@ class MainWindow(QMainWindow):
             self.show_url_command_help()
         elif action == "open_benchmark":
             self.open_benchmark_dialog()
+        elif action == "open_stock_tool":
+            self.open_stock_quotes_tool()
         elif action == "bulk_url_open":
             self.open_bulk_url_dialog()
         elif action == "tab_health_report":
@@ -5570,16 +5855,32 @@ class MainWindow(QMainWindow):
         if not dialog.exec():
             return
         opened = 0
+        skipped_invalid = 0
+        skipped_duplicate = 0
+        seen = set()
+        max_open = 80
         for line in editor.toPlainText().splitlines():
             raw = line.strip()
             if not raw or raw.startswith("#"):
                 continue
             qurl = QUrl.fromUserInput(raw)
             if not qurl.isValid() or not qurl.toString().strip():
+                skipped_invalid += 1
+                continue
+            key = qurl.toString().strip().lower()
+            if key in seen:
+                skipped_duplicate += 1
+                continue
+            seen.add(key)
+            if opened >= max_open:
+                skipped_invalid += 1
                 continue
             self.add_new_tab(qurl, "Bulk")
             opened += 1
-        self.status_bar.showMessage(f"バルクオープン: {opened} 件", 2600)
+        self.status_bar.showMessage(
+            f"バルクオープン: {opened} 件 / 重複スキップ {skipped_duplicate} / 不正・上限スキップ {skipped_invalid}",
+            3600
+        )
 
     def show_tab_health_report(self):
         if not self.require_tool_feature('tab_health_tools', "タブ健全性レポート"):
@@ -5587,6 +5888,7 @@ class MainWindow(QMainWindow):
         rows = []
         domain_counter = Counter()
         url_seen = {}
+        duplicate_indices = []
         for i in range(self.tabs.count()):
             browser = self.tabs.widget(i)
             if not browser:
@@ -5600,6 +5902,7 @@ class MainWindow(QMainWindow):
             key = url.lower()
             if key in url_seen:
                 dup = f"重複(#{url_seen[key] + 1})"
+                duplicate_indices.append(i)
             else:
                 url_seen[key] = i
             security = "HTTPS" if browser.url().scheme() == "https" else "HTTP"
@@ -5638,6 +5941,19 @@ class MainWindow(QMainWindow):
         copy_btn.setObjectName("secondary_btn")
         copy_btn.clicked.connect(lambda: QApplication.clipboard().setText("\n".join(summary)))
         layout.addWidget(copy_btn)
+        fix_btn = QPushButton("重複タブを自動整理")
+        fix_btn.setObjectName("secondary_btn")
+        fix_btn.setEnabled(bool(duplicate_indices))
+        def _fix_duplicates():
+            if not duplicate_indices:
+                return
+            for idx in sorted(set(duplicate_indices), reverse=True):
+                if 0 <= idx < self.tabs.count():
+                    self.close_current_tab(idx)
+            self.status_bar.showMessage(f"重複タブを{len(set(duplicate_indices))}件整理しました", 2600)
+            dialog.accept()
+        fix_btn.clicked.connect(_fix_duplicates)
+        layout.addWidget(fix_btn)
         dialog.exec()
 
     def analyze_current_page_read_time(self):
@@ -5682,6 +5998,229 @@ class MainWindow(QMainWindow):
         if not self.require_tool_feature('benchmark_tools', "ベンチマーク機能"):
             return
         dialog = BenchmarkDialog(self)
+        dialog.exec()
+
+    def _sanitize_stock_favorites(self, favorites):
+        if not isinstance(favorites, list):
+            return DEFAULT_STOCK_SYMBOLS[:6]
+        normalized = []
+        seen = set()
+        for raw in favorites:
+            symbol = self._normalize_stock_symbol(raw)
+            if not symbol:
+                continue
+            key = symbol.upper()
+            if key in seen:
+                continue
+            seen.add(key)
+            normalized.append(symbol)
+            if len(normalized) >= 30:
+                break
+        return normalized
+
+    def _normalize_stock_symbol(self, symbol):
+        s = str(symbol or "").strip().upper().replace(" ", "")
+        s = s.replace("。", ".")
+        if not s:
+            return ""
+        if not re.fullmatch(r"[A-Z0-9\.\-_=]{1,20}", s):
+            return ""
+        return s
+
+    def _fetch_stock_quotes(self, symbols):
+        clean = []
+        seen = set()
+        for raw in symbols or []:
+            s = self._normalize_stock_symbol(raw)
+            if not s:
+                continue
+            if s in seen:
+                continue
+            seen.add(s)
+            clean.append(s)
+        if not clean:
+            return {}
+        query = ",".join(clean[:30])
+        url = f"https://query1.finance.yahoo.com/v7/finance/quote?symbols={quote(query)}"
+        req = Request(url, headers={"User-Agent": "VerX/1.0"})
+        try:
+            with urlopen(req, timeout=8) as resp:
+                payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        except Exception:
+            return {}
+        results = payload.get("quoteResponse", {}).get("result", [])
+        out = {}
+        if not isinstance(results, list):
+            return out
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            symbol = self._normalize_stock_symbol(item.get("symbol", ""))
+            if not symbol:
+                continue
+            out[symbol] = item
+        return out
+
+    def open_stock_quotes_tool(self, prefill_symbol=""):
+        if not self.require_tool_feature('stock_tools', "株価表示ツール"):
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("株価表示ツール")
+        dialog.resize(860, 540)
+        layout = QVBoxLayout(dialog)
+
+        info = QLabel("銘柄コードを入力して検索。例: AAPL, NVDA, TSLA, 7203.T")
+        info.setStyleSheet("color:#a0a0a0;")
+        layout.addWidget(info)
+
+        top = QHBoxLayout()
+        input_edit = QLineEdit()
+        input_edit.setPlaceholderText("銘柄コード (複数はカンマ区切り) 例: AAPL,MSFT,7203.T")
+        if prefill_symbol:
+            input_edit.setText(str(prefill_symbol).strip())
+        top.addWidget(input_edit, 1)
+        search_btn = QPushButton("検索")
+        refresh_btn = QPushButton("お気に入り更新")
+        add_fav_btn = QPushButton("お気に入り追加")
+        del_fav_btn = QPushButton("お気に入り削除")
+        top.addWidget(search_btn)
+        top.addWidget(refresh_btn)
+        top.addWidget(add_fav_btn)
+        top.addWidget(del_fav_btn)
+        layout.addLayout(top)
+
+        body = QHBoxLayout()
+        favorites_list = QListWidget()
+        favorites_list.setMaximumWidth(210)
+        body.addWidget(favorites_list)
+
+        table = QTableWidget()
+        table.setColumnCount(6)
+        table.setHorizontalHeaderLabels(["コード", "銘柄名", "現在値", "前日比", "市場", "時刻"])
+        table.verticalHeader().setVisible(False)
+        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        body.addWidget(table, 1)
+        layout.addLayout(body, 1)
+
+        status = QLabel("")
+        status.setStyleSheet("color:#a0a0a0;")
+        layout.addWidget(status)
+
+        close_btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        close_btns.rejected.connect(dialog.reject)
+        close_btns.accepted.connect(dialog.accept)
+        layout.addWidget(close_btns)
+
+        def parse_symbols(text):
+            return [self._normalize_stock_symbol(token) for token in re.split(r"[,\s]+", str(text or "").strip()) if self._normalize_stock_symbol(token)]
+
+        def refresh_favorites_widget():
+            favorites_list.clear()
+            for symbol in self.stock_favorites:
+                favorites_list.addItem(symbol)
+
+        def render_quotes(symbols):
+            if not symbols:
+                table.setRowCount(0)
+                status.setText("表示する銘柄がありません。")
+                return
+            quotes = self._fetch_stock_quotes(symbols)
+            table.setRowCount(0)
+            for symbol in symbols:
+                quote_item = quotes.get(symbol, {})
+                row = table.rowCount()
+                table.insertRow(row)
+                name = str(
+                    quote_item.get("shortName")
+                    or quote_item.get("longName")
+                    or quote_item.get("displayName")
+                    or "-"
+                )
+                price = quote_item.get("regularMarketPrice")
+                change = quote_item.get("regularMarketChange")
+                change_pct = quote_item.get("regularMarketChangePercent")
+                market_state = str(quote_item.get("marketState") or quote_item.get("regularMarketState") or "-")
+                market_time = quote_item.get("regularMarketTime")
+                if isinstance(market_time, (int, float)) and market_time > 0:
+                    t = datetime.fromtimestamp(market_time).strftime("%H:%M:%S")
+                else:
+                    t = "-"
+                if isinstance(price, (int, float)):
+                    price_text = f"{price:,.2f}"
+                else:
+                    price_text = "-"
+                if isinstance(change, (int, float)) and isinstance(change_pct, (int, float)):
+                    sign = "+" if change > 0 else ""
+                    change_text = f"{sign}{change:,.2f} ({sign}{change_pct:.2f}%)"
+                else:
+                    change_text = "-"
+                table.setItem(row, 0, QTableWidgetItem(symbol))
+                table.setItem(row, 1, QTableWidgetItem(name))
+                table.setItem(row, 2, QTableWidgetItem(price_text))
+                table.setItem(row, 3, QTableWidgetItem(change_text))
+                table.setItem(row, 4, QTableWidgetItem(market_state))
+                table.setItem(row, 5, QTableWidgetItem(t))
+            ok_count = sum(1 for s in symbols if s in quotes)
+            status.setText(f"{ok_count}/{len(symbols)} 件の株価を表示しました。")
+
+        def do_search():
+            symbols = parse_symbols(input_edit.text())
+            if not symbols:
+                status.setText("銘柄コードを入力してください。")
+                return
+            render_quotes(symbols)
+
+        def do_refresh_favorites():
+            render_quotes(self.stock_favorites[:12])
+
+        def do_add_favorite():
+            symbols = parse_symbols(input_edit.text())
+            if not symbols:
+                status.setText("追加する銘柄コードを入力してください。")
+                return
+            changed = False
+            current = self._sanitize_stock_favorites(self.stock_favorites)
+            for s in symbols:
+                if s not in current:
+                    current.append(s)
+                    changed = True
+            self.stock_favorites = self._sanitize_stock_favorites(current)
+            if changed:
+                self.save_settings()
+            refresh_favorites_widget()
+            status.setText("お気に入りを更新しました。")
+
+        def do_remove_favorite():
+            item = favorites_list.currentItem()
+            if not item:
+                status.setText("削除するお気に入りを選択してください。")
+                return
+            symbol = self._normalize_stock_symbol(item.text())
+            self.stock_favorites = [s for s in self.stock_favorites if s != symbol]
+            self.stock_favorites = self._sanitize_stock_favorites(self.stock_favorites)
+            self.save_settings()
+            refresh_favorites_widget()
+            status.setText(f"{symbol} をお気に入りから削除しました。")
+
+        search_btn.clicked.connect(do_search)
+        refresh_btn.clicked.connect(do_refresh_favorites)
+        add_fav_btn.clicked.connect(do_add_favorite)
+        del_fav_btn.clicked.connect(do_remove_favorite)
+        input_edit.returnPressed.connect(do_search)
+        favorites_list.itemDoubleClicked.connect(lambda item: render_quotes([self._normalize_stock_symbol(item.text())]))
+
+        refresh_favorites_widget()
+        if prefill_symbol:
+            do_search()
+        else:
+            do_refresh_favorites()
         dialog.exec()
 
     def configure_download_auto_sort(self):
@@ -5750,13 +6289,26 @@ class MainWindow(QMainWindow):
         self.bookmarks = [b for b in self.bookmarks if b.get('url') != url_to_delete]
         self.save_bookmarks()
 
+    def _history_url_key(self, raw_url):
+        qurl = QUrl.fromUserInput(str(raw_url or "").strip())
+        if not qurl.isValid() or not qurl.toString().strip():
+            return ""
+        key_url = QUrl(qurl)
+        key_url.setFragment("")
+        key_url.setUserName("")
+        key_url.setPassword("")
+        return key_url.toString().strip().lower()
+
     def add_history_entry(self, page_data):
         url = page_data["url"]
         title = page_data["title"]
         if not title or url == "about:blank":
             return
-        recent_urls = [h['url'] for h in self.history[-10:]] if self.history else []
-        if url in recent_urls:
+        key = self._history_url_key(url)
+        if not key:
+            return
+        recent_keys = [self._history_url_key(h.get('url', "")) for h in self.history[-20:]] if self.history else []
+        if key in recent_keys:
             return
         timestamp = datetime.now().isoformat()
         self.history.append({"title": title, "url": url, "timestamp": timestamp})
@@ -5906,8 +6458,9 @@ class MainWindow(QMainWindow):
             "recent_history": "最近の履歴",
             "workspaces": "ワークスペース",
             "search_results": "検索結果",
+            "market_watch": "Market Watch",
         }
-        for key in ("kpis", "quick_actions", "recent_bookmarks", "recent_history", "workspaces", "search_results"):
+        for key in ("kpis", "quick_actions", "recent_bookmarks", "recent_history", "workspaces", "search_results", "market_watch"):
             cb = QCheckBox(labels.get(key, key))
             cb.setChecked(bool(self.home_card_visibility.get(key, True)))
             checks[key] = cb
@@ -6007,6 +6560,7 @@ class MainWindow(QMainWindow):
             'search_engine': self.search_engine,
             'restore_session': self.restore_session_on_start,
             'show_status_bar': self.show_status_bar_setting,
+            'startup_splash_style': self.startup_splash_style,
             'do_not_track': self.do_not_track,
             'javascript_enabled': self.javascript_enabled,
             'tool_feature_flags': self.tool_feature_flags,
@@ -6027,6 +6581,9 @@ class MainWindow(QMainWindow):
             self.search_engine = new_settings['search_engine']
             self.restore_session_on_start = new_settings['restore_session']
             self.show_status_bar_setting = new_settings['show_status_bar']
+            self.startup_splash_style = normalize_startup_splash_style(
+                new_settings.get('startup_splash_style', self.startup_splash_style)
+            )
             self.do_not_track = new_settings['do_not_track']
             self.javascript_enabled = new_settings['javascript_enabled']
             self.tool_feature_flags = new_settings.get('tool_feature_flags', DEFAULT_TOOL_FEATURE_FLAGS.copy())
@@ -6075,6 +6632,29 @@ class MainWindow(QMainWindow):
             f"<li class='item' data-search='{safe(name)}'>{safe(name)} ({len(urls)} tabs)</li>"
             for name, urls in sorted(self.workspaces.items(), key=lambda x: x[0].lower())[:12]
         ) or "<li>-</li>"
+        market_symbols = self.stock_favorites[:8]
+        market_quotes = self._fetch_stock_quotes(market_symbols) if market_symbols else {}
+        market_watch_html = ""
+        for symbol in market_symbols:
+            q = market_quotes.get(symbol, {})
+            price = q.get("regularMarketPrice")
+            ch = q.get("regularMarketChange")
+            pct = q.get("regularMarketChangePercent")
+            if isinstance(price, (int, float)):
+                price_text = f"{price:,.2f}"
+            else:
+                price_text = "-"
+            if isinstance(ch, (int, float)) and isinstance(pct, (int, float)):
+                sign = "+" if ch > 0 else ""
+                ch_text = f"{sign}{ch:,.2f} ({sign}{pct:.2f}%)"
+            else:
+                ch_text = "-"
+            market_watch_html += (
+                f"<li class='item' data-search='{safe(symbol + ' stock quote market')}'><a href='https://finance.yahoo.com/quote/{safe(quote(symbol))}'>"
+                f"{safe(symbol)}</a> {safe(price_text)} <span style='color:{sub};'>{safe(ch_text)}</span></li>"
+            )
+        if not market_watch_html:
+            market_watch_html = "<li>-</li>"
 
         default_quick_links = [
             ("Google", "https://www.google.com"),
@@ -6155,6 +6735,7 @@ class MainWindow(QMainWindow):
             {"<div class='card'><h3>Recent History</h3><ul>" + recent_history_html + "</ul></div>" if self.home_card_visibility.get("recent_history", True) else ""}
             {"<div class='card'><h3>Workspaces</h3><ul>" + workspace_html + "</ul></div>" if self.home_card_visibility.get("workspaces", True) else ""}
             {"<div class='card'><h3>Search Results</h3><ul id='homeSearchResults'><li>No matching results</li></ul></div>" if self.home_card_visibility.get("search_results", True) else ""}
+            {"<div class='card'><h3>Market Watch</h3><ul>" + market_watch_html + "</ul></div>" if self.home_card_visibility.get("market_watch", True) else ""}
           </div>
           <script>
             (function() {{
@@ -6222,10 +6803,169 @@ class MainWindow(QMainWindow):
         self._connect_browser_signals(browser, track_history=False)
         self.save_session(dirty=True)
 
+    def open_verx_help(self):
+        features = [
+            ("タブ操作", "新規タブ / 閉じる / ピン留め / 並べ替え", "Ctrl+T で新規、Ctrl+W で閉じる、Ctrl+Shift+D で複製"),
+            ("ナビゲーション", "戻る / 進む / 再読み込み", "Alt+Left / Alt+Right / F5"),
+            ("検索とURL", "URL入力、検索、URLコマンド", "URLバーに入力して Enter。`:help` や `:benchmark` などのコマンドも利用可"),
+            ("ページツール", "スクリーンショット / ソース表示 / 翻訳 / Markdownリンク", "ツールメニューかショートカットで実行"),
+            ("読書支援", "リーダーモード / リーディングリスト / 読了時間インサイト", "気になったページを後で読む運用に最適"),
+            ("タブ一括管理", "全タブ再読み込み / 全ミュート / 重複整理 / タブルーレット", "大量タブ時の管理を高速化"),
+            ("ワークスペース", "タブ構成を名前付き保存・復元", "Ctrl+Alt+S で保存、Ctrl+Alt+W で管理"),
+            ("履歴とブックマーク", "検索・再訪・整理", "Ctrl+H で履歴、Ctrl+D でブックマーク"),
+            ("ダウンロード", "ダウンロードパネルと自動仕分け", "Ctrl+J でパネル表示、設定で仕分けルール編集"),
+            ("開発者向け", "開発者ツール / ベンチマーク / 株価ツール", "F12 でDevTools、Ctrl+Alt+B でベンチマーク"),
+        ]
+        commands = [
+            ":help", ":guide", ":benchmark", ":stock AAPL", ":bulkopen", ":tabhealth", ":readtime",
+            ":home", ":home-customize", ":workspace", ":site-save", ":site-clear", ":site-notify on|off"
+        ]
+        search_prefixes = [
+            ("g <query>", "Googleで検索"),
+            ("ddg <query>", "DuckDuckGoで検索"),
+            ("b <query>", "Bingで検索"),
+            ("y <query>", "Yahooで検索"),
+            ("yt <query>", "YouTube検索"),
+            ("gh <query>", "GitHub検索"),
+            ("wiki <query>", "Wikipedia検索"),
+        ]
+        shortcuts = [
+            ("Ctrl+T", "新規タブ"),
+            ("Ctrl+W", "タブを閉じる"),
+            ("Ctrl+Shift+T", "閉じたタブを復元"),
+            ("Ctrl+L", "URLバーへフォーカス"),
+            ("Ctrl+F", "ページ内検索"),
+            ("Ctrl+Shift+Y", "Tools Hub"),
+            ("Ctrl+Alt+H", "VerX Home"),
+            ("Ctrl+Alt+L", "リーディングリスト"),
+            ("Ctrl+Alt+B", "ベンチマーク"),
+            ("Ctrl+Alt+/", "ヘルプ"),
+            ("F12", "開発者ツール"),
+        ]
+
+        def safe(s):
+            return html.escape(str(s or ""))
+
+        feature_rows = "".join(
+            f"<tr><td>{safe(name)}</td><td>{safe(summary)}</td><td>{safe(howto)}</td></tr>"
+            for name, summary, howto in features
+        )
+        command_tags = "".join(f"<span class='tag'>{safe(c)}</span>" for c in commands)
+        prefix_rows = "".join(
+            f"<tr><td>{safe(prefix)}</td><td>{safe(desc)}</td></tr>"
+            for prefix, desc in search_prefixes
+        )
+        shortcut_rows = "".join(
+            f"<tr><td>{safe(key)}</td><td>{safe(desc)}</td></tr>"
+            for key, desc in shortcuts
+        )
+
+        bg = "#121214" if self.theme == "dark" else "#f5f5f7"
+        card = "#1f1f22" if self.theme == "dark" else "#ffffff"
+        text = "#f0f0f0" if self.theme == "dark" else "#1c1c1e"
+        sub = "#a0a0a0" if self.theme == "dark" else "#6e6e73"
+        border = "#303036" if self.theme == "dark" else "#d1d1d6"
+
+        help_html = f"""
+        <!doctype html>
+        <html>
+        <head>
+          <meta charset="utf-8" />
+          <title>VerX Help</title>
+          <style>
+            body {{ background:{bg}; color:{text}; font-family:Segoe UI, sans-serif; margin:0; padding:24px; }}
+            h1 {{ margin:0 0 6px 0; font-size:34px; }}
+            p.sub {{ margin:0 0 16px 0; color:{sub}; }}
+            .grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:14px; }}
+            .card {{ background:{card}; border:1px solid {border}; border-radius:12px; padding:14px; }}
+            .searchbar {{ margin:10px 0 14px 0; }}
+            .searchbar input {{ width:100%; border:1px solid {border}; background:{card}; color:{text}; border-radius:10px; padding:10px 12px; box-sizing:border-box; }}
+            table {{ width:100%; border-collapse:collapse; font-size:13px; }}
+            th, td {{ border-bottom:1px solid {border}; padding:8px 6px; text-align:left; vertical-align:top; }}
+            th {{ color:{sub}; font-weight:600; }}
+            .tags {{ display:flex; flex-wrap:wrap; gap:8px; }}
+            .tag {{ border:1px solid {border}; border-radius:999px; padding:5px 10px; font-size:12px; color:{text}; }}
+            a {{ color:{self.accent_color}; text-decoration:none; }}
+            a:hover {{ text-decoration:underline; }}
+            .tip {{ font-size:12px; color:{sub}; margin-top:8px; }}
+          </style>
+        </head>
+        <body>
+          <h1>VerX Help</h1>
+          <p class="sub">機能が多い方向けのクイックリファレンス。設定と「VerXについて」の間のメニューからいつでも開けます。</p>
+          <div class="searchbar">
+            <input id="helpSearch" type="text" placeholder="機能名・使い方・ショートカット・コマンドで絞り込み" />
+          </div>
+          <div class="grid">
+            <div class="card">
+              <h3>機能一覧と使い方</h3>
+              <table>
+                <thead><tr><th>カテゴリ</th><th>内容</th><th>使い方</th></tr></thead>
+                <tbody>{feature_rows}</tbody>
+              </table>
+            </div>
+            <div class="card">
+              <h3>URLコマンド</h3>
+              <div class="tags">{command_tags}</div>
+              <p class="tip">URLバーでコマンドを入力して Enter。例: <b>:stock NVDA</b></p>
+            </div>
+            <div class="card">
+              <h3>主要ショートカット</h3>
+              <table>
+                <thead><tr><th>キー</th><th>機能</th></tr></thead>
+                <tbody>{shortcut_rows}</tbody>
+              </table>
+            </div>
+            <div class="card">
+              <h3>URLバー検索プレフィックス</h3>
+              <table>
+                <thead><tr><th>入力</th><th>動作</th></tr></thead>
+                <tbody>{prefix_rows}</tbody>
+              </table>
+              <p class="tip">例: <b>yt lo-fi beats</b> / <b>gh pyside6</b></p>
+            </div>
+          </div>
+          <script>
+            (function() {{
+              const input = document.getElementById('helpSearch');
+              if (!input) return;
+              const rows = Array.from(document.querySelectorAll('table tbody tr'));
+              const tags = Array.from(document.querySelectorAll('.tag'));
+              const lower = (s) => String(s || '').toLowerCase();
+              const rowText = rows.map(r => lower(r.textContent));
+              const tagText = tags.map(t => lower(t.textContent));
+              function filter() {{
+                const q = lower(input.value).trim();
+                rows.forEach((r, i) => {{
+                  r.style.display = (!q || rowText[i].includes(q)) ? '' : 'none';
+                }});
+                tags.forEach((t, i) => {{
+                  t.style.display = (!q || tagText[i].includes(q)) ? '' : 'none';
+                }});
+              }}
+              input.addEventListener('input', filter);
+            }})();
+          </script>
+        </body>
+        </html>
+        """
+        help_html = localize_text_value(help_html, self.language)
+        browser = self._make_browser(is_private=False)
+        browser.setHtml(help_html, QUrl("verx://help"))
+        i = self.tabs.addTab(browser, localize_text_value("ヘルプ", self.language))
+        self.tabs.setCurrentIndex(i)
+        self._connect_browser_signals(browser, track_history=False)
+        self.save_session(dirty=True)
+
     def _is_verx_home_url(self, qurl):
         if not isinstance(qurl, QUrl):
             return False
         return qurl.scheme() == "verx" and qurl.host() == "home"
+
+    def _is_verx_help_url(self, qurl):
+        if not isinstance(qurl, QUrl):
+            return False
+        return qurl.scheme() == "verx" and qurl.host() == "help"
 
     def open_dashboard_tab(self):
         self.open_verx_home()
@@ -6337,12 +7077,14 @@ class MainWindow(QMainWindow):
         help_text = (
             "URLバーコマンド\n\n"
             ":help\n"
+            ":guide\n"
             ":tools / :notes / :downloads / :dashboard / :home / :home-customize / :palette\n"
             ":workspace (管理) / :workspace-save\n"
             ":workspace-open <name>\n"
             ":reading / :read-later\n"
             ":download-sort\n"
             ":benchmark\n"
+            ":stock [symbol]\n"
             ":bulkopen\n"
             ":tabhealth\n"
             ":readtime\n"
@@ -6406,6 +7148,15 @@ class MainWindow(QMainWindow):
         if cmd in ("help", "?"):
             self.show_url_command_help()
             return True
+        if cmd in ("commands", "cmdhelp"):
+            self.show_url_command_help()
+            return True
+        if cmd in ("shortcuts", "keys"):
+            self.show_shortcuts_dialog()
+            return True
+        if cmd in ("guide", "manual", "help-center"):
+            self.open_verx_help()
+            return True
         if cmd == "tools":
             self.open_tools_panel()
             return True
@@ -6441,6 +7192,9 @@ class MainWindow(QMainWindow):
             return True
         if cmd in ("benchmark", "bench"):
             self.open_benchmark_dialog()
+            return True
+        if cmd == "stock":
+            self.open_stock_quotes_tool(arg)
             return True
         if cmd in ("bulkopen", "bulk-open", "openmany"):
             self.open_bulk_url_dialog()
@@ -6896,8 +7650,9 @@ class MainWindow(QMainWindow):
         browser.urlChanged.connect(lambda _url: self.save_session(dirty=True))
         if track_history:
             browser.loadFinishedSignal.connect(self.add_history_entry)
-        browser.loadStarted.connect(lambda: self.load_indicator.setText("⟳ 読み込み中..."))
-        browser.loadFinished.connect(lambda ok: self.load_indicator.setText(""))
+        browser.loadStarted.connect(lambda b=browser: self._on_browser_load_started(b))
+        browser.loadProgress.connect(lambda value, b=browser: self._on_browser_load_progress(value, b))
+        browser.loadFinished.connect(lambda ok, b=browser: self._on_browser_load_finished(ok, b))
         browser.loadFinished.connect(lambda ok: self.save_session(dirty=True))
 
     def add_new_tab(self, qurl=None, label="新しいタブ"):
@@ -6909,6 +7664,9 @@ class MainWindow(QMainWindow):
             qurl = QUrl(self.new_tab_url)
         if self._is_verx_home_url(qurl):
             self.open_verx_home()
+            return
+        if self._is_verx_help_url(qurl):
+            self.open_verx_help()
             return
         if not qurl.isValid() or not qurl.toString().strip():
             qurl = QUrl(self.new_tab_url)
@@ -6936,8 +7694,9 @@ class MainWindow(QMainWindow):
         browser.page().titleChanged.connect(lambda title, b=browser: self.handle_private_title_change(title, b))
         browser.urlChanged.connect(lambda url, b=browser: self.update_url_bar(url, b))
         browser.urlChanged.connect(lambda url, b=browser: self.update_status_url(url, b))
-        browser.loadStarted.connect(lambda: self.load_indicator.setText("⟳ 読み込み中..."))
-        browser.loadFinished.connect(lambda ok: self.load_indicator.setText(""))
+        browser.loadStarted.connect(lambda b=browser: self._on_browser_load_started(b))
+        browser.loadProgress.connect(lambda value, b=browser: self._on_browser_load_progress(value, b))
+        browser.loadFinished.connect(lambda ok, b=browser: self._on_browser_load_finished(ok, b))
         # プライベートタブは履歴に追加しない
 
     def handle_title_change(self, title, browser):
@@ -6975,6 +7734,7 @@ class MainWindow(QMainWindow):
                         if tab_index != i:
                             self.tabs.widget(tab_index).findText("")
                     self.find_text(self.find_widget.find_input.text())
+                self._refresh_load_ui_for_current_tab()
 
     def close_current_tab(self, i):
         if self.tabs.count() < 2:
@@ -6987,10 +7747,72 @@ class MainWindow(QMainWindow):
             # ピン留めセットを更新
             self.pinned_tabs.discard(i)
             self.reader_mode_tabs.discard(widget)
+            self._browser_load_state.pop(id(widget), None)
         self.tabs.removeTab(i)
         if widget:
             widget.deleteLater()
         self.save_session(dirty=True)
+
+    def _on_browser_load_started(self, browser):
+        self._browser_load_state[id(browser)] = {
+            "loading": True,
+            "progress": 0,
+            "started_at": time.perf_counter(),
+        }
+        if browser == self.tabs.currentWidget():
+            self.load_indicator.setText("⟳ 読み込み中 0%")
+            self.page_load_progress.setValue(0)
+            self.page_load_progress.show()
+
+    def _on_browser_load_progress(self, value, browser):
+        progress = max(0, min(100, int(value)))
+        state = self._browser_load_state.get(id(browser), {})
+        state["loading"] = True
+        state["progress"] = progress
+        if "started_at" not in state:
+            state["started_at"] = time.perf_counter()
+        self._browser_load_state[id(browser)] = state
+        if browser == self.tabs.currentWidget():
+            elapsed = max(0.0, time.perf_counter() - float(state.get("started_at", time.perf_counter())))
+            self.load_indicator.setText(f"⟳ 読み込み中 {progress}% ({elapsed:.1f}s)")
+            self.page_load_progress.setValue(progress)
+            self.page_load_progress.show()
+
+    def _on_browser_load_finished(self, ok, browser):
+        state = self._browser_load_state.get(id(browser), {})
+        elapsed = max(0.0, time.perf_counter() - float(state.get("started_at", time.perf_counter())))
+        self._browser_load_state[id(browser)] = {
+            "loading": False,
+            "progress": 100 if ok else 0,
+            "elapsed": elapsed,
+        }
+        if browser != self.tabs.currentWidget():
+            return
+        if ok:
+            self.load_indicator.setText(f"✓ 読み込み完了 ({elapsed:.2f}s)")
+            self.page_load_progress.setValue(100)
+        else:
+            self.load_indicator.setText(f"! 読み込み失敗 ({elapsed:.2f}s)")
+            self.page_load_progress.setValue(0)
+
+        QTimer.singleShot(700, self._refresh_load_ui_for_current_tab)
+
+    def _refresh_load_ui_for_current_tab(self):
+        browser = self.tabs.currentWidget()
+        if not browser:
+            self.load_indicator.setText("")
+            self.page_load_progress.hide()
+            return
+        state = self._browser_load_state.get(id(browser), {})
+        if state.get("loading", False):
+            progress = max(0, min(100, int(state.get("progress", 0))))
+            elapsed = max(0.0, time.perf_counter() - float(state.get("started_at", time.perf_counter())))
+            self.load_indicator.setText(f"⟳ 読み込み中 {progress}% ({elapsed:.1f}s)")
+            self.page_load_progress.setValue(progress)
+            self.page_load_progress.show()
+            return
+        self.load_indicator.setText("")
+        self.page_load_progress.hide()
 
     def on_tab_moved(self, from_index, to_index):
         if from_index == to_index:
@@ -7049,6 +7871,55 @@ class MainWindow(QMainWindow):
         if self.tabs.currentWidget():
             self.tabs.currentWidget().reload()
 
+    def _build_search_qurl(self, query, engine_name=None):
+        search_engines = {
+            "Google": "https://www.google.com/search?q=",
+            "DuckDuckGo": "https://duckduckgo.com/?q=",
+            "Bing": "https://www.bing.com/search?q=",
+            "Yahoo": "https://search.yahoo.com/search?p=",
+        }
+        engine = engine_name or self.search_engine
+        base = search_engines.get(engine, "https://www.google.com/search?q=")
+        return QUrl(base + str(query).strip().replace(" ", "+"))
+
+    def _resolve_navigation_input(self, raw_text):
+        text = str(raw_text or "").replace("\u3000", " ").strip()
+        if not text:
+            return None
+
+        prefix, _, rest = text.partition(" ")
+        prefix = prefix.lower()
+        rest = rest.strip()
+        search_prefix_map = {
+            "g": "Google",
+            "ddg": "DuckDuckGo",
+            "b": "Bing",
+            "y": "Yahoo",
+        }
+        if rest and prefix in search_prefix_map:
+            return self._build_search_qurl(rest, search_prefix_map[prefix])
+        if rest and prefix in ("yt", "youtube"):
+            return QUrl(f"https://www.youtube.com/results?search_query={quote_plus(rest)}")
+        if rest and prefix in ("gh", "github"):
+            return QUrl(f"https://github.com/search?q={quote_plus(rest)}")
+        if rest and prefix in ("wiki", "wikipedia"):
+            return QUrl(f"https://en.wikipedia.org/wiki/Special:Search?search={quote_plus(rest)}")
+
+        is_url = (
+            '://' in text or
+            text.startswith('localhost') or
+            text.startswith('127.0.0.1') or
+            text.startswith('192.168.') or
+            (('.' in text or ':' in text) and ' ' not in text)
+        )
+        if not is_url:
+            return self._build_search_qurl(text)
+
+        qurl = QUrl.fromUserInput(text)
+        if qurl.scheme() == "":
+            qurl.setScheme("https")
+        return qurl
+
     def navigate_to_url(self):
         browser = self.tabs.currentWidget()
         if not browser:
@@ -7060,27 +7931,9 @@ class MainWindow(QMainWindow):
         if self.execute_url_command(url_text):
             return
 
-        is_url = (
-            '://' in url_text or
-            url_text.startswith('localhost') or
-            url_text.startswith('127.0.0.1') or
-            url_text.startswith('192.168.') or
-            (('.' in url_text or ':' in url_text) and ' ' not in url_text)
-        )
-
-        if not is_url:
-            search_engines = {
-                "Google": "https://www.google.com/search?q=",
-                "DuckDuckGo": "https://duckduckgo.com/?q=",
-                "Bing": "https://www.bing.com/search?q=",
-                "Yahoo": "https://search.yahoo.com/search?p=",
-            }
-            base = search_engines.get(self.search_engine, "https://www.google.com/search?q=")
-            qurl = QUrl(base + url_text.replace(' ', '+'))
-        else:
-            qurl = QUrl.fromUserInput(url_text)
-            if qurl.scheme() == "":
-                qurl.setScheme("https")
+        qurl = self._resolve_navigation_input(url_text)
+        if qurl is None:
+            return
 
         if qurl.isValid():
             browser.setUrl(qurl)
@@ -7121,6 +7974,165 @@ class MainWindow(QMainWindow):
 if __name__ == "__main__":
     app = QApplication(sys.argv)
     app.setStyleSheet(DARK_STYLESHEET)
-    window = MainWindow()
+    splash_style = load_startup_splash_style_from_file()
+
+    splash = None
+    splash_log = None
+    boot_log_lines = []
+    update_startup_progress = None
+
+    if splash_style != "none":
+        splash = QWidget(None, Qt.WindowType.SplashScreen | Qt.WindowType.FramelessWindowHint)
+        splash.setObjectName("startupSplash")
+        if splash_style == "studio_nosa":
+            splash.setFixedSize(560, 280)
+        elif splash_style in ("classic", "sunrise"):
+            splash.setFixedSize(500, 180)
+        else:
+            splash.setFixedSize(460, 140)
+        splash_layout = QVBoxLayout(splash)
+        if splash_style == "studio_nosa":
+            splash_layout.setContentsMargins(18, 16, 18, 16)
+            splash_layout.setSpacing(8)
+        else:
+            splash_layout.setContentsMargins(18, 14, 18, 14)
+            splash_layout.setSpacing(10)
+
+        splash_header = QLabel("VERX STARTUP")
+        splash_title = QLabel("VERX")
+        splash_message = QLabel("起動準備中...")
+        splash_progress = QProgressBar()
+        splash_progress.setRange(0, 100)
+        splash_progress.setValue(0)
+        splash_progress.setTextVisible(True)
+
+        if splash_style == "studio_nosa":
+            splash_header.setText("STUDIO-NOSA STYLE BOOT")
+            splash_header.setStyleSheet("font-size: 9pt; letter-spacing: 1px; color: #86e3ff;")
+            splash_title.setStyleSheet("font-size: 28px; font-weight: 700; color: #f5fbff; letter-spacing: 2px;")
+            splash_message.setStyleSheet("font-size: 9pt; color: #9fc3cf;")
+            splash_progress.setFormat("LOADING %p%")
+            splash_log = QTextEdit()
+            splash_log.setReadOnly(True)
+            splash_log.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            splash_log.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            splash_log.setStyleSheet("font-family: Consolas, 'Courier New', monospace; font-size: 8.5pt;")
+        elif splash_style == "classic":
+            splash_header.setText("VERX BOOT")
+            splash_header.setStyleSheet("font-size: 10pt; color: #d8d8d8;")
+            splash_title.setStyleSheet("font-size: 24px; font-weight: 700; color: #ffffff;")
+            splash_message.setStyleSheet("font-size: 9pt; color: #d0d0d0;")
+            splash_progress.setFormat("%p%")
+        elif splash_style == "neon":
+            splash_header.setText("NEON BOOT")
+            splash_header.setStyleSheet("font-size: 10pt; color: #ff6ad5;")
+            splash_title.setStyleSheet("font-size: 22px; font-weight: 700; color: #5ef2ff;")
+            splash_message.setStyleSheet("font-size: 9pt; color: #d7f7ff;")
+            splash_progress.setFormat("NEON %p%")
+        elif splash_style == "sunrise":
+            splash_header.setText("SUNRISE BOOT")
+            splash_header.setStyleSheet("font-size: 10pt; color: #ffbf69;")
+            splash_title.setStyleSheet("font-size: 24px; font-weight: 700; color: #fff7e6;")
+            splash_message.setStyleSheet("font-size: 9pt; color: #ffe0b0;")
+            splash_progress.setFormat("START %p%")
+        elif splash_style == "mono":
+            splash_header.setText("MONO BOOT")
+            splash_header.setStyleSheet("font-size: 9pt; color: #bbbbbb;")
+            splash_title.setStyleSheet("font-size: 21px; font-weight: 700; color: #f2f2f2;")
+            splash_message.setStyleSheet("font-size: 9pt; color: #c8c8c8;")
+            splash_progress.setFormat("%p%")
+        else:
+            splash_header.setText("STARTING")
+            splash_header.setStyleSheet("font-size: 9pt; color: #8ea4b5;")
+            splash_title.setStyleSheet("font-size: 20px; font-weight: 700; color: #e9f0f6;")
+            splash_message.setStyleSheet("font-size: 9pt; color: #9fb0bf;")
+            splash_progress.setFormat("%p%")
+
+        splash_layout.addWidget(splash_header)
+        splash_layout.addWidget(splash_title)
+        splash_layout.addWidget(splash_message)
+        splash_layout.addWidget(splash_progress)
+        if splash_log is not None:
+            splash_layout.addWidget(splash_log, 1)
+
+        if splash_style == "studio_nosa":
+            splash.setStyleSheet(
+                """
+                QWidget#startupSplash { background-color: #05080d; border: 1px solid #1d4f63; border-radius: 10px; }
+                QProgressBar { border: 1px solid #1d4f63; border-radius: 4px; background-color: #0c131a; color: #b7ecff; text-align: center; height: 15px; }
+                QProgressBar::chunk { background-color: #1dc6ff; border-radius: 3px; }
+                QTextEdit { background-color: #071017; color: #8fd4ea; border: 1px solid #173e4e; border-radius: 6px; padding: 6px; }
+                """
+            )
+        elif splash_style == "classic":
+            splash.setStyleSheet(
+                """
+                QWidget#startupSplash { background-color: #161616; border: 1px solid #3f3f3f; border-radius: 8px; }
+                QProgressBar { border: 1px solid #444444; border-radius: 5px; background-color: #242424; color: #f0f0f0; text-align: center; height: 16px; }
+                QProgressBar::chunk { background-color: #4da3ff; border-radius: 4px; }
+                """
+            )
+        elif splash_style == "neon":
+            splash.setStyleSheet(
+                """
+                QWidget#startupSplash { background-color: #0b0510; border: 1px solid #7b2cbf; border-radius: 8px; }
+                QProgressBar { border: 1px solid #9d4edd; border-radius: 5px; background-color: #170923; color: #f5ddff; text-align: center; height: 14px; }
+                QProgressBar::chunk { background-color: #00f5ff; border-radius: 4px; }
+                """
+            )
+        elif splash_style == "sunrise":
+            splash.setStyleSheet(
+                """
+                QWidget#startupSplash { background-color: #2a1200; border: 1px solid #cc7a00; border-radius: 8px; }
+                QProgressBar { border: 1px solid #e09f3e; border-radius: 5px; background-color: #4a2306; color: #fff2dd; text-align: center; height: 15px; }
+                QProgressBar::chunk { background-color: #ffd166; border-radius: 4px; }
+                """
+            )
+        elif splash_style == "mono":
+            splash.setStyleSheet(
+                """
+                QWidget#startupSplash { background-color: #111111; border: 1px solid #4a4a4a; border-radius: 6px; }
+                QProgressBar { border: 1px solid #595959; border-radius: 3px; background-color: #1a1a1a; color: #e6e6e6; text-align: center; height: 12px; }
+                QProgressBar::chunk { background-color: #cfcfcf; border-radius: 2px; }
+                """
+            )
+        else:
+            splash.setStyleSheet(
+                """
+                QWidget#startupSplash { background-color: #10131a; border: 1px solid #2c3440; border-radius: 6px; }
+                QProgressBar { border: 1px solid #37414d; border-radius: 3px; background-color: #171d25; color: #c8d8e4; text-align: center; height: 12px; }
+                QProgressBar::chunk { background-color: #7fc8ff; border-radius: 2px; }
+                """
+            )
+
+        screen = app.primaryScreen()
+        if screen:
+            geometry = screen.availableGeometry()
+            splash.move(
+                geometry.x() + (geometry.width() - splash.width()) // 2,
+                geometry.y() + (geometry.height() - splash.height()) // 2,
+            )
+        splash.show()
+        app.processEvents()
+
+        def update_startup_progress(value, message):
+            progress = max(0, min(100, int(value)))
+            splash_progress.setValue(progress)
+            if splash_style == "studio_nosa" and splash_log is not None:
+                splash_message.setText(message)
+                stamp = datetime.now().strftime("%H:%M:%S")
+                boot_log_lines.append(f"[{stamp}] {progress:>3}%  {message}")
+                if len(boot_log_lines) > 9:
+                    del boot_log_lines[:len(boot_log_lines) - 9]
+                splash_log.setPlainText("\n".join(boot_log_lines))
+            elif splash_style == "classic":
+                splash_message.setText(f"{message} ({progress}%)")
+            else:
+                splash_message.setText(message)
+            app.processEvents()
+
+    window = MainWindow(startup_progress_callback=update_startup_progress)
+    if splash is not None:
+        splash.close()
     window.show()
     sys.exit(app.exec())

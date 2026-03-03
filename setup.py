@@ -55,7 +55,7 @@ if sys.platform == "win32":
 
 setup(
     name="VERX",
-    version="0.6",
+    version="0.7",
     description="VERX Application",
     options={
         "build_exe": build_exe_options,

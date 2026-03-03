@@ -69,5 +69,5 @@ python setup.py bdist_msi
 
 ## 補足
 
-- 現在のアプリバージョンは `setup.py` 上で `0.6` として定義されています。
+- 現在のアプリバージョンは `setup.py` 上で `0.7` として定義されています。
 - 依存関係は `requirements.txt` で管理しています。
