@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QToolBar,
                                QCheckBox, QGroupBox, QScrollArea, QFrame, QSplitter,
                                QSpinBox, QComboBox, QProgressBar, QListWidget, QListWidgetItem,
                                QDockWidget, QSlider, QStatusBar, QRadioButton, QButtonGroup, QStackedWidget,
+                               QAbstractItemView,
                                QInputDialog, QColorDialog, QTabBar, QStylePainter, QStyleOptionTab, QStyle)
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineUrlRequestInterceptor, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
@@ -89,6 +90,9 @@ DEFAULT_HOME_CARD_VISIBILITY = {
     "workspaces": True,
     "search_results": True,
     "market_watch": True,
+    "tab_insights": True,
+    "downloads_overview": True,
+    "recent_closed_tabs": True,
 }
 
 SUPPORTED_LANGUAGES = ("ja", "en")
@@ -1443,15 +1447,24 @@ class AutoRefreshDialog(QDialog):
 # ダウンロードマネージャー
 # ============================================================
 class DownloadItemWidget(QWidget):
-    def __init__(self, filename, parent=None):
+    def __init__(self, filename, source_url="", retry_callback=None, changed_callback=None, parent=None):
         super().__init__(parent)
         self.setObjectName("DownloadItem")
+        self.filename = str(filename or "")
+        self.source_url = str(source_url or "")
+        self.saved_path = ""
+        self.status_key = "active"
+        self.failure_reason = ""
+        self.retry_callback = retry_callback
+        self.changed_callback = changed_callback
+        self.created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(4)
 
         top = QHBoxLayout()
-        self.name_label = QLabel(filename[:40] + "..." if len(filename) > 40 else filename)
+        self.name_label = QLabel(self.filename[:56] + "..." if len(self.filename) > 56 else self.filename)
         self.name_label.setStyleSheet("font-weight: bold;")
         top.addWidget(self.name_label, 1)
 
@@ -1461,11 +1474,30 @@ class DownloadItemWidget(QWidget):
 
         layout.addLayout(top)
 
+        self.meta_label = QLabel(self.created_at)
+        self.meta_label.setStyleSheet("color: #8a8a8a; font-size: 8.5pt;")
+        self.meta_label.setWordWrap(True)
+        layout.addWidget(self.meta_label)
+
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
         self.progress.setMaximumHeight(6)
         layout.addWidget(self.progress)
+
+        row = QHBoxLayout()
+        row.addStretch()
+        self.retry_btn = QPushButton("再試行")
+        self.retry_btn.setObjectName("secondary_btn")
+        self.retry_btn.setVisible(False)
+        self.retry_btn.clicked.connect(self._retry_clicked)
+        row.addWidget(self.retry_btn)
+        self.copy_link_btn = QPushButton("URLコピー")
+        self.copy_link_btn.setObjectName("secondary_btn")
+        self.copy_link_btn.setVisible(bool(self.source_url))
+        self.copy_link_btn.clicked.connect(self.copy_source_url)
+        row.addWidget(self.copy_link_btn)
+        layout.addLayout(row)
 
     def update_progress(self, received, total):
         if total > 0:
@@ -1474,15 +1506,68 @@ class DownloadItemWidget(QWidget):
             self.status_label.setText(f"{received // 1024} / {total // 1024} KB")
         else:
             self.status_label.setText(f"{received // 1024} KB downloaded...")
+        self.status_key = "active"
+        self.failure_reason = ""
+        if self.saved_path:
+            self.meta_label.setText(f"{self.created_at} | {self.saved_path}")
+        if callable(self.changed_callback):
+            self.changed_callback()
 
     def mark_finished(self, path):
         self.progress.setValue(100)
-        self.status_label.setText(f"✓ Saved: {os.path.basename(path)}")
+        self.saved_path = str(path or "")
+        self.status_key = "completed"
+        self.failure_reason = ""
+        self.status_label.setText(f"✓ Saved: {os.path.basename(self.saved_path)}")
         self.status_label.setStyleSheet("color: #30d158; font-size: 9pt;")
+        self.meta_label.setText(f"{self.created_at} | {self.saved_path}")
+        self.retry_btn.setVisible(False)
+        if callable(self.changed_callback):
+            self.changed_callback()
 
     def mark_cancelled(self):
+        self.status_key = "cancelled"
         self.status_label.setText("Cancelled")
         self.status_label.setStyleSheet("color: #ff453a; font-size: 9pt;")
+        self.meta_label.setText(f"{self.created_at} | 中断")
+        self.retry_btn.setVisible(False)
+        if callable(self.changed_callback):
+            self.changed_callback()
+
+    def mark_failed(self, reason="", path=""):
+        self.saved_path = str(path or self.saved_path or "")
+        self.status_key = "failed"
+        self.failure_reason = str(reason or "").strip() or "unknown"
+        self.status_label.setText("✗ Failed")
+        self.status_label.setStyleSheet("color: #ff453a; font-size: 9pt;")
+        detail = self.failure_reason
+        if self.saved_path:
+            detail = f"{detail} | {self.saved_path}"
+        self.meta_label.setText(f"{self.created_at} | {detail}")
+        self.retry_btn.setVisible(bool(self.retry_callback and self.source_url))
+        if callable(self.changed_callback):
+            self.changed_callback()
+
+    def copy_source_url(self):
+        if not self.source_url:
+            return
+        QApplication.clipboard().setText(self.source_url)
+
+    def _retry_clicked(self):
+        if callable(self.retry_callback):
+            self.retry_callback(self.source_url)
+
+    def search_blob(self):
+        return " ".join([
+            self.filename,
+            self.source_url,
+            self.saved_path,
+            self.failure_reason,
+            self.status_key,
+            self.created_at,
+            self.status_label.text(),
+            self.meta_label.text(),
+        ]).lower()
 
 class DownloadManagerPanel(QWidget):
     def __init__(self, parent=None):
@@ -1495,8 +1580,23 @@ class DownloadManagerPanel(QWidget):
         title = QLabel("ダウンロード")
         title.setStyleSheet("font-weight: bold; font-size: 11pt;")
         header.addWidget(title)
-        header.addStretch()
-        clear_btn = QPushButton("すべてクリア")
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("履歴検索: ファイル名/URL/失敗理由")
+        self.search_input.textChanged.connect(self.apply_filter)
+        header.addWidget(self.search_input, 1)
+        self.filter_combo = QComboBox()
+        self.filter_combo.addItem("すべて", "all")
+        self.filter_combo.addItem("進行中", "active")
+        self.filter_combo.addItem("完了", "completed")
+        self.filter_combo.addItem("失敗", "failed")
+        self.filter_combo.currentIndexChanged.connect(self.apply_filter)
+        header.addWidget(self.filter_combo)
+        retry_failed_btn = QPushButton("失敗を再試行")
+        retry_failed_btn.setObjectName("secondary_btn")
+        retry_failed_btn.setMinimumWidth(120)
+        retry_failed_btn.clicked.connect(self.retry_failed_items)
+        header.addWidget(retry_failed_btn)
+        clear_btn = QPushButton("履歴クリア")
         clear_btn.setObjectName("secondary_btn")
         clear_btn.setMinimumWidth(120)
         clear_btn.clicked.connect(self.clear_all)
@@ -1522,13 +1622,57 @@ class DownloadManagerPanel(QWidget):
 
         self.items = []
 
-    def add_download(self, filename):
+    def add_download(self, filename, source_url="", retry_callback=None):
         if self.empty_label.isVisible():
             self.empty_label.hide()
-        item = DownloadItemWidget(filename)
+        item = DownloadItemWidget(
+            filename,
+            source_url=source_url,
+            retry_callback=retry_callback,
+            changed_callback=self.apply_filter
+        )
         self.content_layout.insertWidget(0, item)
         self.items.append(item)
+        self.apply_filter()
         return item
+
+    def apply_filter(self):
+        query = (self.search_input.text() or "").strip().lower()
+        mode = self.filter_combo.currentData()
+        visible_count = 0
+        for item in self.items:
+            status_ok = (mode in (None, "all")) or (item.status_key == mode)
+            query_ok = (not query) or (query in item.search_blob())
+            visible = status_ok and query_ok
+            item.setVisible(visible)
+            if visible:
+                visible_count += 1
+        self.empty_label.setVisible(visible_count == 0)
+
+    def retry_failed_items(self):
+        retried = 0
+        for item in self.items:
+            if item.status_key != "failed":
+                continue
+            if callable(item.retry_callback) and item.source_url:
+                item.retry_callback(item.source_url)
+                retried += 1
+        if retried == 0:
+            QMessageBox.information(self, "ダウンロード再試行", "再試行できる失敗項目はありません。")
+        else:
+            QMessageBox.information(self, "ダウンロード再試行", f"{retried}件の再試行を開始しました。")
+
+    def summary(self):
+        out = {"active": 0, "completed": 0, "failed": 0, "cancelled": 0, "total": len(self.items)}
+        for item in self.items:
+            key = item.status_key if item.status_key in out else "active"
+            out[key] += 1
+        return out
+
+    def recent_failures(self, limit=6):
+        failed = [x for x in self.items if x.status_key == "failed"]
+        failed.reverse()
+        return failed[:max(1, int(limit))]
 
     def clear_all(self):
         for item in self.items:
@@ -2247,6 +2391,7 @@ class TabManagerDialog(QDialog):
 
         layout = QVBoxLayout(self)
         self.list_widget = QListWidget()
+        self.list_widget.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.list_widget.itemDoubleClicked.connect(self.switch_to_selected)
         layout.addWidget(self.list_widget)
 
@@ -2266,11 +2411,34 @@ class TabManagerDialog(QDialog):
         pin_btn.setObjectName("secondary_btn")
         pin_btn.clicked.connect(self.pin_selected_tab)
         btn_row.addWidget(pin_btn)
+        close_multi_btn = QPushButton("選択を閉じる")
+        close_multi_btn.setObjectName("secondary_btn")
+        close_multi_btn.clicked.connect(self.close_selected_tabs)
+        btn_row.addWidget(close_multi_btn)
         refresh_btn = QPushButton("更新")
         refresh_btn.setObjectName("secondary_btn")
         refresh_btn.clicked.connect(self.populate_tabs)
         btn_row.addWidget(refresh_btn)
         layout.addLayout(btn_row)
+
+        bulk_row = QHBoxLayout()
+        dup_multi_btn = QPushButton("選択を複製")
+        dup_multi_btn.setObjectName("secondary_btn")
+        dup_multi_btn.clicked.connect(self.duplicate_selected_tabs)
+        bulk_row.addWidget(dup_multi_btn)
+        pin_multi_btn = QPushButton("選択をピン切替")
+        pin_multi_btn.setObjectName("secondary_btn")
+        pin_multi_btn.clicked.connect(self.pin_selected_tabs)
+        bulk_row.addWidget(pin_multi_btn)
+        dedupe_btn = QPushButton("重複タブを整理")
+        dedupe_btn.setObjectName("secondary_btn")
+        dedupe_btn.clicked.connect(self.main_window.cleanup_duplicate_tabs)
+        bulk_row.addWidget(dedupe_btn)
+        restore_btn = QPushButton("閉じたタブを5件復元")
+        restore_btn.setObjectName("secondary_btn")
+        restore_btn.clicked.connect(lambda: self.main_window.restore_closed_tabs_bulk(5))
+        bulk_row.addWidget(restore_btn)
+        layout.addLayout(bulk_row)
 
         self.populate_tabs()
 
@@ -2295,6 +2463,14 @@ class TabManagerDialog(QDialog):
         if isinstance(idx, int):
             return idx
         return -1
+
+    def _selected_indices(self):
+        indexes = []
+        for item in self.list_widget.selectedItems():
+            idx = item.data(Qt.ItemDataRole.UserRole)
+            if isinstance(idx, int):
+                indexes.append(idx)
+        return sorted(set(indexes))
 
     def switch_to_selected(self):
         idx = self._selected_index()
@@ -2321,6 +2497,32 @@ class TabManagerDialog(QDialog):
         if idx >= 0:
             self.main_window.toggle_pin_tab(idx)
             self.populate_tabs()
+
+    def close_selected_tabs(self):
+        indexes = self._selected_indices()
+        if not indexes:
+            return
+        for idx in sorted(indexes, reverse=True):
+            self.main_window.close_current_tab(idx)
+        self.populate_tabs()
+
+    def duplicate_selected_tabs(self):
+        indexes = self._selected_indices()
+        if not indexes:
+            return
+        for idx in indexes:
+            browser = self.main_window.tabs.widget(idx)
+            if browser:
+                self.main_window.add_new_tab(browser.url(), "複製")
+        self.populate_tabs()
+
+    def pin_selected_tabs(self):
+        indexes = self._selected_indices()
+        if not indexes:
+            return
+        for idx in indexes:
+            self.main_window.toggle_pin_tab(idx)
+        self.populate_tabs()
 
 # ============================================================
 # ページスナップショット
@@ -3323,6 +3525,7 @@ class SettingsDialog(QDialog):
         adblock_tab_page = QWidget()
         privacy_tab = QWidget()
         tools_tab = QWidget()
+        release_notes_tab = QWidget()
         about_tab_page = QWidget()
 
         tab_widget.addTab(general_tab, i18n_text(self.language, "tab_general", "一般"))
@@ -3330,6 +3533,7 @@ class SettingsDialog(QDialog):
         tab_widget.addTab(adblock_tab_page, i18n_text(self.language, "tab_adblock", "広告ブロック"))
         tab_widget.addTab(privacy_tab, i18n_text(self.language, "tab_privacy", "プライバシー"))
         tab_widget.addTab(tools_tab, i18n_text(self.language, "tab_tools", "ツール"))
+        tab_widget.addTab(release_notes_tab, i18n_text(self.language, "tab_new_features", "新機能一覧"))
         tab_widget.addTab(about_tab_page, i18n_text(self.language, "tab_about", "VERXについて"))
 
         # --- General Tab ---
@@ -3585,6 +3789,43 @@ class SettingsDialog(QDialog):
         self.stock_tools_checkbox.setChecked(tool_flags.get('stock_tools', True))
         tools_layout.addWidget(self.stock_tools_checkbox)
         tools_layout.addStretch()
+
+        # --- New Features Tab ---
+        release_layout = QVBoxLayout(release_notes_tab)
+        release_layout.setContentsMargins(0, 0, 0, 0)
+        release_scroll = QScrollArea()
+        release_scroll.setWidgetResizable(True)
+        release_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        release_layout.addWidget(release_scroll)
+
+        release_content = QWidget()
+        release_scroll.setWidget(release_content)
+        release_content_layout = QVBoxLayout(release_content)
+        release_content_layout.setContentsMargins(15, 15, 15, 15)
+        release_content_layout.setSpacing(12)
+
+        today_group = QGroupBox("今日の実装・強化一覧")
+        today_layout = QVBoxLayout(today_group)
+        today_label = QLabel(
+            "• ページ読み込みの進捗表示を強化（% + 経過秒 + 進捗バー）<br>"
+            "• 起動スプラッシュを複数スタイル化（none含む）と起動ログ表示を追加<br>"
+            "• セッション復元を強化（URL正規化 / 重複排除 / 上限復元）<br>"
+            "• 履歴の重複判定をURL正規化ベースに改善<br>"
+            "• URLバーを強化（検索プレフィックス g/ddg/b/y/yt/gh/wiki）<br>"
+            "• ヘルプページを新設し、設定とVERXについての間に導線追加<br>"
+            "• ヘルプ内検索・ショートカット・URLコマンド一覧を拡充（F1 / :guide / :commands など）<br>"
+            "• ベンチマークを非同期化し、中断ボタンと進行表示を追加<br>"
+            "• タブ管理を強化（複数選択一括操作、重複整理、複数復元）<br>"
+            "• VerX Homeを実用強化（Tab Insights / Downloads Overview / Recently Closed Tabs）<br>"
+            "• ダウンロード機能を強化（履歴検索、状態フィルタ、失敗理由表示、再試行）<br>"
+            "• ブックマークバーを追加（空なら自動非表示、保存先選択対応）<br>"
+            "• ブックマーク管理画面を追加（検索 / 編集 / 削除 / 保存先切替）<br>"
+            "• サイドパネルにブックマーク/履歴タブを追加（メモ, ダウンロード, ブックマーク, 履歴, Tools Hub）"
+        )
+        today_label.setWordWrap(True)
+        today_layout.addWidget(today_label)
+        release_content_layout.addWidget(today_group)
+        release_content_layout.addStretch()
 
         # --- About Tab ---
         about_page_layout = QVBoxLayout(about_tab_page)
@@ -3963,6 +4204,168 @@ class HistoryDialog(QDialog):
             self.accept()
 
 # ============================================================
+# ブックマーク管理ダイアログ
+# ============================================================
+class BookmarkManagerDialog(QDialog):
+    def __init__(self, main_window, parent=None):
+        super().__init__(parent)
+        self.main_window = main_window
+        self.setWindowTitle("ブックマーク管理")
+        self.resize(840, 560)
+
+        layout = QVBoxLayout(self)
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("ブックマークを検索（タイトル / URL / 保存先）")
+        self.search_input.textChanged.connect(self.populate)
+        layout.addWidget(self.search_input)
+
+        self.table = QTableWidget()
+        self.table.setColumnCount(3)
+        self.table.setHorizontalHeaderLabels(["タイトル", "URL", "保存先"])
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.table.verticalHeader().setVisible(False)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.itemDoubleClicked.connect(self.open_selected)
+        layout.addWidget(self.table)
+
+        row = QHBoxLayout()
+        open_btn = QPushButton("開く")
+        open_btn.clicked.connect(self.open_selected)
+        row.addWidget(open_btn)
+        edit_btn = QPushButton("編集")
+        edit_btn.setObjectName("secondary_btn")
+        edit_btn.clicked.connect(self.edit_selected)
+        row.addWidget(edit_btn)
+        move_btn = QPushButton("保存先切替")
+        move_btn.setObjectName("secondary_btn")
+        move_btn.clicked.connect(self.toggle_location_selected)
+        row.addWidget(move_btn)
+        delete_btn = QPushButton("選択削除")
+        delete_btn.setObjectName("danger_btn")
+        delete_btn.clicked.connect(self.delete_selected)
+        row.addWidget(delete_btn)
+        refresh_btn = QPushButton("更新")
+        refresh_btn.setObjectName("secondary_btn")
+        refresh_btn.clicked.connect(self.populate)
+        row.addWidget(refresh_btn)
+        close_btn = QPushButton("閉じる")
+        close_btn.setObjectName("secondary_btn")
+        close_btn.clicked.connect(self.accept)
+        row.addWidget(close_btn)
+        layout.addLayout(row)
+
+        self.populate()
+
+    def _location_label(self, location):
+        return "ブックマークバー" if str(location).lower() == "bar" else "ブックマーク一覧"
+
+    def _selected_indexes(self):
+        indexes = []
+        for item in self.table.selectedItems():
+            if item.column() != 0:
+                continue
+            idx = item.data(Qt.ItemDataRole.UserRole)
+            if isinstance(idx, int):
+                indexes.append(idx)
+        return sorted(set(indexes))
+
+    def _selected_index(self):
+        indexes = self._selected_indexes()
+        return indexes[0] if indexes else -1
+
+    def populate(self):
+        q = (self.search_input.text() or "").strip().lower()
+        rows = []
+        for idx, b in enumerate(self.main_window.bookmarks):
+            title = str(b.get("title", "Untitled"))
+            url = str(b.get("url", ""))
+            location = str(b.get("location", "menu"))
+            blob = f"{title} {url} {location} {self._location_label(location)}".lower()
+            if q and q not in blob:
+                continue
+            rows.append((idx, title, url, location))
+
+        self.table.setRowCount(0)
+        for idx, title, url, location in rows:
+            row = self.table.rowCount()
+            self.table.insertRow(row)
+            title_item = QTableWidgetItem(title)
+            title_item.setData(Qt.ItemDataRole.UserRole, idx)
+            self.table.setItem(row, 0, title_item)
+            self.table.setItem(row, 1, QTableWidgetItem(url))
+            self.table.setItem(row, 2, QTableWidgetItem(self._location_label(location)))
+
+    def open_selected(self):
+        idx = self._selected_index()
+        if idx < 0 or idx >= len(self.main_window.bookmarks):
+            return
+        url = str(self.main_window.bookmarks[idx].get("url", "")).strip()
+        if not url:
+            return
+        self.main_window.add_new_tab(QUrl.fromUserInput(url), "ブックマーク")
+        self.accept()
+
+    def edit_selected(self):
+        idx = self._selected_index()
+        if idx < 0 or idx >= len(self.main_window.bookmarks):
+            return
+        item = self.main_window.bookmarks[idx]
+        title = str(item.get("title", "Untitled"))
+        url = str(item.get("url", ""))
+        new_title, ok = QInputDialog.getText(self, "タイトル編集", "タイトル:", text=title)
+        if not ok:
+            return
+        new_title = new_title.strip() or title
+        new_url, ok = QInputDialog.getText(self, "URL編集", "URL:", text=url)
+        if not ok:
+            return
+        new_url = new_url.strip() or url
+        if not new_url:
+            return
+        item["title"] = new_title
+        item["url"] = new_url
+        self.main_window.save_bookmarks()
+        self.main_window.refresh_bookmark_bar()
+        self.populate()
+
+    def toggle_location_selected(self):
+        indexes = self._selected_indexes()
+        if not indexes:
+            return
+        for idx in indexes:
+            if idx < 0 or idx >= len(self.main_window.bookmarks):
+                continue
+            b = self.main_window.bookmarks[idx]
+            cur = str(b.get("location", "menu")).lower()
+            b["location"] = "menu" if cur == "bar" else "bar"
+        self.main_window.save_bookmarks()
+        self.main_window.refresh_bookmark_bar()
+        self.populate()
+
+    def delete_selected(self):
+        indexes = self._selected_indexes()
+        if not indexes:
+            return
+        reply = QMessageBox.question(
+            self, "ブックマーク削除",
+            f"{len(indexes)}件のブックマークを削除しますか？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        for idx in sorted(indexes, reverse=True):
+            if 0 <= idx < len(self.main_window.bookmarks):
+                self.main_window.bookmarks.pop(idx)
+        self.main_window.save_bookmarks()
+        self.main_window.refresh_bookmark_bar()
+        self.populate()
+
+# ============================================================
 # WebEngineView (カスタム)
 # ============================================================
 class WebEngineView(QWebEngineView):
@@ -4001,6 +4404,11 @@ class WebEngineView(QWebEngineView):
         downloads_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
         save_path = ""
         auto_sorted = False
+        source_url = ""
+        try:
+            source_url = download_item.url().toString()
+        except Exception:
+            source_url = ""
         if self.main_window and not self.is_private and bool(getattr(self.main_window, "download_auto_sort_enabled", False)):
             ext = os.path.splitext(filename)[1].lower()
             rules = getattr(self.main_window, "download_auto_sort_rules", {}) or {}
@@ -4029,13 +4437,79 @@ class WebEngineView(QWebEngineView):
             download_item.accept()
 
             if self.download_panel:
-                dl_widget = self.download_panel.add_download(os.path.basename(save_path))
+                dl_widget = self.download_panel.add_download(
+                    os.path.basename(save_path),
+                    source_url=source_url,
+                    retry_callback=self._retry_download_request
+                )
                 download_item.downloadProgress.connect(dl_widget.update_progress)
-                download_item.finished.connect(lambda: dl_widget.mark_finished(save_path))
+                download_item.finished.connect(
+                    lambda item=download_item, w=dl_widget, path=save_path: self._finalize_download_widget(item, w, path)
+                )
             if auto_sorted and self.main_window and hasattr(self.main_window, "status_bar"):
                 self.main_window.status_bar.showMessage(f"自動仕分け保存: {save_path}", 2500)
         else:
             download_item.cancel()
+
+    def _retry_download_request(self, source_url):
+        url = str(source_url or "").strip()
+        if not url or not self.main_window:
+            return
+        self.main_window.add_new_tab(QUrl.fromUserInput(url), "Download Retry")
+        if hasattr(self.main_window, "status_bar"):
+            self.main_window.status_bar.showMessage(f"ダウンロード再試行: {url}", 2500)
+
+    def _download_failure_reason(self, download_item):
+        for attr in ("interruptReasonString", "errorString"):
+            fn = getattr(download_item, attr, None)
+            if callable(fn):
+                try:
+                    text = str(fn() or "").strip()
+                    if text:
+                        return text
+                except Exception:
+                    pass
+        for attr in ("interruptReason", "downloadInterruptReason"):
+            fn = getattr(download_item, attr, None)
+            if callable(fn):
+                try:
+                    val = fn()
+                    text = str(val or "").strip()
+                    if text and text != "0":
+                        return text
+                except Exception:
+                    pass
+        return "unknown error"
+
+    def _finalize_download_widget(self, download_item, dl_widget, save_path):
+        if not dl_widget:
+            return
+        state_text = ""
+        try:
+            state_text = str(download_item.state()).lower()
+        except Exception:
+            state_text = ""
+
+        if "cancel" in state_text:
+            dl_widget.mark_cancelled()
+            return
+        if "interrupt" in state_text:
+            dl_widget.mark_failed(self._download_failure_reason(download_item), save_path)
+            return
+        if "complete" in state_text:
+            dl_widget.mark_finished(save_path)
+            return
+
+        # Fallback when enum string is unavailable on some bindings.
+        try:
+            total = int(download_item.totalBytes())
+            received = int(download_item.receivedBytes())
+            if total > 0 and received < total:
+                dl_widget.mark_failed(self._download_failure_reason(download_item), save_path)
+                return
+        except Exception:
+            pass
+        dl_widget.mark_finished(save_path)
 
     def set_auto_refresh(self, seconds):
         self.auto_refresh_timer.stop()
@@ -4186,6 +4660,140 @@ class HorizontalLabelTabBar(QTabBar):
 # ============================================================
 # サイドパネル
 # ============================================================
+class BookmarkSidePanel(QWidget):
+    def __init__(self, main_window=None, parent=None):
+        super().__init__(parent)
+        self.main_window = main_window
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
+
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("ブックマークを検索...")
+        self.search_input.textChanged.connect(self.refresh)
+        layout.addWidget(self.search_input)
+
+        self.list_widget = QListWidget()
+        self.list_widget.itemDoubleClicked.connect(self.open_selected)
+        layout.addWidget(self.list_widget)
+
+        row = QHBoxLayout()
+        open_btn = QPushButton("開く")
+        open_btn.clicked.connect(self.open_selected)
+        row.addWidget(open_btn)
+        delete_btn = QPushButton("削除")
+        delete_btn.setObjectName("danger_btn")
+        delete_btn.clicked.connect(self.delete_selected)
+        row.addWidget(delete_btn)
+        refresh_btn = QPushButton("更新")
+        refresh_btn.setObjectName("secondary_btn")
+        refresh_btn.clicked.connect(self.refresh)
+        row.addWidget(refresh_btn)
+        layout.addLayout(row)
+
+    def refresh(self):
+        self.list_widget.clear()
+        if not self.main_window:
+            return
+        query = (self.search_input.text() or "").strip().lower()
+        for idx, b in enumerate(self.main_window.bookmarks):
+            title = str(b.get("title", "Untitled"))
+            url = str(b.get("url", ""))
+            location = "バー" if str(b.get("location", "menu")).lower() == "bar" else "一覧"
+            blob = f"{title} {url} {location}".lower()
+            if query and query not in blob:
+                continue
+            item = QListWidgetItem(f"[{location}] {title}")
+            item.setToolTip(url)
+            item.setData(Qt.ItemDataRole.UserRole, idx)
+            self.list_widget.addItem(item)
+
+    def _selected_index(self):
+        item = self.list_widget.currentItem()
+        if not item:
+            return -1
+        idx = item.data(Qt.ItemDataRole.UserRole)
+        return idx if isinstance(idx, int) else -1
+
+    def open_selected(self):
+        if not self.main_window:
+            return
+        idx = self._selected_index()
+        if idx < 0 or idx >= len(self.main_window.bookmarks):
+            return
+        url = str(self.main_window.bookmarks[idx].get("url", "")).strip()
+        if not url:
+            return
+        self.main_window.add_new_tab(QUrl.fromUserInput(url), "ブックマーク")
+
+    def delete_selected(self):
+        if not self.main_window:
+            return
+        idx = self._selected_index()
+        if idx < 0 or idx >= len(self.main_window.bookmarks):
+            return
+        self.main_window.bookmarks.pop(idx)
+        self.main_window.save_bookmarks()
+        self.main_window.refresh_bookmark_bar()
+        self.refresh()
+
+
+class HistorySidePanel(QWidget):
+    def __init__(self, main_window=None, parent=None):
+        super().__init__(parent)
+        self.main_window = main_window
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
+
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("履歴を検索...")
+        self.search_input.textChanged.connect(self.refresh)
+        layout.addWidget(self.search_input)
+
+        self.list_widget = QListWidget()
+        self.list_widget.itemDoubleClicked.connect(self.open_selected)
+        layout.addWidget(self.list_widget)
+
+        row = QHBoxLayout()
+        open_btn = QPushButton("開く")
+        open_btn.clicked.connect(self.open_selected)
+        row.addWidget(open_btn)
+        refresh_btn = QPushButton("更新")
+        refresh_btn.setObjectName("secondary_btn")
+        refresh_btn.clicked.connect(self.refresh)
+        row.addWidget(refresh_btn)
+        layout.addLayout(row)
+
+    def refresh(self):
+        self.list_widget.clear()
+        if not self.main_window:
+            return
+        query = (self.search_input.text() or "").strip().lower()
+        history_data = sorted(self.main_window.history, key=lambda item: item.get("timestamp", ""), reverse=True)[:300]
+        for h in history_data:
+            title = str(h.get("title", "Untitled"))
+            url = str(h.get("url", ""))
+            blob = f"{title} {url}".lower()
+            if query and query not in blob:
+                continue
+            item = QListWidgetItem(title)
+            item.setToolTip(url)
+            item.setData(Qt.ItemDataRole.UserRole, url)
+            self.list_widget.addItem(item)
+
+    def open_selected(self):
+        if not self.main_window:
+            return
+        item = self.list_widget.currentItem()
+        if not item:
+            return
+        url = str(item.data(Qt.ItemDataRole.UserRole) or "").strip()
+        if not url:
+            return
+        self.main_window.add_new_tab(QUrl.fromUserInput(url), "履歴")
+
+
 class SidePanel(QWidget):
     def __init__(self, main_window=None, parent=None):
         super().__init__(parent)
@@ -4207,11 +4815,15 @@ class SidePanel(QWidget):
 
         self.notes_panel = NotesPanel()
         self.download_panel = DownloadManagerPanel()
+        self.bookmark_panel = BookmarkSidePanel(main_window=self.main_window)
+        self.history_panel = HistorySidePanel(main_window=self.main_window)
         self.tools_panel = None
         self.tools_placeholder = QWidget()
 
         self.panel_tabs.addTab(self.notes_panel, qta.icon('fa5s.sticky-note'), "メモ")
         self.panel_tabs.addTab(self.download_panel, qta.icon('fa5s.download'), "ダウンロード")
+        self.panel_tabs.addTab(self.bookmark_panel, qta.icon('fa5s.star'), "ブックマーク")
+        self.panel_tabs.addTab(self.history_panel, qta.icon('fa5s.history'), "履歴")
         self.panel_tabs.addTab(self.tools_placeholder, qta.icon('fa5s.toolbox'), "Tools Hub")
         self.tools_tab_index = self.panel_tabs.indexOf(self.tools_placeholder)
         self.panel_tabs.currentChanged.connect(self._on_tab_changed)
@@ -4219,6 +4831,10 @@ class SidePanel(QWidget):
         layout.addWidget(self.panel_tabs)
 
     def _on_tab_changed(self, index):
+        if index == self.panel_tabs.indexOf(self.bookmark_panel):
+            self.bookmark_panel.refresh()
+        if index == self.panel_tabs.indexOf(self.history_panel):
+            self.history_panel.refresh()
         if index != self.tools_tab_index or self.tools_panel is not None:
             return
         if self.main_window and not self.main_window.is_tool_feature_enabled('tools_hub'):
@@ -4814,6 +5430,14 @@ class MainWindow(QMainWindow):
         self.main_menu_button.clicked.connect(self.show_main_menu)
         self.toolbar.addWidget(self.main_menu_button)
 
+        self.bookmark_bar = QToolBar("ブックマークバー")
+        self.bookmark_bar.setMovable(False)
+        self.bookmark_bar.setIconSize(QSize(14, 14))
+        self.bookmark_bar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.addToolBarBreak(Qt.ToolBarArea.TopToolBarArea)
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.bookmark_bar)
+        self.refresh_bookmark_bar()
+
     # ============================================================
     # データ I/O
     # ============================================================
@@ -4950,7 +5574,18 @@ class MainWindow(QMainWindow):
     def load_bookmarks(self):
         try:
             with open(BOOKMARKS_FILE, 'r', encoding='utf-8') as f:
-                self.bookmarks = json.load(f)
+                raw = json.load(f)
+                if isinstance(raw, list):
+                    clean = []
+                    for item in raw:
+                        if not isinstance(item, dict):
+                            continue
+                        normalized = self._normalize_bookmark_entry(item)
+                        if normalized:
+                            clean.append(normalized)
+                    self.bookmarks = clean
+                else:
+                    self.bookmarks = []
         except (FileNotFoundError, json.JSONDecodeError) as e:
             print(f"ブックマーク読込失敗: {e}")
             self.bookmarks = []
@@ -4961,6 +5596,20 @@ class MainWindow(QMainWindow):
                 json.dump(self.bookmarks, f, indent=4, ensure_ascii=False)
         except IOError as e:
             print(f"Failed to save bookmarks: {e}")
+
+    def _normalize_bookmark_entry(self, item):
+        title = str(item.get("title", "")).strip() or "Untitled"
+        url = str(item.get("url", "")).strip()
+        if not url:
+            return None
+        location = str(item.get("location", "menu")).strip().lower()
+        if location not in ("menu", "bar"):
+            location = "menu"
+        return {"title": title, "url": url, "location": location}
+
+    def _bookmarks_by_location(self, location):
+        key = str(location or "menu").strip().lower()
+        return [b for b in self.bookmarks if str(b.get("location", "menu")).lower() == key]
 
     def load_history(self):
         try:
@@ -5263,6 +5912,10 @@ class MainWindow(QMainWindow):
         dialog.history_selected.connect(self.add_new_tab)
         dialog.exec()
 
+    def show_bookmark_manager_dialog(self):
+        dialog = BookmarkManagerDialog(self, self)
+        dialog.exec()
+
     def show_shortcuts_dialog(self):
         dialog = ShortcutsDialog(self)
         dialog.exec()
@@ -5428,11 +6081,35 @@ class MainWindow(QMainWindow):
         add_action = self.bookmarks_menu.addAction("このページをブックマーク")
         add_action.setIcon(qta.icon('fa5s.star'))
         add_action.triggered.connect(self.add_bookmark)
+        manage_action = self.bookmarks_menu.addAction("ブックマークを管理...")
+        manage_action.setIcon(qta.icon('fa5s.folder-open'))
+        manage_action.triggered.connect(self.show_bookmark_manager_dialog)
         self.bookmarks_menu.addSeparator()
-        for bookmark in sorted(self.bookmarks, key=lambda item: item['title']):
+        menu_bookmarks = self._bookmarks_by_location("menu")
+        if not menu_bookmarks:
+            empty_action = self.bookmarks_menu.addAction("ブックマーク一覧は空です")
+            empty_action.setEnabled(False)
+            return
+        for bookmark in sorted(menu_bookmarks, key=lambda item: item['title']):
             action = self.bookmarks_menu.addAction(bookmark['title'])
             action.setData(bookmark)
             action.triggered.connect(partial(self.open_url_in_current_tab, bookmark['url']))
+
+    def refresh_bookmark_bar(self):
+        if not hasattr(self, "bookmark_bar") or not self.bookmark_bar:
+            return
+        self.bookmark_bar.clear()
+        bar_items = self._bookmarks_by_location("bar")
+        if not bar_items:
+            self.bookmark_bar.hide()
+            return
+        self.bookmark_bar.show()
+        for bookmark in bar_items:
+            title = str(bookmark.get("title", "")).strip() or str(bookmark.get("url", ""))
+            text = title[:18] + "..." if len(title) > 18 else title
+            action = self.bookmark_bar.addAction(text)
+            action.setToolTip(str(bookmark.get("url", "")))
+            action.triggered.connect(partial(self.open_url_in_current_tab, bookmark.get("url", "")))
 
     def build_history_menu(self):
         self.history_menu.clear()
@@ -5561,6 +6238,7 @@ class MainWindow(QMainWindow):
             {"label": "開く: VerXホーム", "search": "home dashboard verx", "kind": "action", "action": "open_home"},
             {"label": "開く: ヘルプ", "search": "help manual guide docs", "kind": "action", "action": "open_help"},
             {"label": "開く: 設定", "search": "settings", "kind": "action", "action": "open_settings"},
+            {"label": "開く: ブックマーク管理", "search": "bookmark manager organize delete", "kind": "action", "action": "open_bookmarks_manage"},
             {"label": "開く: 履歴", "search": "history", "kind": "action", "action": "open_history"},
             {"label": "開く: ワークスペース管理", "search": "workspace", "kind": "action", "action": "open_workspaces"},
             {"label": "開く: リーディングリスト", "search": "reading list", "kind": "action", "action": "open_reading_list"},
@@ -5641,6 +6319,8 @@ class MainWindow(QMainWindow):
             self.open_settings_dialog()
         elif action == "open_history":
             self.show_history_dialog()
+        elif action == "open_bookmarks_manage":
+            self.show_bookmark_manager_dialog()
         elif action == "open_workspaces":
             self.show_workspace_manager_dialog()
         elif action == "open_reading_list":
@@ -6273,14 +6953,40 @@ class MainWindow(QMainWindow):
         browser = self.tabs.currentWidget()
         if not browser:
             return
-        title = browser.page().title()
+        title = browser.page().title() or "Untitled"
         url = browser.url().toString()
-        if any(b['url'] == url for b in self.bookmarks):
+        if any(str(b.get('url', '')) == url for b in self.bookmarks):
             QMessageBox.information(self, "ブックマーク済み", "このページは既にブックマークされています。")
             return
-        self.bookmarks.append({'title': title, 'url': url})
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("ブックマーク追加")
+        dialog.resize(420, 180)
+        layout = QVBoxLayout(dialog)
+        form = QFormLayout()
+
+        title_edit = QLineEdit(title)
+        location_combo = QComboBox()
+        location_combo.addItem("ブックマークバー", "bar")
+        location_combo.addItem("ブックマーク一覧", "menu")
+        form.addRow("タイトル:", title_edit)
+        form.addRow("保存先:", location_combo)
+        layout.addLayout(form)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if not dialog.exec():
+            return
+
+        saved_title = title_edit.text().strip() or title
+        location = str(location_combo.currentData() or "menu")
+        self.bookmarks.append({'title': saved_title, 'url': url, 'location': location})
         self.save_bookmarks()
-        self.status_bar.showMessage(f"ブックマーク追加: {title}", 2000)
+        self.refresh_bookmark_bar()
+        target = "ブックマークバー" if location == "bar" else "ブックマーク一覧"
+        self.status_bar.showMessage(f"ブックマーク追加: {saved_title} ({target})", 2200)
 
     def delete_bookmark(self, bookmark):
         url_to_delete = bookmark.get('url')
@@ -6288,6 +6994,7 @@ class MainWindow(QMainWindow):
             return
         self.bookmarks = [b for b in self.bookmarks if b.get('url') != url_to_delete]
         self.save_bookmarks()
+        self.refresh_bookmark_bar()
 
     def _history_url_key(self, raw_url):
         qurl = QUrl.fromUserInput(str(raw_url or "").strip())
@@ -6459,8 +7166,14 @@ class MainWindow(QMainWindow):
             "workspaces": "ワークスペース",
             "search_results": "検索結果",
             "market_watch": "Market Watch",
+            "tab_insights": "タブインサイト",
+            "downloads_overview": "ダウンロード概要",
+            "recent_closed_tabs": "最近閉じたタブ",
         }
-        for key in ("kpis", "quick_actions", "recent_bookmarks", "recent_history", "workspaces", "search_results", "market_watch"):
+        for key in (
+            "kpis", "quick_actions", "recent_bookmarks", "recent_history", "workspaces",
+            "search_results", "market_watch", "tab_insights", "downloads_overview", "recent_closed_tabs"
+        ):
             cb = QCheckBox(labels.get(key, key))
             cb.setChecked(bool(self.home_card_visibility.get(key, True)))
             checks[key] = cb
@@ -6615,9 +7328,40 @@ class MainWindow(QMainWindow):
         history_count = len(self.history)
         workspaces_count = len(self.workspaces)
         snapshots_count = len(self.page_snapshots)
+        pinned_count = len(self.pinned_tabs)
 
         def safe(s):
             return html.escape(str(s or ""))
+
+        bg = "#121214" if self.theme == "dark" else "#f5f5f7"
+        card = "#1f1f22" if self.theme == "dark" else "#ffffff"
+        text = "#f0f0f0" if self.theme == "dark" else "#1c1c1e"
+        sub = "#a0a0a0" if self.theme == "dark" else "#6e6e73"
+        border = "#303036" if self.theme == "dark" else "#d1d1d6"
+
+        private_tabs = 0
+        muted_tabs = 0
+        loading_tabs = 0
+        regular_url_keys = []
+        for i in range(self.tabs.count()):
+            browser = self.tabs.widget(i)
+            if not browser:
+                continue
+            if browser.is_private:
+                private_tabs += 1
+            try:
+                if browser.page().isAudioMuted():
+                    muted_tabs += 1
+            except Exception:
+                pass
+            state = self._browser_load_state.get(id(browser), {})
+            if state.get("loading", False):
+                loading_tabs += 1
+            if not browser.is_private:
+                url_text = browser.url().toString().strip()
+                if url_text and url_text != "about:blank":
+                    regular_url_keys.append(url_text.lower())
+        duplicate_open_tabs = max(0, len(regular_url_keys) - len(set(regular_url_keys)))
 
         recent_bookmarks = "".join(
             f"<li class='item' data-search=\"{safe((b.get('title', '')) + ' ' + (b.get('url', '')))}\"><a href=\"{safe(b.get('url', ''))}\">{safe(b.get('title', 'Untitled'))}</a></li>"
@@ -6656,6 +7400,46 @@ class MainWindow(QMainWindow):
         if not market_watch_html:
             market_watch_html = "<li>-</li>"
 
+        download_panel = getattr(self.side_panel, "download_panel", None) if hasattr(self, "side_panel") else None
+        dl_summary = {"active": 0, "completed": 0, "failed": 0, "cancelled": 0, "total": 0}
+        recent_failures_html = "<li>-</li>"
+        if download_panel and hasattr(download_panel, "summary"):
+            try:
+                dl_summary = download_panel.summary()
+                failures = download_panel.recent_failures(limit=6) if hasattr(download_panel, "recent_failures") else []
+                if failures:
+                    recent_failures_html = "".join(
+                        f"<li class='item' data-search='{safe((it.filename or '') + ' ' + (it.failure_reason or '') + ' download failed')}'>"
+                        f"{safe(it.filename or 'Untitled')} <span style='color:{sub};'>{safe(it.failure_reason or '')}</span></li>"
+                        for it in failures
+                    )
+            except Exception:
+                pass
+
+        tab_insights_html = (
+            "<div class='kpis'>"
+            f"<div class='k item' data-search='pinned tabs'><div class='n'>{pinned_count}</div><div class='t'>Pinned</div></div>"
+            f"<div class='k item' data-search='private tabs'><div class='n'>{private_tabs}</div><div class='t'>Private</div></div>"
+            f"<div class='k item' data-search='muted tabs'><div class='n'>{muted_tabs}</div><div class='t'>Muted</div></div>"
+            f"<div class='k item' data-search='loading tabs progress'><div class='n'>{loading_tabs}</div><div class='t'>Loading</div></div>"
+            f"<div class='k item' data-search='duplicate tabs'><div class='n'>{duplicate_open_tabs}</div><div class='t'>Dup URLs</div></div>"
+            "</div>"
+        )
+        downloads_overview_html = (
+            "<div class='kpis'>"
+            f"<div class='k item' data-search='downloads total'><div class='n'>{int(dl_summary.get('total', 0))}</div><div class='t'>All</div></div>"
+            f"<div class='k item' data-search='downloads active'><div class='n'>{int(dl_summary.get('active', 0))}</div><div class='t'>Active</div></div>"
+            f"<div class='k item' data-search='downloads completed'><div class='n'>{int(dl_summary.get('completed', 0))}</div><div class='t'>Done</div></div>"
+            f"<div class='k item' data-search='downloads failed'><div class='n'>{int(dl_summary.get('failed', 0))}</div><div class='t'>Failed</div></div>"
+            "</div>"
+            f"<h4 style='margin:10px 0 4px 0;'>Recent Failures</h4><ul>{recent_failures_html}</ul>"
+        )
+        recent_closed_html = "".join(
+            f"<li class='item' data-search='{safe((title or '') + ' closed tab restore')}'>"
+            f"{safe(title or 'Untitled')} <span style='color:{sub};'>{safe(url or '')}</span></li>"
+            for url, title in reversed(self.closed_tabs[-8:])
+        ) or "<li>-</li>"
+
         default_quick_links = [
             ("Google", "https://www.google.com"),
             ("YouTube", "https://www.youtube.com"),
@@ -6686,12 +7470,6 @@ class MainWindow(QMainWindow):
             f"<a class='chip item search-link' data-search='{safe(name + ' ' + url)}' href='{safe(url)}'>{safe(name)}</a>"
             for name, url in quick_links
         )
-
-        bg = "#121214" if self.theme == "dark" else "#f5f5f7"
-        card = "#1f1f22" if self.theme == "dark" else "#ffffff"
-        text = "#f0f0f0" if self.theme == "dark" else "#1c1c1e"
-        sub = "#a0a0a0" if self.theme == "dark" else "#6e6e73"
-        border = "#303036" if self.theme == "dark" else "#d1d1d6"
 
         home_html = f"""
         <!doctype html>
@@ -6736,6 +7514,9 @@ class MainWindow(QMainWindow):
             {"<div class='card'><h3>Workspaces</h3><ul>" + workspace_html + "</ul></div>" if self.home_card_visibility.get("workspaces", True) else ""}
             {"<div class='card'><h3>Search Results</h3><ul id='homeSearchResults'><li>No matching results</li></ul></div>" if self.home_card_visibility.get("search_results", True) else ""}
             {"<div class='card'><h3>Market Watch</h3><ul>" + market_watch_html + "</ul></div>" if self.home_card_visibility.get("market_watch", True) else ""}
+            {"<div class='card'><h3>Tab Insights</h3>" + tab_insights_html + "</div>" if self.home_card_visibility.get("tab_insights", True) else ""}
+            {"<div class='card'><h3>Downloads Overview</h3>" + downloads_overview_html + "</div>" if self.home_card_visibility.get("downloads_overview", True) else ""}
+            {"<div class='card'><h3>Recently Closed Tabs</h3><ul>" + recent_closed_html + "</ul></div>" if self.home_card_visibility.get("recent_closed_tabs", True) else ""}
           </div>
           <script>
             (function() {{
@@ -7099,7 +7880,7 @@ class MainWindow(QMainWindow):
             ":bookmark-random / :today\n"
             ":tab-cleanup / :tab-roulette / :focus\n"
             ":session-report\n"
-            ":bookmark / :history / :tabman\n"
+            ":bookmark / :bookmarks / :history / :tabman\n"
             ":copyurl / :copytitleurl / :copymd\n"
             ":savehtml / :savepdf"
         )
@@ -7340,6 +8121,9 @@ class MainWindow(QMainWindow):
             return True
         if cmd == "bookmark":
             self.add_bookmark()
+            return True
+        if cmd in ("bookmarks", "bookmark-manage", "bkm"):
+            self.show_bookmark_manager_dialog()
             return True
         if cmd == "history":
             self.show_history_dialog()
@@ -7834,9 +8618,23 @@ class MainWindow(QMainWindow):
         self.close_current_tab(self.tabs.currentIndex())
 
     def reopen_closed_tab(self):
-        if self.closed_tabs:
+        self.restore_closed_tabs_bulk(1)
+
+    def restore_closed_tabs_bulk(self, count=5):
+        limit = max(1, int(count))
+        restored = 0
+        while self.closed_tabs and restored < limit:
             url, title = self.closed_tabs.pop()
-            self.add_new_tab(QUrl(url), title)
+            qurl = QUrl.fromUserInput(str(url or ""))
+            if not qurl.isValid() or not qurl.toString().strip():
+                continue
+            self.add_new_tab(qurl, title or "復元")
+            restored += 1
+        if restored > 0:
+            self.status_bar.showMessage(f"閉じたタブを{restored}件復元しました", 2500)
+        elif count > 1:
+            self.status_bar.showMessage("復元できる閉じたタブがありません", 2200)
+        return restored
 
     def next_tab(self):
         i = self.tabs.currentIndex()
@@ -7847,17 +8645,44 @@ class MainWindow(QMainWindow):
         self.tabs.setCurrentIndex((i - 1) % self.tabs.count())
 
     def close_other_tabs(self, index_to_keep):
+        closed = 0
         for i in range(self.tabs.count() - 1, -1, -1):
             if i != index_to_keep:
+                if i in self.pinned_tabs:
+                    continue
+                browser = self.tabs.widget(i)
+                if browser and browser.is_private:
+                    continue
                 self.close_current_tab(i)
+                closed += 1
+        if closed:
+            self.status_bar.showMessage(f"{closed}件のタブを閉じました（ピン留め/Privateは維持）", 2200)
 
     def close_tabs_to_left(self, index):
+        closed = 0
         for i in range(index - 1, -1, -1):
+            if i in self.pinned_tabs:
+                continue
+            browser = self.tabs.widget(i)
+            if browser and browser.is_private:
+                continue
             self.close_current_tab(i)
+            closed += 1
+        if closed:
+            self.status_bar.showMessage(f"左側タブを{closed}件閉じました", 2200)
 
     def close_tabs_to_right(self, index):
+        closed = 0
         for i in range(self.tabs.count() - 1, index, -1):
+            if i in self.pinned_tabs:
+                continue
+            browser = self.tabs.widget(i)
+            if browser and browser.is_private:
+                continue
             self.close_current_tab(i)
+            closed += 1
+        if closed:
+            self.status_bar.showMessage(f"右側タブを{closed}件閉じました", 2200)
 
     def navigate_back(self):
         if self.tabs.currentWidget():

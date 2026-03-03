@@ -13,3 +13,4 @@ reading_list.json
 session_state.json
 .DS_Store
 benchmark_history.json
+bookmarks.json
