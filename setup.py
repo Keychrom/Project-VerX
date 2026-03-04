@@ -6,7 +6,7 @@ from cx_Freeze import setup, Executable
 # If this value changes, Windows Installer treats it as a different product line.
 MSI_UPGRADE_CODE = "{5D11E2A9-6638-4E53-88E0-51A1F24AE8AB}"
 APP_NAME = "VERX"
-APP_VERSION = "0.8.1"
+APP_VERSION = "0.8.3"
 APP_DESCRIPTION = "VERX Application"
 
 # Dependencies are automatically detected, but it might need fine tuning.

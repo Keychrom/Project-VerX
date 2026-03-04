@@ -18,6 +18,7 @@ import platform
 import math
 import difflib
 import subprocess
+import shutil
 from collections import Counter
 from functools import partial
 from datetime import datetime
@@ -42,16 +43,75 @@ from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtGui import QAction, QKeySequence, QColor, QPalette, QFont, QIcon
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
 
-SETTINGS_FILE = "settings.json"
-BOOKMARKS_FILE = "bookmarks.json"
-HISTORY_FILE = "history.json"
-SESSION_FILE = "session.json"
-SESSION_STATE_FILE = "session_state.json"
-NOTES_FILE = "notes.json"
-SNAPSHOTS_FILE = "snapshots.json"
-WORKSPACES_FILE = "workspaces.json"
-READING_LIST_FILE = "reading_list.json"
-BENCHMARK_HISTORY_FILE = "benchmark_history.json"
+def _resolve_app_data_dir():
+    if sys.platform.startswith("win"):
+        base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+        return os.path.join(base, "VERX")
+    if sys.platform == "darwin":
+        return os.path.join(os.path.expanduser("~"), "Library", "Application Support", "VERX")
+    xdg = os.environ.get("XDG_DATA_HOME")
+    if xdg:
+        return os.path.join(xdg, "verx")
+    return os.path.join(os.path.expanduser("~"), ".local", "share", "verx")
+
+
+APP_DATA_DIR = _resolve_app_data_dir()
+SETTINGS_FILE = os.path.join(APP_DATA_DIR, "settings.json")
+BOOKMARKS_FILE = os.path.join(APP_DATA_DIR, "bookmarks.json")
+HISTORY_FILE = os.path.join(APP_DATA_DIR, "history.json")
+SESSION_FILE = os.path.join(APP_DATA_DIR, "session.json")
+SESSION_STATE_FILE = os.path.join(APP_DATA_DIR, "session_state.json")
+NOTES_FILE = os.path.join(APP_DATA_DIR, "notes.json")
+SNAPSHOTS_FILE = os.path.join(APP_DATA_DIR, "snapshots.json")
+WORKSPACES_FILE = os.path.join(APP_DATA_DIR, "workspaces.json")
+READING_LIST_FILE = os.path.join(APP_DATA_DIR, "reading_list.json")
+BENCHMARK_HISTORY_FILE = os.path.join(APP_DATA_DIR, "benchmark_history.json")
+
+
+def _ensure_data_paths_and_migrate():
+    try:
+        os.makedirs(APP_DATA_DIR, exist_ok=True)
+    except Exception:
+        return
+    names = {
+        "settings.json": SETTINGS_FILE,
+        "bookmarks.json": BOOKMARKS_FILE,
+        "history.json": HISTORY_FILE,
+        "session.json": SESSION_FILE,
+        "session_state.json": SESSION_STATE_FILE,
+        "notes.json": NOTES_FILE,
+        "snapshots.json": SNAPSHOTS_FILE,
+        "workspaces.json": WORKSPACES_FILE,
+        "reading_list.json": READING_LIST_FILE,
+        "benchmark_history.json": BENCHMARK_HISTORY_FILE,
+    }
+    app_dir = os.path.dirname(os.path.abspath(sys.argv[0] if getattr(sys, "frozen", False) else __file__))
+    legacy_dirs = [os.getcwd(), app_dir]
+    seen = set()
+    unique_dirs = []
+    for d in legacy_dirs:
+        k = os.path.normcase(os.path.abspath(d))
+        if k in seen:
+            continue
+        seen.add(k)
+        unique_dirs.append(d)
+    for legacy_name, target in names.items():
+        if os.path.exists(target):
+            continue
+        for folder in unique_dirs:
+            source = os.path.join(folder, legacy_name)
+            if os.path.normcase(os.path.abspath(source)) == os.path.normcase(os.path.abspath(target)):
+                continue
+            if not os.path.exists(source):
+                continue
+            try:
+                shutil.copy2(source, target)
+            except Exception:
+                pass
+            break
+
+
+_ensure_data_paths_and_migrate()
 DEFAULT_URL = "https://www.google.com"
 DEFAULT_STOCK_SYMBOLS = ["AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "TSLA", "BRK-B"]
 APP_VERSION = "5.0.0"
@@ -498,7 +558,7 @@ UI_TEXT_PAIRS = [
     ("🌐 <b>i18n強化</b> - 日本語/英語の表示を広範囲で統一<br>", "🌐 <b>Improved i18n</b> - More consistent Japanese/English localization<br>"),
     ("🧭 <b>初回セットアップウィザード</b> - Next/Back形式で初期設定を案内<br>", "🧭 <b>First-run Setup Wizard</b> - Guided initial setup with Next/Back flow<br>"),
     ("技術情報", "Technical Information"),
-    ("v0.8.1の新機能", "New in v0.8.1"),
+    ("v0.8.3の新機能", "New in v0.8.3"),
     ("最新の新機能", "Latest Features"),
     ("クレジットとライセンス", "Credits and License"),
     ("キーボードショートカット", "Keyboard Shortcuts"),
@@ -1229,8 +1289,14 @@ class UrlRequestInterceptor(QWebEngineUrlRequestInterceptor):
     def __init__(self, ad_blocker, parent=None):
         super().__init__(parent)
         self.ad_blocker = ad_blocker
+        self.send_do_not_track = False
+
+    def set_do_not_track(self, enabled):
+        self.send_do_not_track = bool(enabled)
 
     def interceptRequest(self, info):
+        if self.send_do_not_track:
+            info.setHttpHeader(b"DNT", b"1")
         if self.ad_blocker.should_block(info):
             info.block(True)
 
@@ -1252,6 +1318,9 @@ class AdBlocker(QWidget):
         self.blocklist_urls = urls
         if self.is_enabled:
             self.load_blocklists()
+
+    def set_do_not_track(self, enabled):
+        self.interceptor.set_do_not_track(enabled)
 
     def apply_to_profile(self):
         profile = QWebEngineProfile.defaultProfile()
@@ -5817,6 +5886,7 @@ class MainWindow(QMainWindow):
 
         self.ad_blocker.set_enabled(self.adblock_enabled)
         self.ad_blocker.set_blocklists(self.adblock_lists)
+        self.ad_blocker.set_do_not_track(self.do_not_track)
 
     def save_settings(self):
         settings = {
@@ -6166,6 +6236,7 @@ class MainWindow(QMainWindow):
 
             self.ad_blocker.set_enabled(self.adblock_enabled)
             self.ad_blocker.set_blocklists(self.adblock_lists)
+            self.ad_blocker.set_do_not_track(self.do_not_track)
 
             # テーマ変更
             if old_theme != self.theme:
@@ -7622,6 +7693,7 @@ class MainWindow(QMainWindow):
             self.save_settings()
             self.ad_blocker.set_enabled(self.adblock_enabled)
             self.ad_blocker.set_blocklists(self.adblock_lists)
+            self.ad_blocker.set_do_not_track(self.do_not_track)
             if old_theme != self.theme:
                 self.apply_theme()
             if self.show_status_bar_setting:
@@ -9306,10 +9378,6 @@ class MainWindow(QMainWindow):
 if __name__ == "__main__":
     app = QApplication(sys.argv)
     startup_theme, startup_accent = load_startup_theme_from_file()
-    if startup_theme == "light":
-        app.setStyleSheet(themed_stylesheet(LIGHT_STYLESHEET, startup_accent))
-    else:
-        app.setStyleSheet(themed_stylesheet(DARK_STYLESHEET, startup_accent))
     splash_style = load_startup_splash_style_from_file()
 
     splash = None
@@ -9470,5 +9538,9 @@ if __name__ == "__main__":
     window = MainWindow(startup_progress_callback=update_startup_progress)
     if splash is not None:
         splash.close()
+    if startup_theme == "light":
+        app.setStyleSheet(themed_stylesheet(LIGHT_STYLESHEET, startup_accent))
+    else:
+        app.setStyleSheet(themed_stylesheet(DARK_STYLESHEET, startup_accent))
     window.show()
     sys.exit(app.exec())
