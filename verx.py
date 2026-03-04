@@ -17,6 +17,7 @@ import statistics
 import platform
 import math
 import difflib
+import subprocess
 from collections import Counter
 from functools import partial
 from datetime import datetime
@@ -53,6 +54,15 @@ READING_LIST_FILE = "reading_list.json"
 BENCHMARK_HISTORY_FILE = "benchmark_history.json"
 DEFAULT_URL = "https://www.google.com"
 DEFAULT_STOCK_SYMBOLS = ["AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "TSLA", "BRK-B"]
+APP_VERSION = "5.0.0"
+DEFAULT_UPDATE_REPO = "Keychrom/Project-VerX"
+DEFAULT_UPDATE_CHECK_INTERVAL_HOURS = 12
+DEFAULT_UPDATER_CANDIDATES = (
+    "verx_updater.exe",
+    "updater.exe",
+    "verx_updater.py",
+    "updater.py",
+)
 
 MAX_HISTORY_ENTRIES = 1000
 MAX_SESSION_RESTORE_TABS = 120
@@ -105,6 +115,24 @@ STARTUP_SPLASH_STYLES = (
     "mono",
     "none",
 )
+
+
+def _version_tuple(value):
+    nums = re.findall(r"\d+", str(value or ""))
+    if not nums:
+        return ()
+    return tuple(int(x) for x in nums[:4])
+
+
+def _is_newer_version(latest, current):
+    latest_key = _version_tuple(latest)
+    current_key = _version_tuple(current)
+    if not latest_key or not current_key:
+        return False
+    size = max(len(latest_key), len(current_key), 3)
+    latest_key += (0,) * (size - len(latest_key))
+    current_key += (0,) * (size - len(current_key))
+    return latest_key > current_key
 
 
 def normalize_startup_splash_style(value):
@@ -470,7 +498,7 @@ UI_TEXT_PAIRS = [
     ("🌐 <b>i18n強化</b> - 日本語/英語の表示を広範囲で統一<br>", "🌐 <b>Improved i18n</b> - More consistent Japanese/English localization<br>"),
     ("🧭 <b>初回セットアップウィザード</b> - Next/Back形式で初期設定を案内<br>", "🧭 <b>First-run Setup Wizard</b> - Guided initial setup with Next/Back flow<br>"),
     ("技術情報", "Technical Information"),
-    ("v0.8の新機能", "New in v0.8"),
+    ("v0.8.1の新機能", "New in v0.8.1"),
     ("最新の新機能", "Latest Features"),
     ("クレジットとライセンス", "Credits and License"),
     ("キーボードショートカット", "Keyboard Shortcuts"),
@@ -1315,7 +1343,7 @@ class AboutTab(QWidget):
         title_text_layout.setSpacing(0)
         title_label = QLabel("VERX")
         title_label.setStyleSheet("font-size: 24pt; font-weight: bold;")
-        version_label = QLabel("Version 5")
+        version_label = QLabel(f"Version {APP_VERSION}")
         version_label.setStyleSheet("font-size: 10pt; color: #a0a0a0;")
         title_text_layout.addWidget(title_label)
         title_text_layout.addWidget(version_label)
@@ -4911,6 +4939,67 @@ class SidePanel(QWidget):
             self.panel_tabs.setCurrentWidget(self.tools_panel)
         return self.tools_panel
 
+
+class UpdateCheckWorker(QThread):
+    update_available = Signal(dict)
+    up_to_date = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, current_version, repo, parent=None):
+        super().__init__(parent)
+        self.current_version = str(current_version or "")
+        self.repo = str(repo or "").strip()
+
+    def run(self):
+        if not self.repo:
+            self.failed.emit("GitHubリポジトリ設定が空です。")
+            return
+        api_url = f"https://api.github.com/repos/{self.repo}/releases/latest"
+        try:
+            req = Request(
+                api_url,
+                headers={
+                    "Accept": "application/vnd.github+json",
+                    "User-Agent": f"VerX/{APP_VERSION}",
+                },
+            )
+            with urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if not isinstance(data, dict):
+                self.failed.emit("GitHubレスポンスが不正です。")
+                return
+            latest_tag = str(data.get("tag_name") or data.get("name") or "").strip()
+            release_url = str(data.get("html_url") or "").strip()
+            assets = data.get("assets")
+            if not isinstance(assets, list):
+                assets = []
+            first_asset_url = ""
+            first_asset_name = ""
+            for item in assets:
+                if not isinstance(item, dict):
+                    continue
+                dl = str(item.get("browser_download_url") or "").strip()
+                if dl:
+                    first_asset_url = dl
+                    first_asset_name = str(item.get("name") or "").strip()
+                    break
+            if not latest_tag:
+                self.failed.emit("最新バージョンのタグ取得に失敗しました。")
+                return
+            payload = {
+                "latest_version": latest_tag,
+                "release_url": release_url,
+                "asset_url": first_asset_url,
+                "asset_name": first_asset_name,
+                "repo": self.repo,
+            }
+            if _is_newer_version(latest_tag, self.current_version):
+                self.update_available.emit(payload)
+            else:
+                self.up_to_date.emit(latest_tag)
+        except Exception as e:
+            self.failed.emit(str(e))
+
 # ============================================================
 # メインウィンドウ
 # ============================================================
@@ -4958,6 +5047,14 @@ class MainWindow(QMainWindow):
             "documents": [".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt"],
             "archives": [".zip", ".rar", ".7z", ".tar", ".gz"],
         }
+        self.app_version = APP_VERSION
+        self.update_repo = DEFAULT_UPDATE_REPO
+        self.auto_check_updates = True
+        self.update_check_interval_hours = DEFAULT_UPDATE_CHECK_INTERVAL_HOURS
+        self.last_update_check_ts = 0.0
+        self.updater_path = ""
+        self._update_check_worker = None
+        self._update_check_manual = False
         self._session_dirty = False
         self._crash_recovered = False
 
@@ -5113,6 +5210,7 @@ class MainWindow(QMainWindow):
         self.session_timer.setInterval(15000)
         self.session_timer.timeout.connect(lambda: self.save_session(dirty=True))
         self.session_timer.start()
+        QTimer.singleShot(3500, lambda: self.check_for_updates(manual=False))
         if not self.onboarding_completed:
             QTimer.singleShot(0, self.show_welcome_and_initial_settings)
         self._report_startup_progress(100, "起動完了")
@@ -5124,6 +5222,109 @@ class MainWindow(QMainWindow):
             self._startup_progress_callback(int(value), str(message))
         except Exception:
             pass
+
+    def _find_updater_path(self):
+        configured = str(self.updater_path or "").strip()
+        if configured and os.path.exists(configured):
+            return configured
+        app_dir = os.path.dirname(os.path.abspath(__file__))
+        for name in DEFAULT_UPDATER_CANDIDATES:
+            candidate = os.path.join(app_dir, name)
+            if os.path.exists(candidate):
+                return candidate
+        return ""
+
+    def _launch_updater(self, payload):
+        payload = payload if isinstance(payload, dict) else {}
+        updater = self._find_updater_path()
+        latest = str(payload.get("latest_version", "") or "").strip()
+        release_url = str(payload.get("release_url", "") or "").strip()
+        if updater:
+            args = [
+                "--repo", str(self.update_repo or DEFAULT_UPDATE_REPO),
+                "--current-version", self.app_version,
+                "--latest-version", latest,
+                "--release-url", release_url,
+            ]
+            cmd = [updater] + args
+            if updater.lower().endswith(".py"):
+                cmd = [sys.executable, updater] + args
+            try:
+                subprocess.Popen(cmd, cwd=os.path.dirname(updater) or None)
+                self.status_bar.showMessage("アップデーターを起動しました", 2500)
+                return True
+            except Exception as e:
+                QMessageBox.warning(self, "アップデーター起動失敗", f"アップデーターを起動できませんでした。\n{e}")
+        if release_url:
+            self.add_new_tab(QUrl(release_url), f"Update {latest or ''}".strip())
+        QMessageBox.information(
+            self,
+            "アップデーター未検出",
+            "アップデーター本体が見つからないため、リリースページを開きました。"
+        )
+        return False
+
+    def _should_auto_check_updates(self):
+        if not self.auto_check_updates:
+            return False
+        if not str(self.update_repo or "").strip():
+            return False
+        now_ts = time.time()
+        interval_sec = max(3600, int(self.update_check_interval_hours * 3600))
+        return (now_ts - float(self.last_update_check_ts or 0.0)) >= interval_sec
+
+    def check_for_updates(self, manual=False):
+        if self._update_check_worker is not None and self._update_check_worker.isRunning():
+            if manual:
+                self.status_bar.showMessage("アップデート確認を実行中です", 1800)
+            return
+        if not manual and not self._should_auto_check_updates():
+            return
+        self._update_check_manual = bool(manual)
+        self.last_update_check_ts = time.time()
+        self.save_settings()
+        self._update_check_worker = UpdateCheckWorker(self.app_version, self.update_repo, self)
+        self._update_check_worker.update_available.connect(self._on_update_available)
+        self._update_check_worker.up_to_date.connect(self._on_update_up_to_date)
+        self._update_check_worker.failed.connect(self._on_update_check_failed)
+        self._update_check_worker.finished.connect(self._on_update_check_finished)
+        self._update_check_worker.start()
+        if manual:
+            self.status_bar.showMessage("アップデートを確認しています...", 2000)
+
+    def _on_update_check_finished(self):
+        if self._update_check_worker is not None:
+            self._update_check_worker.deleteLater()
+            self._update_check_worker = None
+
+    def _on_update_up_to_date(self, latest):
+        if self._update_check_manual:
+            current = self.app_version
+            QMessageBox.information(
+                self,
+                "アップデート確認",
+                f"現在のバージョンは最新です。\nCurrent: {current}\nLatest: {latest}"
+            )
+
+    def _on_update_check_failed(self, message):
+        if self._update_check_manual:
+            QMessageBox.warning(self, "アップデート確認失敗", f"更新確認に失敗しました。\n{message}")
+
+    def _on_update_available(self, payload):
+        latest = str(payload.get("latest_version", "") or "").strip()
+        current = self.app_version
+        release_url = str(payload.get("release_url", "") or "").strip()
+        text = (
+            "新しいバージョンを検出しました。\n"
+            f"Current: {current}\n"
+            f"Latest: {latest}\n\n"
+            "アップデーターを起動しますか？"
+        )
+        if release_url:
+            text += f"\n\nRelease: {release_url}"
+        answer = QMessageBox.question(self, "アップデートがあります", text, QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        if answer == QMessageBox.Yes:
+            self._launch_updater(payload)
 
     # ============================================================
     # セットアップ
@@ -5346,6 +5547,9 @@ class MainWindow(QMainWindow):
         stock_action = QAction(qta.icon('fa5s.chart-line'), "株価表示ツール", self)
         stock_action.triggered.connect(self.open_stock_quotes_tool)
         tools_menu.addAction(stock_action)
+        update_action = QAction(qta.icon('fa5s.cloud-download-alt'), "アップデートを確認", self)
+        update_action.triggered.connect(lambda: self.check_for_updates(manual=True))
+        tools_menu.addAction(update_action)
         bulk_open_action = QAction(qta.icon('fa5s.stream'), "バルクURLオープナー", self)
         bulk_open_action.triggered.connect(self.open_bulk_url_dialog)
         tools_menu.addAction(bulk_open_action)
@@ -5579,6 +5783,21 @@ class MainWindow(QMainWindow):
                 self.stock_favorites = self._sanitize_stock_favorites(
                     settings.get('stock_favorites', DEFAULT_STOCK_SYMBOLS[:6])
                 )
+                self.auto_check_updates = bool(settings.get('auto_check_updates', True))
+                self.update_repo = str(settings.get('update_repo', DEFAULT_UPDATE_REPO) or DEFAULT_UPDATE_REPO).strip()
+                if not self.update_repo:
+                    self.update_repo = DEFAULT_UPDATE_REPO
+                try:
+                    self.update_check_interval_hours = max(
+                        1, int(settings.get('update_check_interval_hours', DEFAULT_UPDATE_CHECK_INTERVAL_HOURS))
+                    )
+                except Exception:
+                    self.update_check_interval_hours = DEFAULT_UPDATE_CHECK_INTERVAL_HOURS
+                try:
+                    self.last_update_check_ts = float(settings.get('last_update_check_ts', 0.0) or 0.0)
+                except Exception:
+                    self.last_update_check_ts = 0.0
+                self.updater_path = str(settings.get('updater_path', '') or '').strip()
         except (FileNotFoundError, json.JSONDecodeError) as e:
             print(f"Settings load failed: {e}, using defaults")
             self.adblock_enabled = True
@@ -5590,6 +5809,11 @@ class MainWindow(QMainWindow):
             self.stock_favorites = DEFAULT_STOCK_SYMBOLS[:6]
             self.download_auto_sort_enabled = False
             self.startup_splash_style = "studio_nosa"
+            self.auto_check_updates = True
+            self.update_repo = DEFAULT_UPDATE_REPO
+            self.update_check_interval_hours = DEFAULT_UPDATE_CHECK_INTERVAL_HOURS
+            self.last_update_check_ts = 0.0
+            self.updater_path = ""
 
         self.ad_blocker.set_enabled(self.adblock_enabled)
         self.ad_blocker.set_blocklists(self.adblock_lists)
@@ -5619,6 +5843,11 @@ class MainWindow(QMainWindow):
             'stock_favorites': self.stock_favorites,
             'download_auto_sort_enabled': self.download_auto_sort_enabled,
             'download_auto_sort_rules': self.download_auto_sort_rules,
+            'auto_check_updates': self.auto_check_updates,
+            'update_repo': self.update_repo,
+            'update_check_interval_hours': self.update_check_interval_hours,
+            'last_update_check_ts': self.last_update_check_ts,
+            'updater_path': self.updater_path,
         }
         try:
             with open(SETTINGS_FILE, 'w') as f:
@@ -8128,6 +8357,7 @@ class MainWindow(QMainWindow):
             ":download-sort\n"
             ":benchmark\n"
             ":stock [symbol]\n"
+            ":update\n"
             ":bulkopen\n"
             ":tabhealth\n"
             ":readtime\n"
@@ -8238,6 +8468,9 @@ class MainWindow(QMainWindow):
             return True
         if cmd == "stock":
             self.open_stock_quotes_tool(arg)
+            return True
+        if cmd in ("update", "updates", "check-update"):
+            self.check_for_updates(manual=True)
             return True
         if cmd in ("bulkopen", "bulk-open", "openmany"):
             self.open_bulk_url_dialog()

@@ -41,11 +41,42 @@ python verx.py
 python setup.py build
 ```
 
-Windows 向け MSI を作る場合:
+Windows 向け MSI を作る場合（標準MSI UI）:
 
 ```bash
 python setup.py bdist_msi
 ```
+
+## モダン見た目の Windows インストーラー（Inno Setup）
+
+`cx_Freeze` の MSI UI は Windows Installer 標準のため外観カスタマイズが限定的です。  
+見た目を新しくしたい場合は Inno Setup を利用します。
+
+### 事前準備
+
+1. Inno Setup 6 をインストール
+2. `ISCC.exe` が PATH に無い場合は環境変数 `INNO_SETUP_ISCC` にフルパスを設定
+
+### ビルド
+
+```bash
+py scripts/build_installer.py
+```
+
+または:
+
+```bash
+build_installer.bat
+```
+
+生成物:
+
+- `dist/VERX-Setup-<version>.exe`
+
+補足:
+
+- Inno Setup スクリプトは `installer/VERX.iss`
+- バージョンは `setup.py` の `APP_VERSION` を参照
 
 ## データ保存ファイル
 
