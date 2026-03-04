@@ -124,6 +124,21 @@ def load_startup_splash_style_from_file():
         pass
     return "studio_nosa"
 
+
+def load_startup_theme_from_file():
+    theme = "dark"
+    accent = "#af52de"
+    try:
+        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            if str(data.get("theme", "dark")).strip().lower() == "light":
+                theme = "light"
+            accent = _normalize_hex_color(data.get("accent_color", accent))
+    except Exception:
+        pass
+    return theme, accent
+
 I18N = {
     "ja": {
         "settings_title": "設定",
@@ -455,7 +470,7 @@ UI_TEXT_PAIRS = [
     ("🌐 <b>i18n強化</b> - 日本語/英語の表示を広範囲で統一<br>", "🌐 <b>Improved i18n</b> - More consistent Japanese/English localization<br>"),
     ("🧭 <b>初回セットアップウィザード</b> - Next/Back形式で初期設定を案内<br>", "🧭 <b>First-run Setup Wizard</b> - Guided initial setup with Next/Back flow<br>"),
     ("技術情報", "Technical Information"),
-    ("v0.8の新機能", "New in v0.8"),
+    ("v0.9の新機能", "New in v0.9"),
     ("最新の新機能", "Latest Features"),
     ("クレジットとライセンス", "Credits and License"),
     ("キーボードショートカット", "Keyboard Shortcuts"),
@@ -1278,14 +1293,29 @@ class AboutTab(QWidget):
 
         title_layout = QHBoxLayout()
         icon_label = QLabel()
-        icon_label.setPixmap(qta.icon('fa5s.globe-americas').pixmap(QSize(64, 64)))
+        app_dir = os.path.dirname(os.path.abspath(__file__))
+        ico_candidates = [
+            os.path.join(app_dir, "verx.ico"),
+            os.path.join(app_dir, "VERX.ico"),
+        ]
+        icon_pixmap = None
+        for ico_path in ico_candidates:
+            if not os.path.exists(ico_path):
+                continue
+            candidate = QIcon(ico_path).pixmap(QSize(64, 64))
+            if not candidate.isNull():
+                icon_pixmap = candidate
+                break
+        if icon_pixmap is None:
+            icon_pixmap = qta.icon('fa5s.globe-americas').pixmap(QSize(64, 64))
+        icon_label.setPixmap(icon_pixmap)
         title_layout.addWidget(icon_label)
 
         title_text_layout = QVBoxLayout()
         title_text_layout.setSpacing(0)
         title_label = QLabel("VERX")
         title_label.setStyleSheet("font-size: 24pt; font-weight: bold;")
-        version_label = QLabel("Version 4")
+        version_label = QLabel("Version 5")
         version_label.setStyleSheet("font-size: 10pt; color: #a0a0a0;")
         title_text_layout.addWidget(title_label)
         title_text_layout.addWidget(version_label)
@@ -3042,7 +3072,7 @@ class BenchmarkDialog(QDialog):
         row.addWidget(self.export_btn)
         close_btn = QPushButton("閉じる")
         close_btn.setObjectName("secondary_btn")
-        close_btn.clicked.connect(self.accept)
+        close_btn.clicked.connect(self.close)
         row.addWidget(close_btn)
         layout.addLayout(row)
         self.last_report = ""
@@ -3054,6 +3084,25 @@ class BenchmarkDialog(QDialog):
         self._bench_mode = None
         self._bench_factor = None
         self._update_eta()
+
+    def reject(self):
+        self.close()
+
+    def closeEvent(self, event):
+        worker = self._benchmark_worker
+        if worker is not None and worker.isRunning():
+            self._cancel_requested = True
+            self.cancel_btn.setEnabled(False)
+            self.compare_label.setText("比較: 中断中...")
+            deadline = time.time() + 3.0
+            while worker.isRunning() and time.time() < deadline:
+                worker.wait(50)
+                QApplication.processEvents()
+            if worker.isRunning():
+                QMessageBox.information(self, "中断中", "ベンチマーク停止待機中です。少し待ってから閉じてください。")
+                event.ignore()
+                return
+        event.accept()
 
     def request_cancel_benchmark(self):
         self._cancel_requested = True
@@ -3518,6 +3567,7 @@ class SettingsDialog(QDialog):
 
         self.layout = QVBoxLayout(self)
         tab_widget = QTabWidget(self)
+        self.tab_widget = tab_widget
         self.layout.addWidget(tab_widget)
 
         general_tab = QWidget()
@@ -3534,7 +3584,7 @@ class SettingsDialog(QDialog):
         tab_widget.addTab(privacy_tab, i18n_text(self.language, "tab_privacy", "プライバシー"))
         tab_widget.addTab(tools_tab, i18n_text(self.language, "tab_tools", "ツール"))
         tab_widget.addTab(release_notes_tab, i18n_text(self.language, "tab_new_features", "新機能一覧"))
-        tab_widget.addTab(about_tab_page, i18n_text(self.language, "tab_about", "VERXについて"))
+        self.about_tab_index = tab_widget.addTab(about_tab_page, i18n_text(self.language, "tab_about", "VERXについて"))
 
         # --- General Tab ---
         general_layout = QFormLayout(general_tab)
@@ -3545,7 +3595,7 @@ class SettingsDialog(QDialog):
         general_layout.addRow(i18n_text(self.language, "label_new_tab_url", "新規タブURL:"), self.new_tab_url_input)
 
         self.search_engine_combo = QComboBox()
-        self.search_engine_combo.addItems(["Google", "DuckDuckGo", "Bing", "Yahoo"])
+        self.search_engine_combo.addItems(["Google", "DuckDuckGo", "Bing", "Yahoo", "Yahoo Japan"])
         search_engine = self.settings.get('search_engine', 'Google')
         idx = self.search_engine_combo.findText(search_engine)
         if idx >= 0:
@@ -3807,20 +3857,15 @@ class SettingsDialog(QDialog):
         today_group = QGroupBox("今日の実装・強化一覧")
         today_layout = QVBoxLayout(today_group)
         today_label = QLabel(
-            "• ページ読み込みの進捗表示を強化（% + 経過秒 + 進捗バー）<br>"
-            "• 起動スプラッシュを複数スタイル化（none含む）と起動ログ表示を追加<br>"
-            "• セッション復元を強化（URL正規化 / 重複排除 / 上限復元）<br>"
-            "• 履歴の重複判定をURL正規化ベースに改善<br>"
-            "• URLバーを強化（検索プレフィックス g/ddg/b/y/yt/gh/wiki）<br>"
-            "• ヘルプページを新設し、設定とVERXについての間に導線追加<br>"
-            "• ヘルプ内検索・ショートカット・URLコマンド一覧を拡充（F1 / :guide / :commands など）<br>"
-            "• ベンチマークを非同期化し、中断ボタンと進行表示を追加<br>"
-            "• タブ管理を強化（複数選択一括操作、重複整理、複数復元）<br>"
-            "• VerX Homeを実用強化（Tab Insights / Downloads Overview / Recently Closed Tabs）<br>"
-            "• ダウンロード機能を強化（履歴検索、状態フィルタ、失敗理由表示、再試行）<br>"
-            "• ブックマークバーを追加（空なら自動非表示、保存先選択対応）<br>"
-            "• ブックマーク管理画面を追加（検索 / 編集 / 削除 / 保存先切替）<br>"
-            "• サイドパネルにブックマーク/履歴タブを追加（メモ, ダウンロード, ブックマーク, 履歴, Tools Hub）"
+            "• ベンチマーク実行中の閉じる操作を安全化（中断要求・停止待機を追加）<br>"
+            "• 起動時テーマ適用を改善（設定のライト/ダーク + アクセント色を起動直後から反映）<br>"
+            "• 縦タブ幅の仕様を修正（タイトル長で変動しない固定幅化、設定値を直接反映）<br>"
+            "• URLバーの `verx://home` / `verx://dashboard` / `verx://help` 手入力をサポート<br>"
+            "• メニューの「VERXについて」を修正（設定ダイアログのAboutタブを正しく開く）<br>"
+            "• VerX Homeのi18nを再設計（Tab Insights等の文言崩れ・英日混在を解消）<br>"
+            "• Recently Closed Tabsを改善（カード内リンクをクリックで再オープン可能に）<br>"
+            "• 株価表示ツールを堅牢化（Yahoo取得フォールバック + 失敗理由表示）<br>"
+            "• 設定 > VerXについて のロゴ表示を改善（`verx.ico` / `VERX.ico` を優先表示）"
         )
         today_label.setWordWrap(True)
         today_layout.addWidget(today_label)
@@ -3989,7 +4034,7 @@ class OnboardingWizardDialog(QDialog):
         form.addRow(i18n_text(self.language, "label_new_tab_url", "新規タブURL:"), self.new_tab_url_input)
 
         self.search_engine_combo = QComboBox()
-        self.search_engine_combo.addItems(["Google", "DuckDuckGo", "Bing", "Yahoo"])
+        self.search_engine_combo.addItems(["Google", "DuckDuckGo", "Bing", "Yahoo", "Yahoo Japan"])
         search_engine = self.settings.get('search_engine', 'Google')
         idx = self.search_engine_combo.findText(search_engine)
         if idx >= 0:
@@ -4594,6 +4639,19 @@ class FindWidget(QWidget):
             super().keyPressEvent(event)
 
 class HorizontalLabelTabBar(QTabBar):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._side_tab_width = 200
+
+    def set_side_tab_width(self, width):
+        try:
+            w = int(width)
+        except Exception:
+            w = 200
+        self._side_tab_width = max(80, min(w, 400))
+        self.updateGeometry()
+        self.update()
+
     def _is_side_position(self):
         return self.shape() in (
             QTabBar.Shape.RoundedWest,
@@ -4627,10 +4685,7 @@ class HorizontalLabelTabBar(QTabBar):
         size = super().tabSizeHint(index)
         if not self._is_side_position():
             return size
-        text_width = self.fontMetrics().horizontalAdvance(self.tabText(index) or "")
-        icon_width = 18 if not self.tabIcon(index).isNull() else 0
-        close_width = 20 if self.tabsClosable() else 0
-        width = max(150, min(300, text_width + icon_width + close_width + 34))
+        width = max(80, min(int(self._side_tab_width), 400))
         return QSize(width, 32)
 
     def resizeEvent(self, event):
@@ -5852,11 +5907,8 @@ class MainWindow(QMainWindow):
         dialog = SettingsDialog(self, settings=current_settings)
 
         if open_to_tab == "about":
-            tab_widget = dialog.findChild(QTabWidget)
-            for i in range(tab_widget.count()):
-                if "About" in tab_widget.tabText(i):
-                    tab_widget.setCurrentIndex(i)
-                    break
+            if hasattr(dialog, "tab_widget") and hasattr(dialog, "about_tab_index"):
+                dialog.tab_widget.setCurrentIndex(int(dialog.about_tab_index))
 
         if dialog.exec():
             new_settings = dialog.get_settings()
@@ -6002,13 +6054,16 @@ class MainWindow(QMainWindow):
     def apply_tab_bar_style(self):
         if not hasattr(self, 'tabs') or not self.tabs:
             return
+        tab_bar = self.tabs.tabBar()
+        if hasattr(tab_bar, "set_side_tab_width"):
+            tab_bar.set_side_tab_width(int(self.max_tab_width))
         is_vertical = self.tab_bar_position in ('left', 'right')
         if is_vertical:
-            vertical_max = max(150, min(int(self.max_tab_width), 300))
+            vertical_width = max(80, min(int(self.max_tab_width), 400))
             style = (
                 "QTabBar::tab { "
-                f"max-width: {vertical_max}px; "
-                "min-width: 150px; "
+                f"max-width: {vertical_width}px; "
+                f"min-width: {vertical_width}px; "
                 "min-height: 30px; "
                 "max-height: 34px; "
                 "padding: 4px 24px 4px 10px; "
@@ -6721,25 +6776,52 @@ class MainWindow(QMainWindow):
         if not clean:
             return {}
         query = ",".join(clean[:30])
-        url = f"https://query1.finance.yahoo.com/v7/finance/quote?symbols={quote(query)}"
-        req = Request(url, headers={"User-Agent": "VerX/1.0"})
-        try:
-            with urlopen(req, timeout=8) as resp:
-                payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
-        except Exception:
-            return {}
-        results = payload.get("quoteResponse", {}).get("result", [])
-        out = {}
-        if not isinstance(results, list):
-            return out
-        for item in results:
-            if not isinstance(item, dict):
+        endpoints = [
+            f"https://query1.finance.yahoo.com/v7/finance/quote?symbols={quote(query)}",
+            f"https://query2.finance.yahoo.com/v7/finance/quote?symbols={quote(query)}",
+        ]
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36"
+            ),
+            "Accept": "application/json,text/plain,*/*",
+            "Accept-Language": "ja,en-US;q=0.9,en;q=0.8",
+            "Referer": "https://finance.yahoo.com/",
+        }
+        last_error = ""
+        for url in endpoints:
+            req = Request(url, headers=headers)
+            try:
+                with urlopen(req, timeout=10) as resp:
+                    payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            except Exception as e:
+                last_error = str(e)
                 continue
-            symbol = self._normalize_stock_symbol(item.get("symbol", ""))
-            if not symbol:
+
+            results = payload.get("quoteResponse", {}).get("result", [])
+            if not isinstance(results, list):
+                last_error = "invalid response format"
                 continue
-            out[symbol] = item
-        return out
+
+            out = {}
+            for item in results:
+                if not isinstance(item, dict):
+                    continue
+                symbol = self._normalize_stock_symbol(item.get("symbol", ""))
+                if not symbol:
+                    continue
+                out[symbol] = item
+            if out:
+                self._last_stock_fetch_error = ""
+                return out
+
+            quote_error = payload.get("quoteResponse", {}).get("error")
+            if quote_error:
+                last_error = str(quote_error)
+
+        self._last_stock_fetch_error = last_error or "no quote data"
+        return {}
 
     def open_stock_quotes_tool(self, prefill_symbol=""):
         if not self.require_tool_feature('stock_tools', "株価表示ツール"):
@@ -6848,7 +6930,14 @@ class MainWindow(QMainWindow):
                 table.setItem(row, 4, QTableWidgetItem(market_state))
                 table.setItem(row, 5, QTableWidgetItem(t))
             ok_count = sum(1 for s in symbols if s in quotes)
-            status.setText(f"{ok_count}/{len(symbols)} 件の株価を表示しました。")
+            if ok_count == 0:
+                err = str(getattr(self, "_last_stock_fetch_error", "") or "").strip()
+                if err:
+                    status.setText(f"株価取得に失敗しました: {err}")
+                else:
+                    status.setText("株価取得に失敗しました。時間を置いて再試行してください。")
+            else:
+                status.setText(f"{ok_count}/{len(symbols)} 件の株価を表示しました。")
 
         def do_search():
             symbols = parse_symbols(input_edit.text())
@@ -7333,6 +7422,39 @@ class MainWindow(QMainWindow):
         def safe(s):
             return html.escape(str(s or ""))
 
+        is_ja = self.language == "ja"
+        home_text = {
+            "title": "VerXホーム" if is_ja else "VerX Home",
+            "subtitle": "ローカル検索付きの統合ホーム/ダッシュボード。" if is_ja else "Unified Home + Dashboard with local search.",
+            "search_placeholder": "カード・リンク・ブックマーク・履歴を検索..." if is_ja else "Search cards, links, bookmarks, history...",
+            "web_search": "Web検索" if is_ja else "Web Search",
+            "open_tabs": "開いているタブ" if is_ja else "Open Tabs",
+            "regular_tabs": "通常タブ" if is_ja else "Regular Tabs",
+            "bookmarks": "ブックマーク" if is_ja else "Bookmarks",
+            "history_items": "履歴件数" if is_ja else "History Items",
+            "workspaces": "ワークスペース" if is_ja else "Workspaces",
+            "snapshots": "スナップショット" if is_ja else "Snapshots",
+            "quick_actions": "クイックアクション" if is_ja else "Quick Actions",
+            "recent_bookmarks": "最近のブックマーク" if is_ja else "Recent Bookmarks",
+            "recent_history": "最近の履歴" if is_ja else "Recent History",
+            "search_results": "検索結果" if is_ja else "Search Results",
+            "no_matching_results": "一致する項目はありません" if is_ja else "No matching results",
+            "market_watch": "マーケットウォッチ" if is_ja else "Market Watch",
+            "tab_insights": "タブインサイト" if is_ja else "Tab Insights",
+            "downloads_overview": "ダウンロード概要" if is_ja else "Downloads Overview",
+            "recent_failures": "最近の失敗" if is_ja else "Recent Failures",
+            "recent_closed_tabs": "最近閉じたタブ" if is_ja else "Recently Closed Tabs",
+            "pinned": "ピン留め済み" if is_ja else "Pinned",
+            "private": "プライベート" if is_ja else "Private",
+            "muted": "ミュート中" if is_ja else "Muted",
+            "loading": "読み込み中" if is_ja else "Loading",
+            "dup_urls": "重複URL" if is_ja else "Dup URLs",
+            "all": "合計" if is_ja else "All",
+            "active": "進行中" if is_ja else "Active",
+            "done": "完了" if is_ja else "Done",
+            "failed": "失敗" if is_ja else "Failed",
+        }
+
         bg = "#121214" if self.theme == "dark" else "#f5f5f7"
         card = "#1f1f22" if self.theme == "dark" else "#ffffff"
         text = "#f0f0f0" if self.theme == "dark" else "#1c1c1e"
@@ -7418,25 +7540,28 @@ class MainWindow(QMainWindow):
 
         tab_insights_html = (
             "<div class='kpis'>"
-            f"<div class='k item' data-search='pinned tabs'><div class='n'>{pinned_count}</div><div class='t'>Pinned</div></div>"
-            f"<div class='k item' data-search='private tabs'><div class='n'>{private_tabs}</div><div class='t'>Private</div></div>"
-            f"<div class='k item' data-search='muted tabs'><div class='n'>{muted_tabs}</div><div class='t'>Muted</div></div>"
-            f"<div class='k item' data-search='loading tabs progress'><div class='n'>{loading_tabs}</div><div class='t'>Loading</div></div>"
-            f"<div class='k item' data-search='duplicate tabs'><div class='n'>{duplicate_open_tabs}</div><div class='t'>Dup URLs</div></div>"
+            f"<div class='k item' data-search='pinned tabs'><div class='n'>{pinned_count}</div><div class='t'>{safe(home_text['pinned'])}</div></div>"
+            f"<div class='k item' data-search='private tabs'><div class='n'>{private_tabs}</div><div class='t'>{safe(home_text['private'])}</div></div>"
+            f"<div class='k item' data-search='muted tabs'><div class='n'>{muted_tabs}</div><div class='t'>{safe(home_text['muted'])}</div></div>"
+            f"<div class='k item' data-search='loading tabs progress'><div class='n'>{loading_tabs}</div><div class='t'>{safe(home_text['loading'])}</div></div>"
+            f"<div class='k item' data-search='duplicate tabs'><div class='n'>{duplicate_open_tabs}</div><div class='t'>{safe(home_text['dup_urls'])}</div></div>"
             "</div>"
         )
         downloads_overview_html = (
             "<div class='kpis'>"
-            f"<div class='k item' data-search='downloads total'><div class='n'>{int(dl_summary.get('total', 0))}</div><div class='t'>All</div></div>"
-            f"<div class='k item' data-search='downloads active'><div class='n'>{int(dl_summary.get('active', 0))}</div><div class='t'>Active</div></div>"
-            f"<div class='k item' data-search='downloads completed'><div class='n'>{int(dl_summary.get('completed', 0))}</div><div class='t'>Done</div></div>"
-            f"<div class='k item' data-search='downloads failed'><div class='n'>{int(dl_summary.get('failed', 0))}</div><div class='t'>Failed</div></div>"
+            f"<div class='k item' data-search='downloads total'><div class='n'>{int(dl_summary.get('total', 0))}</div><div class='t'>{safe(home_text['all'])}</div></div>"
+            f"<div class='k item' data-search='downloads active'><div class='n'>{int(dl_summary.get('active', 0))}</div><div class='t'>{safe(home_text['active'])}</div></div>"
+            f"<div class='k item' data-search='downloads completed'><div class='n'>{int(dl_summary.get('completed', 0))}</div><div class='t'>{safe(home_text['done'])}</div></div>"
+            f"<div class='k item' data-search='downloads failed'><div class='n'>{int(dl_summary.get('failed', 0))}</div><div class='t'>{safe(home_text['failed'])}</div></div>"
             "</div>"
-            f"<h4 style='margin:10px 0 4px 0;'>Recent Failures</h4><ul>{recent_failures_html}</ul>"
+            f"<h4 style='margin:10px 0 4px 0;'>{safe(home_text['recent_failures'])}</h4><ul>{recent_failures_html}</ul>"
         )
         recent_closed_html = "".join(
-            f"<li class='item' data-search='{safe((title or '') + ' closed tab restore')}'>"
-            f"{safe(title or 'Untitled')} <span style='color:{sub};'>{safe(url or '')}</span></li>"
+            (
+                f"<li class='item' data-search='{safe((title or '') + ' closed tab restore')}'>"
+                + (f"<a href='{safe(url)}' target='_blank'>{safe(title or 'Untitled')}</a>" if url else safe(title or "Untitled"))
+                + f" <span style='color:{sub};'>{safe(url or '')}</span></li>"
+            )
             for url, title in reversed(self.closed_tabs[-8:])
         ) or "<li>-</li>"
 
@@ -7500,23 +7625,23 @@ class MainWindow(QMainWindow):
           </style>
         </head>
         <body>
-          <h1>VerX Home</h1>
-          <p class="sub">Unified Home + Dashboard with local search.</p>
+          <h1>{safe(home_text['title'])}</h1>
+          <p class="sub">{safe(home_text['subtitle'])}</p>
           <div class="searchbar">
-            <input id="homeSearch" type="text" placeholder="Search cards, links, bookmarks, history..." />
-            <button id="webSearchBtn" type="button">Web Search</button>
+            <input id="homeSearch" type="text" placeholder="{safe(home_text['search_placeholder'])}" />
+            <button id="webSearchBtn" type="button">{safe(home_text['web_search'])}</button>
           </div>
           <div class="grid">
-            {"<div class='card' style='margin-bottom:14px;'><div class='kpis'><div class='k item' data-search='open tabs total'><div class='n'>%d</div><div class='t'>Open Tabs</div></div><div class='k item' data-search='regular tabs'><div class='n'>%d</div><div class='t'>Regular Tabs</div></div><div class='k item' data-search='bookmarks'><div class='n'>%d</div><div class='t'>Bookmarks</div></div><div class='k item' data-search='history'><div class='n'>%d</div><div class='t'>History Items</div></div><div class='k item' data-search='workspaces'><div class='n'>%d</div><div class='t'>Workspaces</div></div><div class='k item' data-search='snapshots'><div class='n'>%d</div><div class='t'>Snapshots</div></div></div></div>" % (total_tabs, regular_tabs, bookmarks_count, history_count, workspaces_count, snapshots_count) if self.home_card_visibility.get("kpis", True) else ""}
-            {"<div class='card'><h3>Quick Actions</h3><div class='actions'>" + quick_links_html + "</div></div>" if self.home_card_visibility.get("quick_actions", True) else ""}
-            {"<div class='card'><h3>Recent Bookmarks</h3><ul>" + recent_bookmarks + "</ul></div>" if self.home_card_visibility.get("recent_bookmarks", True) else ""}
-            {"<div class='card'><h3>Recent History</h3><ul>" + recent_history_html + "</ul></div>" if self.home_card_visibility.get("recent_history", True) else ""}
-            {"<div class='card'><h3>Workspaces</h3><ul>" + workspace_html + "</ul></div>" if self.home_card_visibility.get("workspaces", True) else ""}
-            {"<div class='card'><h3>Search Results</h3><ul id='homeSearchResults'><li>No matching results</li></ul></div>" if self.home_card_visibility.get("search_results", True) else ""}
-            {"<div class='card'><h3>Market Watch</h3><ul>" + market_watch_html + "</ul></div>" if self.home_card_visibility.get("market_watch", True) else ""}
-            {"<div class='card'><h3>Tab Insights</h3>" + tab_insights_html + "</div>" if self.home_card_visibility.get("tab_insights", True) else ""}
-            {"<div class='card'><h3>Downloads Overview</h3>" + downloads_overview_html + "</div>" if self.home_card_visibility.get("downloads_overview", True) else ""}
-            {"<div class='card'><h3>Recently Closed Tabs</h3><ul>" + recent_closed_html + "</ul></div>" if self.home_card_visibility.get("recent_closed_tabs", True) else ""}
+            {"<div class='card' style='margin-bottom:14px;'><div class='kpis'><div class='k item' data-search='open tabs total'><div class='n'>%d</div><div class='t'>%s</div></div><div class='k item' data-search='regular tabs'><div class='n'>%d</div><div class='t'>%s</div></div><div class='k item' data-search='bookmarks'><div class='n'>%d</div><div class='t'>%s</div></div><div class='k item' data-search='history'><div class='n'>%d</div><div class='t'>%s</div></div><div class='k item' data-search='workspaces'><div class='n'>%d</div><div class='t'>%s</div></div><div class='k item' data-search='snapshots'><div class='n'>%d</div><div class='t'>%s</div></div></div></div>" % (total_tabs, safe(home_text['open_tabs']), regular_tabs, safe(home_text['regular_tabs']), bookmarks_count, safe(home_text['bookmarks']), history_count, safe(home_text['history_items']), workspaces_count, safe(home_text['workspaces']), snapshots_count, safe(home_text['snapshots'])) if self.home_card_visibility.get("kpis", True) else ""}
+            {"<div class='card'><h3>" + safe(home_text['quick_actions']) + "</h3><div class='actions'>" + quick_links_html + "</div></div>" if self.home_card_visibility.get("quick_actions", True) else ""}
+            {"<div class='card'><h3>" + safe(home_text['recent_bookmarks']) + "</h3><ul>" + recent_bookmarks + "</ul></div>" if self.home_card_visibility.get("recent_bookmarks", True) else ""}
+            {"<div class='card'><h3>" + safe(home_text['recent_history']) + "</h3><ul>" + recent_history_html + "</ul></div>" if self.home_card_visibility.get("recent_history", True) else ""}
+            {"<div class='card'><h3>" + safe(home_text['workspaces']) + "</h3><ul>" + workspace_html + "</ul></div>" if self.home_card_visibility.get("workspaces", True) else ""}
+            {"<div class='card'><h3>" + safe(home_text['search_results']) + "</h3><ul id='homeSearchResults'><li>" + safe(home_text['no_matching_results']) + "</li></ul></div>" if self.home_card_visibility.get("search_results", True) else ""}
+            {"<div class='card'><h3>" + safe(home_text['market_watch']) + "</h3><ul>" + market_watch_html + "</ul></div>" if self.home_card_visibility.get("market_watch", True) else ""}
+            {"<div class='card'><h3>" + safe(home_text['tab_insights']) + "</h3>" + tab_insights_html + "</div>" if self.home_card_visibility.get("tab_insights", True) else ""}
+            {"<div class='card'><h3>" + safe(home_text['downloads_overview']) + "</h3>" + downloads_overview_html + "</div>" if self.home_card_visibility.get("downloads_overview", True) else ""}
+            {"<div class='card'><h3>" + safe(home_text['recent_closed_tabs']) + "</h3><ul>" + recent_closed_html + "</ul></div>" if self.home_card_visibility.get("recent_closed_tabs", True) else ""}
           </div>
           <script>
             (function() {{
@@ -7545,7 +7670,7 @@ class MainWindow(QMainWindow):
                   }});
                   searchResults.innerHTML = '';
                   if (!rows.length) {{
-                    searchResults.innerHTML = '<li>No matching results</li>';
+                    searchResults.innerHTML = '<li>{safe(home_text["no_matching_results"])}</li>';
                   }} else {{
                     rows.slice(0, 12).forEach(row => {{
                       const li = document.createElement('li');
@@ -7576,7 +7701,6 @@ class MainWindow(QMainWindow):
         </body>
         </html>
         """
-        home_html = localize_text_value(home_html, self.language)
         browser = self._make_browser(is_private=False)
         browser.setHtml(home_html, QUrl("verx://home"))
         i = self.tabs.addTab(browser, localize_text_value("VerX Home", self.language))
@@ -7585,6 +7709,58 @@ class MainWindow(QMainWindow):
         self.save_session(dirty=True)
 
     def open_verx_help(self):
+        is_ja = str(self.language or "ja").lower().startswith("ja")
+        help_ui = {
+            "title": "VerX Help",
+            "subtitle": (
+                "機能が多い方向けのクイックリファレンス。設定と「VerXについて」の間のメニューからいつでも開けます。"
+                if is_ja else
+                "Quick reference for power users. Open it anytime from the menu between Settings and About VerX."
+            ),
+            "search_placeholder": (
+                "機能名・使い方・ショートカット・コマンドで絞り込み"
+                if is_ja else
+                "Filter by feature, usage, shortcut, or command"
+            ),
+            "no_result": (
+                "一致する項目がありません。キーワードを短くするか、英数字コマンド（例: :stock）で検索してください。"
+                if is_ja else
+                "No matching items. Try a shorter keyword or search with an alphanumeric command (e.g. :stock)."
+            ),
+            "card_features": "機能一覧と使い方" if is_ja else "Features and Usage",
+            "card_commands": "URLコマンド" if is_ja else "URL Commands",
+            "card_shortcuts": "主要ショートカット" if is_ja else "Key Shortcuts",
+            "card_prefixes": "URLバー検索プレフィックス" if is_ja else "URL Bar Search Prefixes",
+            "card_internal": "内部ページ (verx://)" if is_ja else "Internal Pages (verx://)",
+            "card_quick_start": "クイックスタート" if is_ja else "Quick Start",
+            "card_troubleshoot": "トラブルシュート" if is_ja else "Troubleshooting",
+            "th_category": "カテゴリ" if is_ja else "Category",
+            "th_contents": "内容" if is_ja else "Contents",
+            "th_usage": "使い方" if is_ja else "How to use",
+            "th_key": "キー" if is_ja else "Key",
+            "th_feature": "機能" if is_ja else "Feature",
+            "th_input": "入力" if is_ja else "Input",
+            "th_action": "動作" if is_ja else "Action",
+            "th_url": "URL",
+            "th_description": "内容" if is_ja else "Description",
+            "th_symptom": "症状" if is_ja else "Symptom",
+            "th_checkpoint": "確認ポイント" if is_ja else "What to check",
+            "tip_command": (
+                "URLバーでコマンドを入力して Enter。例: :stock NVDA"
+                if is_ja else
+                "Type commands in the URL bar and press Enter. Example: :stock NVDA"
+            ),
+            "tip_prefix": (
+                "例: yt lo-fi beats / gh pyside6"
+                if is_ja else
+                "Examples: yt lo-fi beats / gh pyside6"
+            ),
+            "tip_internal": (
+                "URLバーで直接入力して開けます。"
+                if is_ja else
+                "You can open these directly from the URL bar."
+            ),
+        }
         features = [
             ("タブ操作", "新規タブ / 閉じる / ピン留め / 並べ替え", "Ctrl+T で新規、Ctrl+W で閉じる、Ctrl+Shift+D で複製"),
             ("ナビゲーション", "戻る / 進む / 再読み込み", "Alt+Left / Alt+Right / F5"),
@@ -7596,32 +7772,74 @@ class MainWindow(QMainWindow):
             ("履歴とブックマーク", "検索・再訪・整理", "Ctrl+H で履歴、Ctrl+D でブックマーク"),
             ("ダウンロード", "ダウンロードパネルと自動仕分け", "Ctrl+J でパネル表示、設定で仕分けルール編集"),
             ("開発者向け", "開発者ツール / ベンチマーク / 株価ツール", "F12 でDevTools、Ctrl+Alt+B でベンチマーク"),
+        ] if is_ja else [
+            ("Tabs", "Create / Close / Pin / Reorder", "Ctrl+T for new tab, Ctrl+W to close, Ctrl+Shift+D to duplicate"),
+            ("Navigation", "Back / Forward / Reload", "Alt+Left / Alt+Right / F5"),
+            ("Search and URL", "URL input, search, URL commands", "Type in URL bar and press Enter. Commands like `:help` and `:benchmark` are supported"),
+            ("Page Tools", "Screenshot / View Source / Translate / Markdown link", "Use from the Tools menu or shortcuts"),
+            ("Reading Support", "Reader mode / Reading list / Read-time insight", "Great for save-now-read-later workflow"),
+            ("Bulk Tab Control", "Reload all / Mute all / Duplicate cleanup / Tab roulette", "Speeds up managing many tabs"),
+            ("Workspace", "Save and restore tab sets by name", "Save with Ctrl+Alt+S, manage with Ctrl+Alt+W"),
+            ("History and Bookmarks", "Search / revisit / organize", "Ctrl+H for history, Ctrl+D for bookmark"),
+            ("Downloads", "Download panel and auto sorting", "Open panel with Ctrl+J and edit rules in settings"),
+            ("Developer Tools", "DevTools / Benchmark / Stock tool", "F12 for DevTools, Ctrl+Alt+B for benchmark"),
         ]
         commands = [
             ":help", ":guide", ":benchmark", ":stock AAPL", ":bulkopen", ":tabhealth", ":readtime",
             ":home", ":home-customize", ":workspace", ":site-save", ":site-clear", ":site-notify on|off"
         ]
         search_prefixes = [
-            ("g <query>", "Googleで検索"),
-            ("ddg <query>", "DuckDuckGoで検索"),
-            ("b <query>", "Bingで検索"),
-            ("y <query>", "Yahooで検索"),
-            ("yt <query>", "YouTube検索"),
-            ("gh <query>", "GitHub検索"),
-            ("wiki <query>", "Wikipedia検索"),
+            ("g <query>", "Googleで検索" if is_ja else "Search with Google"),
+            ("ddg <query>", "DuckDuckGoで検索" if is_ja else "Search with DuckDuckGo"),
+            ("b <query>", "Bingで検索" if is_ja else "Search with Bing"),
+            ("y <query>", "Yahooで検索" if is_ja else "Search with Yahoo"),
+            ("yj <query>", "Yahoo Japanで検索" if is_ja else "Search with Yahoo Japan"),
+            ("yt <query>", "YouTube検索" if is_ja else "Search on YouTube"),
+            ("gh <query>", "GitHub検索" if is_ja else "Search on GitHub"),
+            ("wiki <query>", "Wikipedia検索" if is_ja else "Search on Wikipedia"),
         ]
         shortcuts = [
-            ("Ctrl+T", "新規タブ"),
-            ("Ctrl+W", "タブを閉じる"),
-            ("Ctrl+Shift+T", "閉じたタブを復元"),
-            ("Ctrl+L", "URLバーへフォーカス"),
-            ("Ctrl+F", "ページ内検索"),
+            ("Ctrl+T", "新規タブ" if is_ja else "New tab"),
+            ("Ctrl+W", "タブを閉じる" if is_ja else "Close tab"),
+            ("Ctrl+Shift+T", "閉じたタブを復元" if is_ja else "Reopen closed tab"),
+            ("Ctrl+L", "URLバーへフォーカス" if is_ja else "Focus URL bar"),
+            ("Ctrl+F", "ページ内検索" if is_ja else "Find in page"),
             ("Ctrl+Shift+Y", "Tools Hub"),
             ("Ctrl+Alt+H", "VerX Home"),
-            ("Ctrl+Alt+L", "リーディングリスト"),
-            ("Ctrl+Alt+B", "ベンチマーク"),
-            ("Ctrl+Alt+/", "ヘルプ"),
-            ("F12", "開発者ツール"),
+            ("Ctrl+Alt+L", "リーディングリスト" if is_ja else "Reading list"),
+            ("Ctrl+Alt+B", "ベンチマーク" if is_ja else "Benchmark"),
+            ("Ctrl+Alt+/", "ヘルプ" if is_ja else "Help"),
+            ("F12", "開発者ツール" if is_ja else "Developer tools"),
+        ]
+        internal_pages = [
+            ("verx://home", "統合ホーム" if is_ja else "Unified home"),
+            ("verx://help", "ヘルプ" if is_ja else "Help"),
+            ("verx://settings", "設定" if is_ja else "Settings"),
+            ("verx://bookmarks", "ブックマーク" if is_ja else "Bookmarks"),
+            ("verx://history", "履歴" if is_ja else "History"),
+            ("verx://downloads", "ダウンロード" if is_ja else "Downloads"),
+        ]
+        quick_start = [
+            "1) Ctrl+L でURLバーへ移動して、キーワードを入力して検索",
+            "2) :home でVerX Homeを開き、最近閉じたタブやTab Insightsを確認",
+            "3) :workspace-save で作業中タブを保存し、:workspace-open <name> で復元",
+            "4) :tabhealth / :tab-cleanup でタブを整理して動作を軽くする",
+        ] if is_ja else [
+            "1) Press Ctrl+L, type a keyword in the URL bar, and search",
+            "2) Open VerX Home with :home and check Recently Closed Tabs / Tab Insights",
+            "3) Save your working set with :workspace-save, restore via :workspace-open <name>",
+            "4) Use :tabhealth / :tab-cleanup to reduce heavy tabs and improve responsiveness",
+        ]
+        troubleshooting = [
+            ("verx://home が開かない", "URLバーに verx://home をそのまま入力して Enter。先頭の `verx://` を省略しない。"),
+            ("最近閉じたタブが空", "新規起動直後は空。通常ページを閉じた後にVerX Homeを再表示して確認。"),
+            ("株価ツールが表示されない", ":stock AAPL のようにシンボル指定で実行。ネットワーク制限時は取得失敗する場合あり。"),
+            ("動作が重い", ":tabhealth / :readtime で重いタブを特定し、不要タブを整理。"),
+        ] if is_ja else [
+            ("verx://home does not open", "Type verx://home exactly in the URL bar and press Enter. Do not omit `verx://`."),
+            ("Recently Closed Tabs is empty", "It is empty right after launch. Close a normal page tab first, then reopen VerX Home."),
+            ("Stock tool shows no data", "Run with a symbol like :stock AAPL. Fetch can fail under restricted network conditions."),
+            ("Browser feels slow", "Use :tabhealth / :readtime to find heavy tabs and close unnecessary ones."),
         ]
 
         def safe(s):
@@ -7639,6 +7857,15 @@ class MainWindow(QMainWindow):
         shortcut_rows = "".join(
             f"<tr><td>{safe(key)}</td><td>{safe(desc)}</td></tr>"
             for key, desc in shortcuts
+        )
+        internal_page_rows = "".join(
+            f"<tr><td><code>{safe(url)}</code></td><td>{safe(desc)}</td></tr>"
+            for url, desc in internal_pages
+        )
+        quick_start_html = "".join(f"<li>{safe(item)}</li>" for item in quick_start)
+        troubleshooting_rows = "".join(
+            f"<tr><td>{safe(symptom)}</td><td>{safe(solution)}</td></tr>"
+            for symptom, solution in troubleshooting
         )
 
         bg = "#121214" if self.theme == "dark" else "#f5f5f7"
@@ -7664,46 +7891,71 @@ class MainWindow(QMainWindow):
             table {{ width:100%; border-collapse:collapse; font-size:13px; }}
             th, td {{ border-bottom:1px solid {border}; padding:8px 6px; text-align:left; vertical-align:top; }}
             th {{ color:{sub}; font-weight:600; }}
+            code {{ background:rgba(127,127,127,0.15); border-radius:6px; padding:1px 5px; }}
             .tags {{ display:flex; flex-wrap:wrap; gap:8px; }}
             .tag {{ border:1px solid {border}; border-radius:999px; padding:5px 10px; font-size:12px; color:{text}; }}
             a {{ color:{self.accent_color}; text-decoration:none; }}
             a:hover {{ text-decoration:underline; }}
             .tip {{ font-size:12px; color:{sub}; margin-top:8px; }}
+            .card h3 {{ margin-top:0; }}
+            #helpNoResult {{ display:none; border:1px dashed {border}; border-radius:12px; padding:12px; color:{sub}; margin-bottom:12px; }}
+            ol {{ margin:0; padding-left:20px; }}
+            li {{ margin:6px 0; }}
           </style>
         </head>
         <body>
-          <h1>VerX Help</h1>
-          <p class="sub">機能が多い方向けのクイックリファレンス。設定と「VerXについて」の間のメニューからいつでも開けます。</p>
+          <h1>{safe(help_ui['title'])}</h1>
+          <p class="sub">{safe(help_ui['subtitle'])}</p>
           <div class="searchbar">
-            <input id="helpSearch" type="text" placeholder="機能名・使い方・ショートカット・コマンドで絞り込み" />
+            <input id="helpSearch" type="text" placeholder="{safe(help_ui['search_placeholder'])}" />
           </div>
+          <div id="helpNoResult">{safe(help_ui['no_result'])}</div>
           <div class="grid">
-            <div class="card">
-              <h3>機能一覧と使い方</h3>
+            <div class="card help-card">
+              <h3>{safe(help_ui['card_features'])}</h3>
               <table>
-                <thead><tr><th>カテゴリ</th><th>内容</th><th>使い方</th></tr></thead>
+                <thead><tr><th>{safe(help_ui['th_category'])}</th><th>{safe(help_ui['th_contents'])}</th><th>{safe(help_ui['th_usage'])}</th></tr></thead>
                 <tbody>{feature_rows}</tbody>
               </table>
             </div>
-            <div class="card">
-              <h3>URLコマンド</h3>
+            <div class="card help-card">
+              <h3>{safe(help_ui['card_commands'])}</h3>
               <div class="tags">{command_tags}</div>
-              <p class="tip">URLバーでコマンドを入力して Enter。例: <b>:stock NVDA</b></p>
+              <p class="tip">{safe(help_ui['tip_command'])}</p>
             </div>
-            <div class="card">
-              <h3>主要ショートカット</h3>
+            <div class="card help-card">
+              <h3>{safe(help_ui['card_shortcuts'])}</h3>
               <table>
-                <thead><tr><th>キー</th><th>機能</th></tr></thead>
+                <thead><tr><th>{safe(help_ui['th_key'])}</th><th>{safe(help_ui['th_feature'])}</th></tr></thead>
                 <tbody>{shortcut_rows}</tbody>
               </table>
             </div>
-            <div class="card">
-              <h3>URLバー検索プレフィックス</h3>
+            <div class="card help-card">
+              <h3>{safe(help_ui['card_prefixes'])}</h3>
               <table>
-                <thead><tr><th>入力</th><th>動作</th></tr></thead>
+                <thead><tr><th>{safe(help_ui['th_input'])}</th><th>{safe(help_ui['th_action'])}</th></tr></thead>
                 <tbody>{prefix_rows}</tbody>
               </table>
-              <p class="tip">例: <b>yt lo-fi beats</b> / <b>gh pyside6</b></p>
+              <p class="tip">{safe(help_ui['tip_prefix'])}</p>
+            </div>
+            <div class="card help-card">
+              <h3>{safe(help_ui['card_internal'])}</h3>
+              <table>
+                <thead><tr><th>{safe(help_ui['th_url'])}</th><th>{safe(help_ui['th_description'])}</th></tr></thead>
+                <tbody>{internal_page_rows}</tbody>
+              </table>
+              <p class="tip">{safe(help_ui['tip_internal'])}</p>
+            </div>
+            <div class="card help-card">
+              <h3>{safe(help_ui['card_quick_start'])}</h3>
+              <ol>{quick_start_html}</ol>
+            </div>
+            <div class="card help-card">
+              <h3>{safe(help_ui['card_troubleshoot'])}</h3>
+              <table>
+                <thead><tr><th>{safe(help_ui['th_symptom'])}</th><th>{safe(help_ui['th_checkpoint'])}</th></tr></thead>
+                <tbody>{troubleshooting_rows}</tbody>
+              </table>
             </div>
           </div>
           <script>
@@ -7712,9 +7964,12 @@ class MainWindow(QMainWindow):
               if (!input) return;
               const rows = Array.from(document.querySelectorAll('table tbody tr'));
               const tags = Array.from(document.querySelectorAll('.tag'));
+              const cards = Array.from(document.querySelectorAll('.help-card'));
+              const noResult = document.getElementById('helpNoResult');
               const lower = (s) => String(s || '').toLowerCase();
               const rowText = rows.map(r => lower(r.textContent));
               const tagText = tags.map(t => lower(t.textContent));
+              const cardText = cards.map(c => lower(c.textContent));
               function filter() {{
                 const q = lower(input.value).trim();
                 rows.forEach((r, i) => {{
@@ -7723,6 +7978,13 @@ class MainWindow(QMainWindow):
                 tags.forEach((t, i) => {{
                   t.style.display = (!q || tagText[i].includes(q)) ? '' : 'none';
                 }});
+                cards.forEach((c, i) => {{
+                  c.style.display = (!q || cardText[i].includes(q)) ? '' : 'none';
+                }});
+                const visibleCardCount = cards.filter(c => c.style.display !== 'none').length;
+                if (noResult) {{
+                  noResult.style.display = (q && visibleCardCount === 0) ? 'block' : 'none';
+                }}
               }}
               input.addEventListener('input', filter);
             }})();
@@ -7730,7 +7992,6 @@ class MainWindow(QMainWindow):
         </body>
         </html>
         """
-        help_html = localize_text_value(help_html, self.language)
         browser = self._make_browser(is_private=False)
         browser.setHtml(help_html, QUrl("verx://help"))
         i = self.tabs.addTab(browser, localize_text_value("ヘルプ", self.language))
@@ -7855,8 +8116,9 @@ class MainWindow(QMainWindow):
         self.status_bar.showMessage(f"{count}個のタブのミュートを解除しました", 2000)
 
     def show_url_command_help(self):
-        help_text = (
-            "URLバーコマンド\n\n"
+        is_ja = str(self.language or "ja").lower().startswith("ja")
+        help_header = "URLバーコマンド\n\n" if is_ja else "URL Bar Commands\n\n"
+        help_text = help_header + (
             ":help\n"
             ":guide\n"
             ":tools / :notes / :downloads / :dashboard / :home / :home-customize / :palette\n"
@@ -7884,7 +8146,7 @@ class MainWindow(QMainWindow):
             ":copyurl / :copytitleurl / :copymd\n"
             ":savehtml / :savepdf"
         )
-        QMessageBox.information(self, "URLコマンド", help_text)
+        QMessageBox.information(self, "URLコマンド" if is_ja else "URL Commands", help_text)
 
     def _evaluate_math_expression(self, expr):
         operators = {
@@ -8702,6 +8964,7 @@ class MainWindow(QMainWindow):
             "DuckDuckGo": "https://duckduckgo.com/?q=",
             "Bing": "https://www.bing.com/search?q=",
             "Yahoo": "https://search.yahoo.com/search?p=",
+            "Yahoo Japan": "https://search.yahoo.co.jp/search?p=",
         }
         engine = engine_name or self.search_engine
         base = search_engines.get(engine, "https://www.google.com/search?q=")
@@ -8720,6 +8983,7 @@ class MainWindow(QMainWindow):
             "ddg": "DuckDuckGo",
             "b": "Bing",
             "y": "Yahoo",
+            "yj": "Yahoo Japan",
         }
         if rest and prefix in search_prefix_map:
             return self._build_search_qurl(rest, search_prefix_map[prefix])
@@ -8752,6 +9016,16 @@ class MainWindow(QMainWindow):
         url_text = self.url_bar.text().strip()
         if not url_text:
             return
+
+        custom_qurl = QUrl(url_text)
+        if custom_qurl.scheme().lower() == "verx":
+            host = custom_qurl.host().strip().lower()
+            if host in ("home", "dashboard"):
+                self.open_verx_home()
+                return
+            if host == "help":
+                self.open_verx_help()
+                return
 
         if self.execute_url_command(url_text):
             return
@@ -8798,7 +9072,11 @@ class MainWindow(QMainWindow):
 # ============================================================
 if __name__ == "__main__":
     app = QApplication(sys.argv)
-    app.setStyleSheet(DARK_STYLESHEET)
+    startup_theme, startup_accent = load_startup_theme_from_file()
+    if startup_theme == "light":
+        app.setStyleSheet(themed_stylesheet(LIGHT_STYLESHEET, startup_accent))
+    else:
+        app.setStyleSheet(themed_stylesheet(DARK_STYLESHEET, startup_accent))
     splash_style = load_startup_splash_style_from_file()
 
     splash = None
