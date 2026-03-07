@@ -16,14 +16,14 @@ def read_app_version():
         with open(SETUP_PY, "r", encoding="utf-8") as f:
             text = f.read()
     except OSError:
-        return "0.8.3"
+        return "0.8.4"
     m = re.search(r'APP_VERSION\s*=\s*"([^"]+)"', text)
     if m:
         return m.group(1).strip()
     m = re.search(r'version\s*=\s*"([^"]+)"', text)
     if m:
         return m.group(1).strip()
-    return "0.8.3"
+    return "0.8.4"
 
 
 def find_build_dir():
@@ -68,7 +68,7 @@ def main():
         print("ERROR: build/exe.* directory was not found. Run setup.py build first.")
         return 1
 
-    version = (args.version or read_app_version()).strip() or "0.8.3"
+    version = (args.version or read_app_version()).strip() or "0.8.4"
     iscc = args.iscc.strip() or find_iscc()
 
     cmd = [

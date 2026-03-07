@@ -1,6 +1,7 @@
 import sys
 import json
 import os
+import copy
 import ast
 import random
 import string
@@ -10,6 +11,7 @@ import uuid
 import html
 import time
 import re
+import sqlite3
 import zlib
 import tempfile
 import threading
@@ -40,7 +42,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QToolBar,
                                QInputDialog, QColorDialog, QTabBar, QStylePainter, QStyleOptionTab, QStyle)
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineUrlRequestInterceptor, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
-from PySide6.QtGui import QAction, QKeySequence, QColor, QPalette, QFont, QIcon
+from PySide6.QtGui import QAction, QKeySequence, QColor, QPalette, QFont, QIcon, QDesktopServices
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
 
 def _resolve_app_data_dir():
@@ -56,6 +58,7 @@ def _resolve_app_data_dir():
 
 
 APP_DATA_DIR = _resolve_app_data_dir()
+APP_DB_FILE = os.path.join(APP_DATA_DIR, "verx_data.db")
 SETTINGS_FILE = os.path.join(APP_DATA_DIR, "settings.json")
 BOOKMARKS_FILE = os.path.join(APP_DATA_DIR, "bookmarks.json")
 HISTORY_FILE = os.path.join(APP_DATA_DIR, "history.json")
@@ -66,6 +69,31 @@ SNAPSHOTS_FILE = os.path.join(APP_DATA_DIR, "snapshots.json")
 WORKSPACES_FILE = os.path.join(APP_DATA_DIR, "workspaces.json")
 READING_LIST_FILE = os.path.join(APP_DATA_DIR, "reading_list.json")
 BENCHMARK_HISTORY_FILE = os.path.join(APP_DATA_DIR, "benchmark_history.json")
+FRESH_START_MARKER_FILE = os.path.join(APP_DATA_DIR, "fresh_start_v1.done")
+
+LEGACY_JSON_FILES = [
+    SETTINGS_FILE,
+    BOOKMARKS_FILE,
+    HISTORY_FILE,
+    SESSION_FILE,
+    SESSION_STATE_FILE,
+    NOTES_FILE,
+    SNAPSHOTS_FILE,
+    WORKSPACES_FILE,
+    READING_LIST_FILE,
+    BENCHMARK_HISTORY_FILE,
+]
+
+DATA_KEY_SETTINGS = "settings"
+DATA_KEY_BOOKMARKS = "bookmarks"
+DATA_KEY_HISTORY = "history"
+DATA_KEY_SESSION_URLS = "session_urls"
+DATA_KEY_SESSION_STATE = "session_state"
+DATA_KEY_NOTES = "notes"
+DATA_KEY_SNAPSHOTS = "snapshots"
+DATA_KEY_WORKSPACES = "workspaces"
+DATA_KEY_READING_LIST = "reading_list"
+DATA_KEY_BENCHMARK_HISTORY = "benchmark_history"
 
 
 def _ensure_data_paths_and_migrate():
@@ -73,45 +101,276 @@ def _ensure_data_paths_and_migrate():
         os.makedirs(APP_DATA_DIR, exist_ok=True)
     except Exception:
         return
-    names = {
-        "settings.json": SETTINGS_FILE,
-        "bookmarks.json": BOOKMARKS_FILE,
-        "history.json": HISTORY_FILE,
-        "session.json": SESSION_FILE,
-        "session_state.json": SESSION_STATE_FILE,
-        "notes.json": NOTES_FILE,
-        "snapshots.json": SNAPSHOTS_FILE,
-        "workspaces.json": WORKSPACES_FILE,
-        "reading_list.json": READING_LIST_FILE,
-        "benchmark_history.json": BENCHMARK_HISTORY_FILE,
-    }
+
+
+def _apply_fresh_storage_policy_once():
+    # New policy:
+    # - do not migrate from JSON
+    # - remove legacy JSON
+    # - reset DB once so user can configure from scratch
+    try:
+        os.makedirs(APP_DATA_DIR, exist_ok=True)
+    except Exception:
+        return
+    marker_exists = os.path.exists(FRESH_START_MARKER_FILE)
+    for path in LEGACY_JSON_FILES:
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+        except Exception:
+            pass
+    # Also remove legacy JSON that may exist in current/app script directories.
     app_dir = os.path.dirname(os.path.abspath(sys.argv[0] if getattr(sys, "frozen", False) else __file__))
     legacy_dirs = [os.getcwd(), app_dir]
-    seen = set()
-    unique_dirs = []
-    for d in legacy_dirs:
-        k = os.path.normcase(os.path.abspath(d))
-        if k in seen:
-            continue
-        seen.add(k)
-        unique_dirs.append(d)
-    for legacy_name, target in names.items():
-        if os.path.exists(target):
-            continue
-        for folder in unique_dirs:
-            source = os.path.join(folder, legacy_name)
-            if os.path.normcase(os.path.abspath(source)) == os.path.normcase(os.path.abspath(target)):
-                continue
-            if not os.path.exists(source):
-                continue
+    legacy_names = (
+        "settings.json",
+        "bookmarks.json",
+        "history.json",
+        "session.json",
+        "session_state.json",
+        "notes.json",
+        "snapshots.json",
+        "workspaces.json",
+        "reading_list.json",
+        "benchmark_history.json",
+    )
+    for folder in legacy_dirs:
+        for name in legacy_names:
             try:
-                shutil.copy2(source, target)
+                p = os.path.join(folder, name)
+                if os.path.exists(p):
+                    os.remove(p)
             except Exception:
                 pass
-            break
+    if marker_exists:
+        return
+    # If DB already exists, keep it to avoid accidental reset loops.
+    if os.path.exists(APP_DB_FILE):
+        try:
+            with open(FRESH_START_MARKER_FILE, "w", encoding="utf-8") as f:
+                f.write(datetime.now().isoformat())
+        except Exception:
+            pass
+        return
+    try:
+        if os.path.exists(APP_DB_FILE):
+            os.remove(APP_DB_FILE)
+    except Exception:
+        pass
+    try:
+        with open(FRESH_START_MARKER_FILE, "w", encoding="utf-8") as f:
+            f.write(datetime.now().isoformat())
+    except Exception:
+        pass
 
 
 _ensure_data_paths_and_migrate()
+_apply_fresh_storage_policy_once()
+
+
+class VerxDataStore:
+    def __init__(self, db_path):
+        self.db_path = db_path
+        self.available = False
+        try:
+            self._ensure_db()
+            self.available = True
+        except Exception as e:
+            print(f"DB初期化失敗: {e}")
+
+    def _connect(self):
+        conn = sqlite3.connect(self.db_path, timeout=5)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        return conn
+
+    def _ensure_db(self):
+        with self._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS kv_store (
+                    key TEXT PRIMARY KEY,
+                    payload TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+
+    def has_key(self, key):
+        if not self.available:
+            return False
+        try:
+            with self._connect() as conn:
+                row = conn.execute("SELECT 1 FROM kv_store WHERE key = ?", (str(key),)).fetchone()
+                return bool(row)
+        except Exception:
+            return False
+
+    def load(self, key, default=None):
+        if not self.available:
+            return copy.deepcopy(default)
+        try:
+            with self._connect() as conn:
+                row = conn.execute("SELECT payload FROM kv_store WHERE key = ?", (str(key),)).fetchone()
+            if not row:
+                return copy.deepcopy(default)
+            return json.loads(row[0])
+        except Exception:
+            return copy.deepcopy(default)
+
+    def save(self, key, payload):
+        if not self.available:
+            return False
+        try:
+            text = json.dumps(payload, ensure_ascii=False)
+            now = datetime.now().isoformat()
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO kv_store(key, payload, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        payload = excluded.payload,
+                        updated_at = excluded.updated_at
+                    """,
+                    (str(key), text, now),
+                )
+            return True
+        except Exception as e:
+            print(f"DB保存失敗({key}): {e}")
+            return False
+
+    def set_meta(self, key, value):
+        if not self.available:
+            return False
+        try:
+            now = datetime.now().isoformat()
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO meta(key, value, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value = excluded.value,
+                        updated_at = excluded.updated_at
+                    """,
+                    (str(key), str(value), now),
+                )
+            return True
+        except Exception:
+            return False
+
+    def get_meta(self, key, default=""):
+        if not self.available:
+            return default
+        try:
+            with self._connect() as conn:
+                row = conn.execute("SELECT value FROM meta WHERE key = ?", (str(key),)).fetchone()
+            if not row:
+                return default
+            return row[0]
+        except Exception:
+            return default
+
+
+DATA_STORE = VerxDataStore(APP_DB_FILE)
+LEGACY_JSON_DATASETS = {
+    DATA_KEY_SETTINGS: SETTINGS_FILE,
+    DATA_KEY_BOOKMARKS: BOOKMARKS_FILE,
+    DATA_KEY_HISTORY: HISTORY_FILE,
+    DATA_KEY_SESSION_URLS: SESSION_FILE,
+    DATA_KEY_SESSION_STATE: SESSION_STATE_FILE,
+    DATA_KEY_NOTES: NOTES_FILE,
+    DATA_KEY_SNAPSHOTS: SNAPSHOTS_FILE,
+    DATA_KEY_WORKSPACES: WORKSPACES_FILE,
+    DATA_KEY_READING_LIST: READING_LIST_FILE,
+    DATA_KEY_BENCHMARK_HISTORY: BENCHMARK_HISTORY_FILE,
+}
+
+
+def _deepcopy_default(default):
+    return copy.deepcopy(default)
+
+
+def _read_json_file(path, default=None):
+    # Legacy JSON may be saved with locale encoding (e.g. cp932 on Windows).
+    for enc in ("utf-8", "utf-8-sig", "cp932"):
+        try:
+            with open(path, "r", encoding=enc) as f:
+                return json.load(f)
+        except Exception:
+            continue
+    return _deepcopy_default(default)
+
+
+def _write_json_file(path, payload):
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=4, ensure_ascii=False)
+        return True
+    except Exception:
+        return False
+
+
+def _data_load(key, default=None, legacy_path=None):
+    if DATA_STORE.available:
+        data = DATA_STORE.load(key, default=None)
+        if data is not None:
+            # If DB payload type is invalid, allow legacy fallback for recovery.
+            if key == DATA_KEY_SETTINGS and not isinstance(data, dict):
+                data = None
+            if key in (DATA_KEY_BOOKMARKS, DATA_KEY_HISTORY, DATA_KEY_SESSION_URLS, DATA_KEY_READING_LIST, DATA_KEY_BENCHMARK_HISTORY) and not isinstance(data, list):
+                data = None
+            if key in (DATA_KEY_SESSION_STATE, DATA_KEY_NOTES, DATA_KEY_WORKSPACES) and not isinstance(data, dict):
+                data = None
+            if key == DATA_KEY_SNAPSHOTS and not isinstance(data, list):
+                data = None
+        if data is not None:
+            return data
+    return _deepcopy_default(default)
+
+
+def _data_save(key, payload, legacy_path=None):
+    if DATA_STORE.available:
+        return DATA_STORE.save(key, payload)
+    return False
+
+
+def _payload_is_valid_for_key(key, payload):
+    if key == DATA_KEY_SETTINGS:
+        return isinstance(payload, dict)
+    if key in (DATA_KEY_BOOKMARKS, DATA_KEY_HISTORY, DATA_KEY_SESSION_URLS, DATA_KEY_SNAPSHOTS, DATA_KEY_READING_LIST, DATA_KEY_BENCHMARK_HISTORY):
+        return isinstance(payload, list)
+    if key in (DATA_KEY_SESSION_STATE, DATA_KEY_NOTES, DATA_KEY_WORKSPACES):
+        return isinstance(payload, dict)
+    return payload is not None
+
+
+def _payload_is_effectively_empty(payload):
+    if payload is None:
+        return True
+    if isinstance(payload, (list, tuple, set, dict, str)):
+        return len(payload) == 0
+    return False
+
+
+def migrate_legacy_json_to_db(force=False):
+    _ = force
+    return {"migrated": 0, "skipped": len(LEGACY_JSON_DATASETS), "migrated_keys": [], "skipped_keys": list(LEGACY_JSON_DATASETS.keys())}
+
+
+LAST_JSON_DB_MIGRATION_SUMMARY = migrate_legacy_json_to_db(force=False)
+
 DEFAULT_URL = "https://www.google.com"
 DEFAULT_STOCK_SYMBOLS = ["AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "TSLA", "BRK-B"]
 APP_VERSION = "5.0.0"
@@ -173,8 +432,82 @@ STARTUP_SPLASH_STYLES = (
     "neon",
     "sunrise",
     "mono",
+    "custom",
     "none",
 )
+
+USER_AGENT_PRESETS = {
+    "default": ("デフォルト (Chromium)", ""),
+    "firefox_147_windows": (
+        "Firefox 147 (Windows)",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:147.0) Gecko/20100101 Firefox/147.0",
+    ),
+    "safari_165_macos": (
+        "Safari 16.5 (macOS)",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 13_4) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.5 Safari/605.1.15",
+    ),
+    "chrome_mobile_android": (
+        "Chrome Mobile (Android)",
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36",
+    ),
+    "safari_mobile_ios": (
+        "Safari Mobile (iOS)",
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 16_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.5 Mobile/15E148 Safari/604.1",
+    ),
+    "custom": ("カスタム", ""),
+}
+
+USER_AGENT_MODE_ALIASES = {
+    "default": "default",
+    "chromium": "default",
+    "firefox": "firefox_147_windows",
+    "firefox_147": "firefox_147_windows",
+    "firefox_windows": "firefox_147_windows",
+    "safari": "safari_165_macos",
+    "safari_macos": "safari_165_macos",
+    "chrome_mobile": "chrome_mobile_android",
+    "android": "chrome_mobile_android",
+    "chrome_android": "chrome_mobile_android",
+    "safari_mobile": "safari_mobile_ios",
+    "ios": "safari_mobile_ios",
+    "safari_ios": "safari_mobile_ios",
+    "custom": "custom",
+}
+
+SITE_PERMISSION_FEATURES = {
+    "notifications_enabled": (QWebEnginePage.Feature.Notifications, "通知"),
+    "geolocation_enabled": (QWebEnginePage.Feature.Geolocation, "位置情報"),
+    "mic_enabled": (QWebEnginePage.Feature.MediaAudioCapture, "マイク"),
+    "camera_enabled": (QWebEnginePage.Feature.MediaVideoCapture, "カメラ"),
+    "media_av_enabled": (QWebEnginePage.Feature.MediaAudioVideoCapture, "カメラ+マイク"),
+}
+
+FEATURE_TO_SITE_PERMISSION_KEY = {}
+for _perm_key, _perm_info in SITE_PERMISSION_FEATURES.items():
+    try:
+        _feature_enum = _perm_info[0]
+        FEATURE_TO_SITE_PERMISSION_KEY[_feature_enum] = _perm_key
+    except Exception:
+        pass
+
+
+def normalize_user_agent_mode(value):
+    key = str(value or "default").strip().lower()
+    legacy_map = {
+        "chrome_windows": "default",
+        "edge_windows": "default",
+        "firefox_windows": "firefox_147_windows",
+        "safari_macos": "safari_165_macos",
+    }
+    key = legacy_map.get(key, key)
+    if key in USER_AGENT_PRESETS:
+        return key
+    return "default"
+
+
+def sanitize_custom_user_agent(value):
+    text = str(value or "").replace("\r", " ").replace("\n", " ").strip()
+    return text[:512]
 
 
 def _version_tuple(value):
@@ -204,8 +537,7 @@ def normalize_startup_splash_style(value):
 
 def load_startup_splash_style_from_file():
     try:
-        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        data = _data_load(DATA_KEY_SETTINGS, default={}, legacy_path=SETTINGS_FILE)
         if isinstance(data, dict):
             return normalize_startup_splash_style(data.get("startup_splash_style", "studio_nosa"))
     except Exception:
@@ -213,12 +545,68 @@ def load_startup_splash_style_from_file():
     return "studio_nosa"
 
 
+def default_startup_splash_custom():
+    return {
+        "header_text": "CUSTOM BOOT",
+        "title_text": "VERX",
+        "bg_color": "#10131a",
+        "border_color": "#2c3440",
+        "title_color": "#e9f0f6",
+        "message_color": "#9fb0bf",
+        "progress_bg_color": "#171d25",
+        "progress_chunk_color": "#7fc8ff",
+        "header_font_size": 9,
+        "title_font_size": 24,
+        "message_font_size": 9,
+    }
+
+
+def sanitize_startup_splash_custom(value):
+    base = default_startup_splash_custom()
+    if not isinstance(value, dict):
+        return base.copy()
+    out = base.copy()
+    for key in (
+        "bg_color",
+        "border_color",
+        "title_color",
+        "message_color",
+        "progress_bg_color",
+        "progress_chunk_color",
+    ):
+        out[key] = _normalize_hex_color(value.get(key, out[key]))
+    for key in ("header_text", "title_text"):
+        text = str(value.get(key, out[key]) if isinstance(value, dict) else out[key]).replace("\r", " ").replace("\n", " ").strip()
+        if not text:
+            text = out[key]
+        out[key] = text[:36]
+    for key, lo, hi in (
+        ("header_font_size", 7, 24),
+        ("title_font_size", 12, 48),
+        ("message_font_size", 7, 24),
+    ):
+        try:
+            out[key] = max(lo, min(hi, int(value.get(key, out[key]))))
+        except Exception:
+            pass
+    return out
+
+
+def load_startup_splash_custom_from_file():
+    try:
+        data = _data_load(DATA_KEY_SETTINGS, default={}, legacy_path=SETTINGS_FILE)
+        if isinstance(data, dict):
+            return sanitize_startup_splash_custom(data.get("startup_splash_custom", {}))
+    except Exception:
+        pass
+    return default_startup_splash_custom()
+
+
 def load_startup_theme_from_file():
     theme = "dark"
     accent = "#af52de"
     try:
-        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        data = _data_load(DATA_KEY_SETTINGS, default={}, legacy_path=SETTINGS_FILE)
         if isinstance(data, dict):
             if str(data.get("theme", "dark")).strip().lower() == "light":
                 theme = "light"
@@ -558,7 +946,7 @@ UI_TEXT_PAIRS = [
     ("🌐 <b>i18n強化</b> - 日本語/英語の表示を広範囲で統一<br>", "🌐 <b>Improved i18n</b> - More consistent Japanese/English localization<br>"),
     ("🧭 <b>初回セットアップウィザード</b> - Next/Back形式で初期設定を案内<br>", "🧭 <b>First-run Setup Wizard</b> - Guided initial setup with Next/Back flow<br>"),
     ("技術情報", "Technical Information"),
-    ("v0.8.3の新機能", "New in v0.8.3"),
+    ("v0.8.4の新機能", "New in v0.8.4"),
     ("最新の新機能", "Latest Features"),
     ("クレジットとライセンス", "Credits and License"),
     ("キーボードショートカット", "Keyboard Shortcuts"),
@@ -1438,16 +1826,11 @@ class AboutTab(QWidget):
         features_group = QGroupBox("最新の新機能")
         features_layout = QVBoxLayout(features_group)
         features_label = QLabel(
-            "🏠 <b>VerXホーム統合</b> - ダッシュボードを統合し、ローカル検索を強化<br>"
-            "🔁 <b>セッション復元強化</b> - 異常終了後の復元と定期自動保存に対応<br>"
-            "🌍 <b>サイト別設定</b> - JavaScript・ズーム・ミュート・通知をサイトごとに保存<br>"
-            "🎛️ <b>ホームカスタマイズ</b> - カード表示切替とクイックリンク固定に対応<br>"
-            "🔎 <b>横断検索結果</b> - 履歴・ブックマーク・リンクを一括検索<br>"
-            "📐 <b>タブバー位置変更</b> - 上/左/右/下から選択可能<br>"
-            "🎨 <b>アクセントカラー設定</b> - 好みの色に変更可能（再起動で完全反映）<br>"
-            "🧰 <b>ツール機能の個別ON/OFF</b> - 設定で各ツールを無効化可能<br>"
-            "🌐 <b>i18n強化</b> - 日本語/英語の表示を広範囲で統一<br>"
-            "🧭 <b>初回セットアップウィザード</b> - Next/Back形式で初期設定を案内<br>"
+            "🕵️ <b>User-Agent切替を強化</b> - プリセット選択とURLコマンド操作（:ua）に対応<br>"
+            "🕘 <b>履歴メンテコマンド追加</b> - 重複整理（:history-dedupe）とドメイン単位削除（:history-clear-domain）<br>"
+            "⬇️ <b>ダウンロード操作を拡張</b> - 失敗再試行 / フィルタ / 検索 / サマリーをURLコマンドから実行可能<br>"
+            "🗂️ <b>データエクスポート追加</b> - 履歴/ブックマーク/設定などをJSONでバックアップ（:export-data）<br>"
+            "🏠 <b>VerX Home文言更新</b> - ホーム表示文言を調整<br>"
         )
         features_label.setWordWrap(True)
         features_layout.addWidget(features_label)
@@ -1619,6 +2002,21 @@ class DownloadItemWidget(QWidget):
         self.retry_btn.setVisible(False)
         self.retry_btn.clicked.connect(self._retry_clicked)
         row.addWidget(self.retry_btn)
+        self.open_file_btn = QPushButton("開く")
+        self.open_file_btn.setObjectName("secondary_btn")
+        self.open_file_btn.setVisible(False)
+        self.open_file_btn.clicked.connect(self.open_saved_file)
+        row.addWidget(self.open_file_btn)
+        self.open_folder_btn = QPushButton("保存先")
+        self.open_folder_btn.setObjectName("secondary_btn")
+        self.open_folder_btn.setVisible(False)
+        self.open_folder_btn.clicked.connect(self.open_saved_folder)
+        row.addWidget(self.open_folder_btn)
+        self.copy_path_btn = QPushButton("パスコピー")
+        self.copy_path_btn.setObjectName("secondary_btn")
+        self.copy_path_btn.setVisible(False)
+        self.copy_path_btn.clicked.connect(self.copy_saved_path)
+        row.addWidget(self.copy_path_btn)
         self.copy_link_btn = QPushButton("URLコピー")
         self.copy_link_btn.setObjectName("secondary_btn")
         self.copy_link_btn.setVisible(bool(self.source_url))
@@ -1649,6 +2047,10 @@ class DownloadItemWidget(QWidget):
         self.status_label.setStyleSheet("color: #30d158; font-size: 9pt;")
         self.meta_label.setText(f"{self.created_at} | {self.saved_path}")
         self.retry_btn.setVisible(False)
+        has_path = bool(self.saved_path) and os.path.exists(self.saved_path)
+        self.open_file_btn.setVisible(has_path)
+        self.open_folder_btn.setVisible(has_path)
+        self.copy_path_btn.setVisible(bool(self.saved_path))
         if callable(self.changed_callback):
             self.changed_callback()
 
@@ -1658,6 +2060,9 @@ class DownloadItemWidget(QWidget):
         self.status_label.setStyleSheet("color: #ff453a; font-size: 9pt;")
         self.meta_label.setText(f"{self.created_at} | 中断")
         self.retry_btn.setVisible(False)
+        self.open_file_btn.setVisible(False)
+        self.open_folder_btn.setVisible(False)
+        self.copy_path_btn.setVisible(bool(self.saved_path))
         if callable(self.changed_callback):
             self.changed_callback()
 
@@ -1672,6 +2077,10 @@ class DownloadItemWidget(QWidget):
             detail = f"{detail} | {self.saved_path}"
         self.meta_label.setText(f"{self.created_at} | {detail}")
         self.retry_btn.setVisible(bool(self.retry_callback and self.source_url))
+        has_path = bool(self.saved_path) and os.path.exists(self.saved_path)
+        self.open_file_btn.setVisible(has_path)
+        self.open_folder_btn.setVisible(bool(self.saved_path))
+        self.copy_path_btn.setVisible(bool(self.saved_path))
         if callable(self.changed_callback):
             self.changed_callback()
 
@@ -1679,6 +2088,24 @@ class DownloadItemWidget(QWidget):
         if not self.source_url:
             return
         QApplication.clipboard().setText(self.source_url)
+
+    def copy_saved_path(self):
+        if not self.saved_path:
+            return
+        QApplication.clipboard().setText(self.saved_path)
+
+    def open_saved_file(self):
+        if not self.saved_path or not os.path.exists(self.saved_path):
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(self.saved_path))
+
+    def open_saved_folder(self):
+        if not self.saved_path:
+            return
+        folder = self.saved_path if os.path.isdir(self.saved_path) else os.path.dirname(self.saved_path)
+        if not folder:
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
 
     def _retry_clicked(self):
         if callable(self.retry_callback):
@@ -1716,6 +2143,7 @@ class DownloadManagerPanel(QWidget):
         self.filter_combo.addItem("進行中", "active")
         self.filter_combo.addItem("完了", "completed")
         self.filter_combo.addItem("失敗", "failed")
+        self.filter_combo.addItem("中断", "cancelled")
         self.filter_combo.currentIndexChanged.connect(self.apply_filter)
         header.addWidget(self.filter_combo)
         retry_failed_btn = QPushButton("失敗を再試行")
@@ -1728,6 +2156,16 @@ class DownloadManagerPanel(QWidget):
         clear_btn.setMinimumWidth(120)
         clear_btn.clicked.connect(self.clear_all)
         header.addWidget(clear_btn)
+        clear_done_btn = QPushButton("完了を削除")
+        clear_done_btn.setObjectName("secondary_btn")
+        clear_done_btn.setMinimumWidth(120)
+        clear_done_btn.clicked.connect(self.clear_completed)
+        header.addWidget(clear_done_btn)
+        clear_failed_btn = QPushButton("失敗を削除")
+        clear_failed_btn.setObjectName("secondary_btn")
+        clear_failed_btn.setMinimumWidth(120)
+        clear_failed_btn.clicked.connect(self.clear_failed)
+        header.addWidget(clear_failed_btn)
         layout.addLayout(header)
 
         self.scroll = QScrollArea()
@@ -1776,7 +2214,42 @@ class DownloadManagerPanel(QWidget):
                 visible_count += 1
         self.empty_label.setVisible(visible_count == 0)
 
-    def retry_failed_items(self):
+    def set_filter_mode(self, mode_text):
+        key = str(mode_text or "").strip().lower().replace("-", "_")
+        aliases = {
+            "all": "all",
+            "active": "active",
+            "running": "active",
+            "inprogress": "active",
+            "completed": "completed",
+            "done": "completed",
+            "failed": "failed",
+            "error": "failed",
+            "cancelled": "cancelled",
+            "canceled": "cancelled",
+            "cancel": "cancelled",
+        }
+        target = aliases.get(key, "")
+        if not target:
+            return False
+        idx = self.filter_combo.findData(target)
+        if idx < 0:
+            return False
+        self.filter_combo.setCurrentIndex(idx)
+        return True
+
+    def set_search_query(self, query_text):
+        self.search_input.setText(str(query_text or ""))
+        self.apply_filter()
+
+    def reset_filter(self):
+        self.search_input.clear()
+        idx = self.filter_combo.findData("all")
+        if idx >= 0:
+            self.filter_combo.setCurrentIndex(idx)
+        self.apply_filter()
+
+    def retry_failed_items(self, show_message=True):
         retried = 0
         for item in self.items:
             if item.status_key != "failed":
@@ -1784,10 +2257,11 @@ class DownloadManagerPanel(QWidget):
             if callable(item.retry_callback) and item.source_url:
                 item.retry_callback(item.source_url)
                 retried += 1
-        if retried == 0:
+        if show_message and retried == 0:
             QMessageBox.information(self, "ダウンロード再試行", "再試行できる失敗項目はありません。")
-        else:
+        elif show_message:
             QMessageBox.information(self, "ダウンロード再試行", f"{retried}件の再試行を開始しました。")
+        return retried
 
     def summary(self):
         out = {"active": 0, "completed": 0, "failed": 0, "cancelled": 0, "total": len(self.items)}
@@ -1806,6 +2280,35 @@ class DownloadManagerPanel(QWidget):
             item.deleteLater()
         self.items.clear()
         self.empty_label.show()
+
+    def _remove_items_by_status(self, statuses):
+        statuses = set(statuses or [])
+        remain = []
+        removed = 0
+        for item in self.items:
+            if item.status_key in statuses:
+                item.setParent(None)
+                item.deleteLater()
+                removed += 1
+            else:
+                remain.append(item)
+        self.items = remain
+        self.apply_filter()
+        return removed
+
+    def clear_completed(self):
+        removed = self._remove_items_by_status({"completed"})
+        if removed == 0:
+            QMessageBox.information(self, "ダウンロード履歴", "削除できる完了項目はありません。")
+        else:
+            QMessageBox.information(self, "ダウンロード履歴", f"完了項目を{removed}件削除しました。")
+
+    def clear_failed(self):
+        removed = self._remove_items_by_status({"failed", "cancelled"})
+        if removed == 0:
+            QMessageBox.information(self, "ダウンロード履歴", "削除できる失敗/中断項目はありません。")
+        else:
+            QMessageBox.information(self, "ダウンロード履歴", f"失敗/中断項目を{removed}件削除しました。")
 
 # ============================================================
 # クイックメモパネル
@@ -1841,16 +2344,19 @@ class NotesPanel(QWidget):
 
     def load_notes(self):
         try:
-            with open(NOTES_FILE, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-                self.editor.setPlainText(data.get('content', ''))
-        except (FileNotFoundError, json.JSONDecodeError):
+            data = _data_load(DATA_KEY_NOTES, default={}, legacy_path=NOTES_FILE)
+            if isinstance(data, dict):
+                self.editor.setPlainText(str(data.get('content', '')))
+        except Exception:
             pass
 
     def save_notes(self):
         try:
-            with open(NOTES_FILE, 'w', encoding='utf-8') as f:
-                json.dump({'content': self.editor.toPlainText()}, f, ensure_ascii=False)
+            _data_save(
+                DATA_KEY_NOTES,
+                {'content': self.editor.toPlainText()},
+                legacy_path=NOTES_FILE,
+            )
             self.status_label.setText(f"Saved at {datetime.now().strftime('%H:%M:%S')}")
         except IOError as e:
             self.status_label.setText(f"Save failed: {e}")
@@ -3478,12 +3984,15 @@ class BenchmarkDialog(QDialog):
         return statistics.mean(trimmed)
 
     def _benchmark_history_path(self):
-        return BENCHMARK_HISTORY_FILE
+        return APP_DB_FILE
 
     def _load_benchmark_history(self):
         try:
-            with open(self._benchmark_history_path(), "r", encoding="utf-8") as f:
-                data = json.load(f)
+            data = _data_load(
+                DATA_KEY_BENCHMARK_HISTORY,
+                default=[],
+                legacy_path=BENCHMARK_HISTORY_FILE,
+            )
             if isinstance(data, list):
                 return data
         except Exception:
@@ -3492,8 +4001,11 @@ class BenchmarkDialog(QDialog):
 
     def _save_benchmark_history(self, history):
         try:
-            with open(self._benchmark_history_path(), "w", encoding="utf-8") as f:
-                json.dump(history[-120:], f, ensure_ascii=False, indent=2)
+            _data_save(
+                DATA_KEY_BENCHMARK_HISTORY,
+                history[-120:],
+                legacy_path=BENCHMARK_HISTORY_FILE,
+            )
         except Exception:
             pass
 
@@ -3654,6 +4166,155 @@ class BenchmarkDialog(QDialog):
 # ============================================================
 # 設定ダイアログ
 # ============================================================
+class StartupSplashCustomDialog(QDialog):
+    def __init__(self, parent=None, custom=None):
+        super().__init__(parent)
+        self.setWindowTitle("Custom スプラッシュ設定")
+        self.resize(560, 540)
+        self.custom = sanitize_startup_splash_custom(custom or {})
+
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        form.setContentsMargins(8, 8, 8, 8)
+        form.setSpacing(8)
+        layout.addLayout(form)
+
+        self.color_previews = {}
+        for key, label in (
+            ("bg_color", "背景色"),
+            ("border_color", "枠線色"),
+            ("title_color", "タイトル色"),
+            ("message_color", "メッセージ色"),
+            ("progress_bg_color", "進捗背景色"),
+            ("progress_chunk_color", "進捗バー色"),
+        ):
+            row = QHBoxLayout()
+            preview = QLabel("  ")
+            preview.setFixedWidth(44)
+            preview.setStyleSheet("border:1px solid #666; border-radius:4px;")
+            btn = QPushButton("選択")
+            btn.setObjectName("secondary_btn")
+            btn.clicked.connect(lambda _, k=key: self.pick_color(k))
+            row.addWidget(preview)
+            row.addWidget(btn)
+            row.addStretch()
+            holder = QWidget()
+            holder.setLayout(row)
+            form.addRow(label + ":", holder)
+            self.color_previews[key] = preview
+
+        self.font_spins = {}
+        for key, label, lo, hi in (
+            ("header_font_size", "ヘッダー文字サイズ", 7, 24),
+            ("title_font_size", "タイトル文字サイズ", 12, 48),
+            ("message_font_size", "メッセージ文字サイズ", 7, 24),
+        ):
+            spin = QSpinBox()
+            spin.setRange(lo, hi)
+            spin.setValue(int(self.custom.get(key, lo)))
+            spin.valueChanged.connect(self.update_preview)
+            form.addRow(label + ":", spin)
+            self.font_spins[key] = spin
+
+        self.header_text_input = QLineEdit(str(self.custom.get("header_text", "CUSTOM BOOT")))
+        self.title_text_input = QLineEdit(str(self.custom.get("title_text", "VERX")))
+        self.header_text_input.textChanged.connect(self.update_preview)
+        self.title_text_input.textChanged.connect(self.update_preview)
+        form.addRow("ヘッダーテキスト:", self.header_text_input)
+        form.addRow("タイトルテキスト:", self.title_text_input)
+
+        reset_row = QHBoxLayout()
+        reset_btn = QPushButton("デフォルトに戻す")
+        reset_btn.setObjectName("secondary_btn")
+        reset_btn.clicked.connect(self.reset_defaults)
+        reset_row.addWidget(reset_btn)
+        reset_row.addStretch()
+        reset_holder = QWidget()
+        reset_holder.setLayout(reset_row)
+        form.addRow("", reset_holder)
+
+        self.preview = QFrame()
+        self.preview.setObjectName("startupSplashPreview")
+        self.preview.setFixedHeight(130)
+        p_layout = QVBoxLayout(self.preview)
+        p_layout.setContentsMargins(10, 8, 10, 8)
+        p_layout.setSpacing(4)
+        self.preview_header = QLabel("")
+        self.preview_title = QLabel("")
+        self.preview_message = QLabel("起動準備中...")
+        self.preview_progress = QProgressBar()
+        self.preview_progress.setRange(0, 100)
+        self.preview_progress.setValue(68)
+        self.preview_progress.setFormat("%p%")
+        p_layout.addWidget(self.preview_header)
+        p_layout.addWidget(self.preview_title)
+        p_layout.addWidget(self.preview_message)
+        p_layout.addWidget(self.preview_progress)
+        layout.addWidget(self.preview)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        self.update_preview()
+
+    def pick_color(self, key):
+        current = self.custom.get(key, "#ffffff")
+        color = QColorDialog.getColor(QColor(current), self, "スプラッシュ色を選択")
+        if not color.isValid():
+            return
+        self.custom[key] = color.name()
+        self.update_preview()
+
+    def reset_defaults(self):
+        self.custom = default_startup_splash_custom()
+        self.update_preview()
+
+    def update_preview(self):
+        for key, spin in self.font_spins.items():
+            self.custom[key] = int(spin.value())
+        self.custom["header_text"] = self.header_text_input.text()
+        self.custom["title_text"] = self.title_text_input.text()
+        for key in self.color_previews.keys():
+            self.custom[key] = _normalize_hex_color(self.custom.get(key))
+
+        cfg = sanitize_startup_splash_custom(self.custom)
+        self.custom = cfg
+        for key, spin in self.font_spins.items():
+            if spin.value() != int(cfg[key]):
+                spin.blockSignals(True)
+                spin.setValue(int(cfg[key]))
+                spin.blockSignals(False)
+        if self.header_text_input.text() != cfg["header_text"]:
+            self.header_text_input.blockSignals(True)
+            self.header_text_input.setText(cfg["header_text"])
+            self.header_text_input.blockSignals(False)
+        if self.title_text_input.text() != cfg["title_text"]:
+            self.title_text_input.blockSignals(True)
+            self.title_text_input.setText(cfg["title_text"])
+            self.title_text_input.blockSignals(False)
+
+        for key, preview in self.color_previews.items():
+            preview.setStyleSheet(f"background:{cfg[key]}; border:1px solid #666; border-radius:4px;")
+
+        self.preview_header.setText(cfg["header_text"])
+        self.preview_title.setText(cfg["title_text"])
+        self.preview_header.setStyleSheet(f"font-size: {cfg['header_font_size']}pt; color: {cfg['message_color']};")
+        self.preview_title.setStyleSheet(f"font-size: {cfg['title_font_size']}px; font-weight:700; color: {cfg['title_color']};")
+        self.preview_message.setStyleSheet(f"font-size: {cfg['message_font_size']}pt; color: {cfg['message_color']};")
+        self.preview.setStyleSheet(
+            f"""
+            QFrame#startupSplashPreview {{ background-color: {cfg['bg_color']}; border: 1px solid {cfg['border_color']}; border-radius: 6px; }}
+            QProgressBar {{ border: 1px solid {cfg['border_color']}; border-radius: 3px; background-color: {cfg['progress_bg_color']}; color: {cfg['title_color']}; text-align: center; height: 12px; }}
+            QProgressBar::chunk {{ background-color: {cfg['progress_chunk_color']}; border-radius: 2px; }}
+            """
+        )
+
+    def get_custom(self):
+        return sanitize_startup_splash_custom(self.custom)
+
+
 class SettingsDialog(QDialog):
     def __init__(self, parent=None, settings=None):
         super().__init__(parent)
@@ -3722,12 +4383,22 @@ class SettingsDialog(QDialog):
         self.startup_splash_style_combo.addItem("Neon", "neon")
         self.startup_splash_style_combo.addItem("Sunrise", "sunrise")
         self.startup_splash_style_combo.addItem("Mono", "mono")
+        self.startup_splash_style_combo.addItem("Custom", "custom")
         self.startup_splash_style_combo.addItem("なし", "none")
         splash_style = normalize_startup_splash_style(self.settings.get("startup_splash_style", "studio_nosa"))
         splash_index = self.startup_splash_style_combo.findData(splash_style)
         if splash_index >= 0:
             self.startup_splash_style_combo.setCurrentIndex(splash_index)
         general_layout.addRow("起動スプラッシュ:", self.startup_splash_style_combo)
+        self.startup_splash_custom = sanitize_startup_splash_custom(
+            self.settings.get("startup_splash_custom", {})
+        )
+        self.startup_splash_custom_button = QPushButton("Custom設定を開く...")
+        self.startup_splash_custom_button.setObjectName("secondary_btn")
+        self.startup_splash_custom_button.clicked.connect(self.open_startup_splash_custom_dialog)
+        general_layout.addRow("", self.startup_splash_custom_button)
+        self.startup_splash_style_combo.currentIndexChanged.connect(self.update_startup_splash_custom_visibility)
+        self.update_startup_splash_custom_visibility()
         splash_note = QLabel("※次回起動時に反映されます。")
         splash_note.setStyleSheet("color: #a0a0a0; font-size: 9pt;")
         general_layout.addRow("", splash_note)
@@ -3832,6 +4503,25 @@ class SettingsDialog(QDialog):
         self.javascript_enabled_checkbox = QCheckBox("JavaScriptを有効化")
         self.javascript_enabled_checkbox.setChecked(self.settings.get('javascript_enabled', True))
         privacy_layout.addWidget(self.javascript_enabled_checkbox)
+
+        self.user_agent_mode_combo = QComboBox()
+        for mode_key, pair in USER_AGENT_PRESETS.items():
+            self.user_agent_mode_combo.addItem(pair[0], mode_key)
+        ua_mode = normalize_user_agent_mode(self.settings.get('user_agent_mode', 'default'))
+        ua_idx = self.user_agent_mode_combo.findData(ua_mode)
+        if ua_idx >= 0:
+            self.user_agent_mode_combo.setCurrentIndex(ua_idx)
+        privacy_layout.addWidget(QLabel("User-Agentモード"))
+        privacy_layout.addWidget(self.user_agent_mode_combo)
+
+        self.user_agent_custom_input = QLineEdit(
+            sanitize_custom_user_agent(self.settings.get('user_agent_custom', ''))
+        )
+        self.user_agent_custom_input.setPlaceholderText("例: Mozilla/5.0 ...")
+        privacy_layout.addWidget(QLabel("カスタムUser-Agent"))
+        privacy_layout.addWidget(self.user_agent_custom_input)
+        self.user_agent_mode_combo.currentIndexChanged.connect(self.update_user_agent_custom_visibility)
+        self.update_user_agent_custom_visibility()
 
         clear_group = QGroupBox("閲覧データの削除")
         clear_layout = QVBoxLayout(clear_group)
@@ -3951,18 +4641,14 @@ class SettingsDialog(QDialog):
         release_content_layout.setContentsMargins(15, 15, 15, 15)
         release_content_layout.setSpacing(12)
 
-        today_group = QGroupBox("今日の実装・強化一覧")
+        today_group = QGroupBox("最近の実装・強化一覧")
         today_layout = QVBoxLayout(today_group)
         today_label = QLabel(
-            "• ベンチマーク実行中の閉じる操作を安全化（中断要求・停止待機を追加）<br>"
-            "• 起動時テーマ適用を改善（設定のライト/ダーク + アクセント色を起動直後から反映）<br>"
-            "• 縦タブ幅の仕様を修正（タイトル長で変動しない固定幅化、設定値を直接反映）<br>"
-            "• URLバーの `verx://home` / `verx://dashboard` / `verx://help` 手入力をサポート<br>"
-            "• メニューの「VERXについて」を修正（設定ダイアログのAboutタブを正しく開く）<br>"
-            "• VerX Homeのi18nを再設計（Tab Insights等の文言崩れ・英日混在を解消）<br>"
-            "• Recently Closed Tabsを改善（カード内リンクをクリックで再オープン可能に）<br>"
-            "• 株価表示ツールを堅牢化（Yahoo取得フォールバック + 失敗理由表示）<br>"
-            "• 設定 > VerXについて のロゴ表示を改善（`verx.ico` / `VERX.ico` を優先表示）"
+            "• User-Agent偽装を強化（プリセット選択 + :ua コマンド）<br>"
+            "• 履歴メンテ機能を追加（:history-dedupe / :history-clear-domain）<br>"
+            "• ダウンロード操作を強化（:downloads-retry-failed / :downloads-filter / :downloads-search / :downloads-summary）<br>"
+            "• データエクスポートを追加（:export-data でJSONバックアップ、:export-open-dir で保存先を開く）<br>"
+            "• ホームHTMLのサブタイトル文言を更新"
         )
         today_label.setWordWrap(True)
         today_layout.addWidget(today_label)
@@ -4003,6 +4689,19 @@ class SettingsDialog(QDialog):
             self.accent_color = color.name()
             self.accent_preview.setStyleSheet(f"background:{self.accent_color}; border:1px solid #666; border-radius:4px;")
 
+    def update_startup_splash_custom_visibility(self):
+        is_custom = (self.startup_splash_style_combo.currentData() == "custom")
+        self.startup_splash_custom_button.setEnabled(is_custom)
+
+    def update_user_agent_custom_visibility(self):
+        is_custom = (self.user_agent_mode_combo.currentData() == "custom")
+        self.user_agent_custom_input.setEnabled(is_custom)
+
+    def open_startup_splash_custom_dialog(self):
+        dlg = StartupSplashCustomDialog(self, self.startup_splash_custom)
+        if dlg.exec():
+            self.startup_splash_custom = dlg.get_custom()
+
     def get_settings(self):
         blocklists = [line.strip() for line in self.blocklist_editor.toPlainText().splitlines() if line.strip()]
         theme = 'dark' if self.dark_radio.isChecked() else 'light'
@@ -4020,8 +4719,11 @@ class SettingsDialog(QDialog):
             'restore_session': self.restore_session_checkbox.isChecked(),
             'show_status_bar': self.show_status_bar_checkbox.isChecked(),
             'startup_splash_style': self.startup_splash_style_combo.currentData() or "studio_nosa",
+            'startup_splash_custom': sanitize_startup_splash_custom(self.startup_splash_custom),
             'do_not_track': self.do_not_track_checkbox.isChecked(),
             'javascript_enabled': self.javascript_enabled_checkbox.isChecked(),
+            'user_agent_mode': normalize_user_agent_mode(self.user_agent_mode_combo.currentData()),
+            'user_agent_custom': sanitize_custom_user_agent(self.user_agent_custom_input.text()),
             'tool_feature_flags': {
                 'tools_hub': self.tools_hub_checkbox.isChecked(),
                 'tab_manager': self.tab_manager_checkbox.isChecked(),
@@ -4513,6 +5215,7 @@ class BookmarkManagerDialog(QDialog):
 class WebEngineView(QWebEngineView):
     loadFinishedSignal = Signal(dict)
     download_item_created = Signal(object, str)
+    _handled_download_items = set()
 
     def __init__(self, is_private=False, download_panel=None, main_window=None, parent=None):
         super().__init__(parent)
@@ -4526,6 +5229,11 @@ class WebEngineView(QWebEngineView):
             private_profile = QWebEngineProfile(self)
             private_profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.NoCache)
             private_profile.setPersistentCookiesPolicy(QWebEngineProfile.PersistentCookiesPolicy.NoPersistentCookies)
+            if self.main_window and hasattr(self.main_window, "resolve_user_agent"):
+                try:
+                    private_profile.setHttpUserAgent(self.main_window.resolve_user_agent())
+                except Exception:
+                    pass
             page = QWebEnginePage(private_profile, self)
             self.setPage(page)
             private_profile.downloadRequested.connect(self.handle_download)
@@ -4541,16 +5249,92 @@ class WebEngineView(QWebEngineView):
                 "title": self.page().title()
             })
 
+    def _download_is_finished(self, download_item):
+        try:
+            fn = getattr(download_item, "isFinished", None)
+            if callable(fn):
+                return bool(fn())
+        except Exception:
+            pass
+        try:
+            state_text = str(download_item.state()).lower()
+            return ("complete" in state_text) or ("cancel" in state_text) or ("interrupt" in state_text)
+        except Exception:
+            return False
+
+    def _connect_download_finished(self, download_item, callback):
+        finished_signal = getattr(download_item, "finished", None)
+        if finished_signal is not None:
+            finished_signal.connect(callback)
+            return
+        state_changed = getattr(download_item, "stateChanged", None)
+        if state_changed is not None:
+            fired = {"done": False}
+
+            def _on_state_changed(*_args):
+                if fired["done"]:
+                    return
+                if self._download_is_finished(download_item):
+                    fired["done"] = True
+                    callback()
+
+            state_changed.connect(_on_state_changed)
+            _on_state_changed()
+            return
+
+        # Fallback for bindings without finished/stateChanged.
+        poller = QTimer(self)
+        poller.setInterval(250)
+
+        def _poll_finished():
+            if self._download_is_finished(download_item):
+                try:
+                    poller.stop()
+                except Exception:
+                    pass
+                callback()
+
+        poller.timeout.connect(_poll_finished)
+        poller.start()
+        _poll_finished()
+
     def handle_download(self, download_item):
+        # Non-private tabs share one profile; the same signal can reach multiple tab instances.
+        item_key = id(download_item)
+        if item_key in WebEngineView._handled_download_items:
+            return
+        WebEngineView._handled_download_items.add(item_key)
+        try:
+            self._connect_download_finished(
+                download_item,
+                lambda k=item_key: WebEngineView._handled_download_items.discard(k)
+            )
+        except Exception:
+            pass
+
         filename = download_item.downloadFileName()
         downloads_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
         save_path = ""
         auto_sorted = False
+        user_selected_path = False
         source_url = ""
+        open_pdf_after_download = False
         try:
             source_url = download_item.url().toString()
         except Exception:
             source_url = ""
+        is_pdf_download = False
+        try:
+            mime_fn = getattr(download_item, "mimeType", None)
+            mime = str(mime_fn() if callable(mime_fn) else "").lower().strip()
+            if "pdf" in mime:
+                is_pdf_download = True
+        except Exception:
+            pass
+        if not is_pdf_download:
+            lower_name = str(filename or "").lower()
+            lower_url = str(source_url or "").lower()
+            is_pdf_download = lower_name.endswith(".pdf") or ".pdf" in lower_url
         if self.main_window and not self.is_private and bool(getattr(self.main_window, "download_auto_sort_enabled", False)):
             ext = os.path.splitext(filename)[1].lower()
             rules = getattr(self.main_window, "download_auto_sort_rules", {}) or {}
@@ -4569,10 +5353,32 @@ class WebEngineView(QWebEngineView):
                         save_path = ""
                     break
         if not save_path:
-            suggested_path = os.path.join(downloads_dir, filename)
-            save_path, _ = QFileDialog.getSaveFileName(
-                self, "Save File", suggested_path, "All Files (*)"
-            )
+            if is_pdf_download:
+                # Open PDFs in-tab: download once to a temp file and navigate to it.
+                pdf_dir = os.path.join(tempfile.gettempdir(), "verx-pdf-view")
+                try:
+                    os.makedirs(pdf_dir, exist_ok=True)
+                except Exception:
+                    pdf_dir = downloads_dir
+                base_name = filename if str(filename or "").lower().endswith(".pdf") else "document.pdf"
+                if not base_name:
+                    base_name = "document.pdf"
+                stem, ext = os.path.splitext(base_name)
+                if not ext:
+                    ext = ".pdf"
+                candidate = os.path.join(pdf_dir, f"{stem}{ext}")
+                if os.path.exists(candidate):
+                    candidate = os.path.join(pdf_dir, f"{stem}-{int(time.time() * 1000)}{ext}")
+                save_path = candidate
+                open_pdf_after_download = True
+            else:
+                suggested_path = os.path.join(downloads_dir, filename)
+                save_path, _ = QFileDialog.getSaveFileName(
+                    self, "Save File", suggested_path, "All Files (*)"
+                )
+                user_selected_path = bool(save_path)
+        if save_path and (not user_selected_path):
+            save_path = self._ensure_unique_download_path(save_path)
         if save_path:
             download_item.setDownloadDirectory(os.path.dirname(save_path))
             download_item.setDownloadFileName(os.path.basename(save_path))
@@ -4584,14 +5390,53 @@ class WebEngineView(QWebEngineView):
                     source_url=source_url,
                     retry_callback=self._retry_download_request
                 )
-                download_item.downloadProgress.connect(dl_widget.update_progress)
-                download_item.finished.connect(
-                    lambda item=download_item, w=dl_widget, path=save_path: self._finalize_download_widget(item, w, path)
+                progress_signal = getattr(download_item, "downloadProgress", None)
+                if progress_signal is not None:
+                    progress_signal.connect(dl_widget.update_progress)
+                else:
+                    def _push_download_progress(_value=None, item=download_item, widget=dl_widget):
+                        try:
+                            widget.update_progress(int(item.receivedBytes()), int(item.totalBytes()))
+                        except Exception:
+                            pass
+                    received_changed = getattr(download_item, "receivedBytesChanged", None)
+                    total_changed = getattr(download_item, "totalBytesChanged", None)
+                    if received_changed is not None:
+                        received_changed.connect(_push_download_progress)
+                    if total_changed is not None:
+                        total_changed.connect(_push_download_progress)
+                self._connect_download_finished(
+                    download_item,
+                    lambda item=download_item, w=dl_widget, path=save_path, open_pdf=open_pdf_after_download:
+                    self._on_download_finished(item, w, path, open_pdf=open_pdf)
+                )
+            else:
+                self._connect_download_finished(
+                    download_item,
+                    lambda item=download_item, path=save_path, open_pdf=open_pdf_after_download:
+                    self._on_download_finished(item, None, path, open_pdf=open_pdf)
                 )
             if auto_sorted and self.main_window and hasattr(self.main_window, "status_bar"):
                 self.main_window.status_bar.showMessage(f"自動仕分け保存: {save_path}", 2500)
         else:
             download_item.cancel()
+
+    def _ensure_unique_download_path(self, path):
+        path = str(path or "").strip()
+        if not path:
+            return path
+        if not os.path.exists(path):
+            return path
+        base_dir = os.path.dirname(path)
+        base_name = os.path.basename(path)
+        stem, ext = os.path.splitext(base_name)
+        if not stem:
+            stem = "download"
+        for i in range(1, 1000):
+            candidate = os.path.join(base_dir, f"{stem} ({i}){ext}")
+            if not os.path.exists(candidate):
+                return candidate
+        return os.path.join(base_dir, f"{stem}-{int(time.time() * 1000)}{ext}")
 
     def _retry_download_request(self, source_url):
         url = str(source_url or "").strip()
@@ -4652,6 +5497,20 @@ class WebEngineView(QWebEngineView):
         except Exception:
             pass
         dl_widget.mark_finished(save_path)
+
+    def _on_download_finished(self, download_item, dl_widget, save_path, open_pdf=False):
+        if dl_widget:
+            self._finalize_download_widget(download_item, dl_widget, save_path)
+        if not open_pdf:
+            return
+        try:
+            state_text = str(download_item.state()).lower()
+            if "complete" not in state_text and not os.path.exists(save_path):
+                return
+        except Exception:
+            if not os.path.exists(save_path):
+                return
+        QTimer.singleShot(0, lambda p=save_path: self.setUrl(QUrl.fromLocalFile(p)))
 
     def set_auto_refresh(self, seconds):
         self.auto_refresh_timer.stop()
@@ -5094,8 +5953,12 @@ class MainWindow(QMainWindow):
         self.restore_session_on_start = True
         self.show_status_bar_setting = True
         self.startup_splash_style = "studio_nosa"
+        self.startup_splash_custom = default_startup_splash_custom()
         self.do_not_track = False
         self.javascript_enabled = True
+        self.user_agent_mode = "default"
+        self.user_agent_custom = ""
+        self.default_user_agent = ""
         self.onboarding_completed = False
         self.pinned_tabs = set()
         self.closed_tabs = []  # (url, title) スタック
@@ -5126,6 +5989,13 @@ class MainWindow(QMainWindow):
         self._update_check_manual = False
         self._session_dirty = False
         self._crash_recovered = False
+        self.tab_sleep_enabled = True
+        self.tab_sleep_minutes = 25
+        self.tab_sleep_exclude_pinned = True
+        self._tab_last_active = {}
+        self.split_view_enabled = False
+        self.split_view_orientation = "vertical"
+        self.split_secondary_browser = None
 
         self.ad_blocker = AdBlocker(self)
         patch_dialog_i18n()
@@ -5136,6 +6006,7 @@ class MainWindow(QMainWindow):
 
         self._report_startup_progress(12, "設定を読み込み中...")
         self.load_settings()
+        self.apply_user_agent_settings()
         self._report_startup_progress(20, "ブックマークを読み込み中...")
         self.load_bookmarks()
         self._report_startup_progress(26, "履歴を読み込み中...")
@@ -5195,7 +6066,37 @@ class MainWindow(QMainWindow):
         self.tabs.setContextMenuPolicy(Qt.CustomContextMenu)
         self.tabs.customContextMenuRequested.connect(self.show_tab_context_menu)
         self.apply_tab_bar_position()
-        content_layout.addWidget(self.tabs)
+        self.tabs_page = QWidget()
+        self.tabs_page_layout = QVBoxLayout(self.tabs_page)
+        self.tabs_page_layout.setContentsMargins(0, 0, 0, 0)
+        self.tabs_page_layout.setSpacing(0)
+        self.tabs_page_layout.addWidget(self.tabs)
+
+        self.split_view_page = QWidget()
+        self.split_view_layout = QVBoxLayout(self.split_view_page)
+        self.split_view_layout.setContentsMargins(0, 0, 0, 0)
+        self.split_view_layout.setSpacing(0)
+        self.split_view_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.split_primary_host = QWidget()
+        self.split_primary_layout = QVBoxLayout(self.split_primary_host)
+        self.split_primary_layout.setContentsMargins(0, 0, 0, 0)
+        self.split_primary_layout.setSpacing(0)
+        self.split_secondary_host = QWidget()
+        self.split_secondary_layout = QVBoxLayout(self.split_secondary_host)
+        self.split_secondary_layout.setContentsMargins(0, 0, 0, 0)
+        self.split_secondary_layout.setSpacing(0)
+        self.split_secondary_placeholder = QLabel("分割ビューは無効です")
+        self.split_secondary_placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.split_secondary_layout.addWidget(self.split_secondary_placeholder)
+        self.split_view_splitter.addWidget(self.split_primary_host)
+        self.split_view_splitter.addWidget(self.split_secondary_host)
+        self.split_view_layout.addWidget(self.split_view_splitter)
+        self._apply_split_orientation()
+
+        self.browser_stack = QStackedWidget()
+        self.browser_stack.addWidget(self.tabs_page)
+        self.browser_stack.addWidget(self.split_view_page)
+        content_layout.addWidget(self.browser_stack)
 
         # --- 検索ウィジェット ---
         self.find_widget = FindWidget(self)
@@ -5254,6 +6155,7 @@ class MainWindow(QMainWindow):
         self.page_load_progress.hide()
         self.status_bar.addPermanentWidget(self.page_load_progress)
         self._browser_load_state = {}
+        self._notify_json_db_migration_result()
 
         if not self.show_status_bar_setting:
             self.status_bar.hide()
@@ -5279,6 +6181,10 @@ class MainWindow(QMainWindow):
         self.session_timer.setInterval(15000)
         self.session_timer.timeout.connect(lambda: self.save_session(dirty=True))
         self.session_timer.start()
+        self.tab_sleep_timer = QTimer(self)
+        self.tab_sleep_timer.setInterval(60000)
+        self.tab_sleep_timer.timeout.connect(self._auto_sleep_inactive_tabs)
+        self.tab_sleep_timer.start()
         QTimer.singleShot(3500, lambda: self.check_for_updates(manual=False))
         if not self.onboarding_completed:
             QTimer.singleShot(0, self.show_welcome_and_initial_settings)
@@ -5449,6 +6355,7 @@ class MainWindow(QMainWindow):
         make_action("Ctrl+Alt+/", self.open_verx_help)
         make_action("F1", self.open_verx_help)
         make_action("Ctrl+Shift+D", self.duplicate_current_tab)
+        make_action("Ctrl+\\", self.toggle_split_view)
 
     def setup_main_menu(self):
         self.main_menu = QMenu(self)
@@ -5495,6 +6402,10 @@ class MainWindow(QMainWindow):
         translate_action = QAction(qta.icon('fa5s.language'), "ページ翻訳", self)
         translate_action.triggered.connect(self.translate_page)
         tools_menu.addAction(translate_action)
+
+        site_perm_action = QAction(qta.icon('fa5s.user-shield'), "サイト権限マネージャ", self)
+        site_perm_action.triggered.connect(self.open_site_permissions_dialog)
+        tools_menu.addAction(site_perm_action)
 
         copy_url_action = QAction(qta.icon('fa5s.copy'), "ページURLをコピー", self)
         copy_url_action.triggered.connect(self.copy_page_url)
@@ -5585,6 +6496,10 @@ class MainWindow(QMainWindow):
         tab_manager_action = QAction(qta.icon('fa5s.window-restore'), "タブマネージャー", self)
         tab_manager_action.triggered.connect(self.show_tab_manager_dialog)
         tools_menu.addAction(tab_manager_action)
+
+        split_view_action = QAction(qta.icon('fa5s.columns'), "分割ビュー切替 (Ctrl+\\)", self)
+        split_view_action.triggered.connect(self.toggle_split_view)
+        tools_menu.addAction(split_view_action)
 
         tools_hub_action = QAction(qta.icon('fa5s.toolbox'), "Tools Hubを開く", self)
         tools_hub_action.triggered.connect(self.open_tools_panel)
@@ -5769,105 +6684,189 @@ class MainWindow(QMainWindow):
     # ============================================================
     # データ I/O
     # ============================================================
+    def _notify_json_db_migration_result(self):
+        # JSON migration policy is disabled (fresh DB-only policy).
+        return
+
+    def migrate_json_data_to_db(self, force=False, notify=False):
+        _ = force
+        summary = {"migrated": 0, "skipped": len(LEGACY_JSON_DATASETS), "migrated_keys": [], "skipped_keys": list(LEGACY_JSON_DATASETS.keys())}
+        if notify and hasattr(self, "status_bar") and self.status_bar:
+            self.status_bar.showMessage(
+                "JSON→DB移行ポリシーは無効です。新規DBで初期化済みです。",
+                5000,
+            )
+        return summary
+
+    def resolve_user_agent(self):
+        mode = normalize_user_agent_mode(self.user_agent_mode)
+        custom = sanitize_custom_user_agent(self.user_agent_custom)
+        if mode == "custom":
+            return custom or self.default_user_agent
+        preset = USER_AGENT_PRESETS.get(mode, ("", ""))[1]
+        if preset:
+            return preset
+        return self.default_user_agent
+
+    def apply_user_agent_settings(self):
+        profile = QWebEngineProfile.defaultProfile()
+        if not self.default_user_agent:
+            try:
+                self.default_user_agent = str(profile.httpUserAgent() or "")
+            except Exception:
+                self.default_user_agent = ""
+        ua = self.resolve_user_agent()
+        try:
+            profile.setHttpUserAgent(ua)
+        except Exception:
+            pass
+        if hasattr(self, "tabs"):
+            for i in range(self.tabs.count()):
+                browser = self.tabs.widget(i)
+                if not browser or not getattr(browser, "is_private", False):
+                    continue
+                try:
+                    browser.page().profile().setHttpUserAgent(ua)
+                except Exception:
+                    pass
+
+    def _display_name_for_user_agent_mode(self, mode):
+        key = normalize_user_agent_mode(mode)
+        return USER_AGENT_PRESETS.get(key, ("default", ""))[0]
+
+    def _set_user_agent_mode_from_command(self, mode_text, custom_ua=""):
+        raw_mode = str(mode_text or "").strip().lower().replace("-", "_")
+        if raw_mode in USER_AGENT_PRESETS:
+            mode_key = raw_mode
+        else:
+            mode_key = USER_AGENT_MODE_ALIASES.get(raw_mode, "")
+        mode_key = normalize_user_agent_mode(mode_key or "default")
+        if mode_key == "custom":
+            custom_text = sanitize_custom_user_agent(custom_ua)
+            if not custom_text:
+                return False, "カスタムUA文字列が空です。Usage: :ua set custom <ua>"
+            self.user_agent_custom = custom_text
+        self.user_agent_mode = mode_key
+        self.apply_user_agent_settings()
+        self.save_settings()
+        mode_label = self._display_name_for_user_agent_mode(mode_key)
+        if mode_key == "custom":
+            return True, f"User-Agentを変更しました: {mode_label}"
+        return True, f"User-Agentを変更しました: {mode_label}"
+
     def load_settings(self):
         try:
-            with open(SETTINGS_FILE, 'r') as f:
-                settings = json.load(f)
-                self.new_tab_url = settings.get('new_tab_url', DEFAULT_URL)
-                self.adblock_enabled = settings.get('adblock_enabled', True)
-                self.adblock_lists = settings.get('adblock_lists', ["https://easylist.to/easylist/easylist.txt"])
-                self.theme = settings.get('theme', 'dark')
-                self.accent_color = _normalize_hex_color(settings.get('accent_color', '#af52de'))
-                loaded_language = settings.get('language', 'ja')
-                self.language = loaded_language if loaded_language in SUPPORTED_LANGUAGES else 'ja'
-                self.font_size = settings.get('font_size', 10)
-                self.max_tab_width = settings.get('max_tab_width', 200)
-                self.tab_bar_position = settings.get('tab_bar_position', 'top')
-                self.search_engine = settings.get('search_engine', 'Google')
-                self.restore_session_on_start = settings.get('restore_session', True)
-                self.show_status_bar_setting = settings.get('show_status_bar', True)
-                self.startup_splash_style = normalize_startup_splash_style(
-                    settings.get('startup_splash_style', 'studio_nosa')
+            settings = _data_load(DATA_KEY_SETTINGS, default={}, legacy_path=SETTINGS_FILE)
+            if not isinstance(settings, dict):
+                settings = {}
+            self.new_tab_url = settings.get('new_tab_url', DEFAULT_URL)
+            self.adblock_enabled = settings.get('adblock_enabled', True)
+            self.adblock_lists = settings.get('adblock_lists', ["https://easylist.to/easylist/easylist.txt"])
+            self.theme = settings.get('theme', 'dark')
+            self.accent_color = _normalize_hex_color(settings.get('accent_color', '#af52de'))
+            loaded_language = settings.get('language', 'ja')
+            self.language = loaded_language if loaded_language in SUPPORTED_LANGUAGES else 'ja'
+            self.font_size = settings.get('font_size', 10)
+            self.max_tab_width = settings.get('max_tab_width', 200)
+            self.tab_bar_position = settings.get('tab_bar_position', 'top')
+            self.search_engine = settings.get('search_engine', 'Google')
+            self.restore_session_on_start = settings.get('restore_session', True)
+            self.show_status_bar_setting = settings.get('show_status_bar', True)
+            self.startup_splash_style = normalize_startup_splash_style(
+                settings.get('startup_splash_style', 'studio_nosa')
+            )
+            self.startup_splash_custom = sanitize_startup_splash_custom(
+                settings.get('startup_splash_custom', {})
+            )
+            self.do_not_track = settings.get('do_not_track', False)
+            self.javascript_enabled = settings.get('javascript_enabled', True)
+            self.user_agent_mode = normalize_user_agent_mode(settings.get('user_agent_mode', 'default'))
+            self.user_agent_custom = sanitize_custom_user_agent(settings.get('user_agent_custom', ''))
+            self.onboarding_completed = settings.get('onboarding_completed', False)
+            self.tab_sleep_enabled = bool(settings.get('tab_sleep_enabled', True))
+            try:
+                self.tab_sleep_minutes = max(2, min(240, int(settings.get('tab_sleep_minutes', 25))))
+            except Exception:
+                self.tab_sleep_minutes = 25
+            self.tab_sleep_exclude_pinned = bool(settings.get('tab_sleep_exclude_pinned', True))
+            self.split_view_orientation = "horizontal" if str(settings.get('split_view_orientation', 'vertical')).lower() == "horizontal" else "vertical"
+            self.download_auto_sort_enabled = bool(settings.get('download_auto_sort_enabled', False))
+            loaded_flags = settings.get('tool_feature_flags', {})
+            self.tool_feature_flags = DEFAULT_TOOL_FEATURE_FLAGS.copy()
+            if isinstance(loaded_flags, dict):
+                for key in self.tool_feature_flags.keys():
+                    if key in loaded_flags:
+                        self.tool_feature_flags[key] = bool(loaded_flags.get(key))
+            loaded_rules = settings.get('download_auto_sort_rules', {})
+            if isinstance(loaded_rules, dict):
+                clean_rules = {}
+                for folder, ext_list in loaded_rules.items():
+                    if isinstance(folder, str) and isinstance(ext_list, list):
+                        clean_ext = []
+                        for ext in ext_list:
+                            if isinstance(ext, str) and ext.strip():
+                                ex = ext.strip().lower()
+                                if not ex.startswith("."):
+                                    ex = "." + ex
+                                clean_ext.append(ex)
+                        if clean_ext:
+                            clean_rules[folder.strip()] = clean_ext
+                if clean_rules:
+                    self.download_auto_sort_rules = clean_rules
+            loaded_site_prefs = settings.get('site_preferences', {})
+            self.site_preferences = {}
+            if isinstance(loaded_site_prefs, dict):
+                for host, pref in loaded_site_prefs.items():
+                    if isinstance(host, str) and isinstance(pref, dict):
+                        clean_pref = {}
+                        if 'javascript_enabled' in pref:
+                            clean_pref['javascript_enabled'] = bool(pref.get('javascript_enabled'))
+                        if 'zoom_factor' in pref:
+                            try:
+                                z = float(pref.get('zoom_factor'))
+                                clean_pref['zoom_factor'] = max(0.25, min(5.0, z))
+                            except Exception:
+                                pass
+                        if 'mute_audio' in pref:
+                            clean_pref['mute_audio'] = bool(pref.get('mute_audio'))
+                        for permission_key in SITE_PERMISSION_FEATURES.keys():
+                            if permission_key in pref:
+                                clean_pref[permission_key] = bool(pref.get(permission_key))
+                        self.site_preferences[host.lower()] = clean_pref
+            loaded_home_visibility = settings.get('home_card_visibility', {})
+            self.home_card_visibility = DEFAULT_HOME_CARD_VISIBILITY.copy()
+            if isinstance(loaded_home_visibility, dict):
+                for key in self.home_card_visibility.keys():
+                    if key in loaded_home_visibility:
+                        self.home_card_visibility[key] = bool(loaded_home_visibility.get(key))
+            loaded_home_pins = settings.get('home_pinned_links', [])
+            self.home_pinned_links = []
+            if isinstance(loaded_home_pins, list):
+                for item in loaded_home_pins:
+                    if isinstance(item, dict):
+                        n = str(item.get('name', '')).strip()
+                        u = str(item.get('url', '')).strip()
+                        if n and u:
+                            self.home_pinned_links.append({'name': n, 'url': u})
+            self.stock_favorites = self._sanitize_stock_favorites(
+                settings.get('stock_favorites', DEFAULT_STOCK_SYMBOLS[:6])
+            )
+            self.auto_check_updates = bool(settings.get('auto_check_updates', True))
+            self.update_repo = str(settings.get('update_repo', DEFAULT_UPDATE_REPO) or DEFAULT_UPDATE_REPO).strip()
+            if not self.update_repo:
+                self.update_repo = DEFAULT_UPDATE_REPO
+            try:
+                self.update_check_interval_hours = max(
+                    1, int(settings.get('update_check_interval_hours', DEFAULT_UPDATE_CHECK_INTERVAL_HOURS))
                 )
-                self.do_not_track = settings.get('do_not_track', False)
-                self.javascript_enabled = settings.get('javascript_enabled', True)
-                self.onboarding_completed = settings.get('onboarding_completed', False)
-                self.download_auto_sort_enabled = bool(settings.get('download_auto_sort_enabled', False))
-                loaded_flags = settings.get('tool_feature_flags', {})
-                self.tool_feature_flags = DEFAULT_TOOL_FEATURE_FLAGS.copy()
-                if isinstance(loaded_flags, dict):
-                    for key in self.tool_feature_flags.keys():
-                        if key in loaded_flags:
-                            self.tool_feature_flags[key] = bool(loaded_flags.get(key))
-                loaded_rules = settings.get('download_auto_sort_rules', {})
-                if isinstance(loaded_rules, dict):
-                    clean_rules = {}
-                    for folder, ext_list in loaded_rules.items():
-                        if isinstance(folder, str) and isinstance(ext_list, list):
-                            clean_ext = []
-                            for ext in ext_list:
-                                if isinstance(ext, str) and ext.strip():
-                                    ex = ext.strip().lower()
-                                    if not ex.startswith("."):
-                                        ex = "." + ex
-                                    clean_ext.append(ex)
-                            if clean_ext:
-                                clean_rules[folder.strip()] = clean_ext
-                    if clean_rules:
-                        self.download_auto_sort_rules = clean_rules
-                loaded_site_prefs = settings.get('site_preferences', {})
-                self.site_preferences = {}
-                if isinstance(loaded_site_prefs, dict):
-                    for host, pref in loaded_site_prefs.items():
-                        if isinstance(host, str) and isinstance(pref, dict):
-                            clean_pref = {}
-                            if 'javascript_enabled' in pref:
-                                clean_pref['javascript_enabled'] = bool(pref.get('javascript_enabled'))
-                            if 'zoom_factor' in pref:
-                                try:
-                                    z = float(pref.get('zoom_factor'))
-                                    clean_pref['zoom_factor'] = max(0.25, min(5.0, z))
-                                except Exception:
-                                    pass
-                            if 'mute_audio' in pref:
-                                clean_pref['mute_audio'] = bool(pref.get('mute_audio'))
-                            if 'notifications_enabled' in pref:
-                                clean_pref['notifications_enabled'] = bool(pref.get('notifications_enabled'))
-                            self.site_preferences[host.lower()] = clean_pref
-                loaded_home_visibility = settings.get('home_card_visibility', {})
-                self.home_card_visibility = DEFAULT_HOME_CARD_VISIBILITY.copy()
-                if isinstance(loaded_home_visibility, dict):
-                    for key in self.home_card_visibility.keys():
-                        if key in loaded_home_visibility:
-                            self.home_card_visibility[key] = bool(loaded_home_visibility.get(key))
-                loaded_home_pins = settings.get('home_pinned_links', [])
-                self.home_pinned_links = []
-                if isinstance(loaded_home_pins, list):
-                    for item in loaded_home_pins:
-                        if isinstance(item, dict):
-                            n = str(item.get('name', '')).strip()
-                            u = str(item.get('url', '')).strip()
-                            if n and u:
-                                self.home_pinned_links.append({'name': n, 'url': u})
-                self.stock_favorites = self._sanitize_stock_favorites(
-                    settings.get('stock_favorites', DEFAULT_STOCK_SYMBOLS[:6])
-                )
-                self.auto_check_updates = bool(settings.get('auto_check_updates', True))
-                self.update_repo = str(settings.get('update_repo', DEFAULT_UPDATE_REPO) or DEFAULT_UPDATE_REPO).strip()
-                if not self.update_repo:
-                    self.update_repo = DEFAULT_UPDATE_REPO
-                try:
-                    self.update_check_interval_hours = max(
-                        1, int(settings.get('update_check_interval_hours', DEFAULT_UPDATE_CHECK_INTERVAL_HOURS))
-                    )
-                except Exception:
-                    self.update_check_interval_hours = DEFAULT_UPDATE_CHECK_INTERVAL_HOURS
-                try:
-                    self.last_update_check_ts = float(settings.get('last_update_check_ts', 0.0) or 0.0)
-                except Exception:
-                    self.last_update_check_ts = 0.0
-                self.updater_path = str(settings.get('updater_path', '') or '').strip()
-        except (FileNotFoundError, json.JSONDecodeError) as e:
+            except Exception:
+                self.update_check_interval_hours = DEFAULT_UPDATE_CHECK_INTERVAL_HOURS
+            try:
+                self.last_update_check_ts = float(settings.get('last_update_check_ts', 0.0) or 0.0)
+            except Exception:
+                self.last_update_check_ts = 0.0
+            self.updater_path = str(settings.get('updater_path', '') or '').strip()
+        except Exception as e:
             print(f"Settings load failed: {e}, using defaults")
             self.adblock_enabled = True
             self.adblock_lists = ["https://easylist.to/easylist/easylist.txt"]
@@ -5878,6 +6877,13 @@ class MainWindow(QMainWindow):
             self.stock_favorites = DEFAULT_STOCK_SYMBOLS[:6]
             self.download_auto_sort_enabled = False
             self.startup_splash_style = "studio_nosa"
+            self.startup_splash_custom = default_startup_splash_custom()
+            self.user_agent_mode = "default"
+            self.user_agent_custom = ""
+            self.tab_sleep_enabled = True
+            self.tab_sleep_minutes = 25
+            self.tab_sleep_exclude_pinned = True
+            self.split_view_orientation = "vertical"
             self.auto_check_updates = True
             self.update_repo = DEFAULT_UPDATE_REPO
             self.update_check_interval_hours = DEFAULT_UPDATE_CHECK_INTERVAL_HOURS
@@ -5888,8 +6894,8 @@ class MainWindow(QMainWindow):
         self.ad_blocker.set_blocklists(self.adblock_lists)
         self.ad_blocker.set_do_not_track(self.do_not_track)
 
-    def save_settings(self):
-        settings = {
+    def _settings_snapshot(self):
+        return {
             'new_tab_url': self.new_tab_url,
             'adblock_enabled': self.adblock_enabled,
             'adblock_lists': self.adblock_lists,
@@ -5903,9 +6909,16 @@ class MainWindow(QMainWindow):
             'restore_session': self.restore_session_on_start,
             'show_status_bar': self.show_status_bar_setting,
             'startup_splash_style': self.startup_splash_style,
+            'startup_splash_custom': sanitize_startup_splash_custom(self.startup_splash_custom),
             'do_not_track': self.do_not_track,
             'javascript_enabled': self.javascript_enabled,
+            'user_agent_mode': normalize_user_agent_mode(self.user_agent_mode),
+            'user_agent_custom': sanitize_custom_user_agent(self.user_agent_custom),
             'onboarding_completed': self.onboarding_completed,
+            'tab_sleep_enabled': self.tab_sleep_enabled,
+            'tab_sleep_minutes': self.tab_sleep_minutes,
+            'tab_sleep_exclude_pinned': self.tab_sleep_exclude_pinned,
+            'split_view_orientation': self.split_view_orientation,
             'tool_feature_flags': self.tool_feature_flags,
             'site_preferences': self.site_preferences,
             'home_card_visibility': self.home_card_visibility,
@@ -5919,36 +6932,36 @@ class MainWindow(QMainWindow):
             'last_update_check_ts': self.last_update_check_ts,
             'updater_path': self.updater_path,
         }
+
+    def save_settings(self):
+        settings = self._settings_snapshot()
         try:
-            with open(SETTINGS_FILE, 'w') as f:
-                json.dump(settings, f, indent=4)
-        except IOError as e:
+            _data_save(DATA_KEY_SETTINGS, settings, legacy_path=SETTINGS_FILE)
+        except Exception as e:
             print(f"Failed to save settings: {e}")
 
     def load_bookmarks(self):
         try:
-            with open(BOOKMARKS_FILE, 'r', encoding='utf-8') as f:
-                raw = json.load(f)
-                if isinstance(raw, list):
-                    clean = []
-                    for item in raw:
-                        if not isinstance(item, dict):
-                            continue
-                        normalized = self._normalize_bookmark_entry(item)
-                        if normalized:
-                            clean.append(normalized)
-                    self.bookmarks = clean
-                else:
-                    self.bookmarks = []
-        except (FileNotFoundError, json.JSONDecodeError) as e:
+            raw = _data_load(DATA_KEY_BOOKMARKS, default=[], legacy_path=BOOKMARKS_FILE)
+            if isinstance(raw, list):
+                clean = []
+                for item in raw:
+                    if not isinstance(item, dict):
+                        continue
+                    normalized = self._normalize_bookmark_entry(item)
+                    if normalized:
+                        clean.append(normalized)
+                self.bookmarks = clean
+            else:
+                self.bookmarks = []
+        except Exception as e:
             print(f"ブックマーク読込失敗: {e}")
             self.bookmarks = []
 
     def save_bookmarks(self):
         try:
-            with open(BOOKMARKS_FILE, 'w', encoding='utf-8') as f:
-                json.dump(self.bookmarks, f, indent=4, ensure_ascii=False)
-        except IOError as e:
+            _data_save(DATA_KEY_BOOKMARKS, self.bookmarks, legacy_path=BOOKMARKS_FILE)
+        except Exception as e:
             print(f"Failed to save bookmarks: {e}")
 
     def _normalize_bookmark_entry(self, item):
@@ -5967,93 +6980,150 @@ class MainWindow(QMainWindow):
 
     def load_history(self):
         try:
-            with open(HISTORY_FILE, 'r', encoding='utf-8') as f:
-                self.history = json.load(f)
-                if isinstance(self.history, list) and len(self.history) > MAX_HISTORY_ENTRIES:
-                    self.history = self.history[-MAX_HISTORY_ENTRIES:]
-        except (FileNotFoundError, json.JSONDecodeError) as e:
+            self.history = _data_load(DATA_KEY_HISTORY, default=[], legacy_path=HISTORY_FILE)
+            if isinstance(self.history, list) and len(self.history) > MAX_HISTORY_ENTRIES:
+                self.history = self.history[-MAX_HISTORY_ENTRIES:]
+        except Exception as e:
             print(f"履歴読込失敗: {e}")
             self.history = []
 
     def save_history(self):
         try:
-            with open(HISTORY_FILE, 'w', encoding='utf-8') as f:
-                json.dump(self.history, f, indent=4, ensure_ascii=False)
-        except IOError as e:
+            _data_save(DATA_KEY_HISTORY, self.history, legacy_path=HISTORY_FILE)
+        except Exception as e:
             print(f"履歴保存失敗: {e}")
 
     def load_snapshots(self):
         try:
-            with open(SNAPSHOTS_FILE, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-                if isinstance(data, list):
-                    self.page_snapshots = data
-                else:
-                    self.page_snapshots = []
-        except (FileNotFoundError, json.JSONDecodeError):
+            data = _data_load(DATA_KEY_SNAPSHOTS, default=[], legacy_path=SNAPSHOTS_FILE)
+            if isinstance(data, list):
+                self.page_snapshots = data
+            else:
+                self.page_snapshots = []
+        except Exception:
             self.page_snapshots = []
 
     def save_snapshots(self):
         try:
-            with open(SNAPSHOTS_FILE, 'w', encoding='utf-8') as f:
-                json.dump(self.page_snapshots, f, indent=4, ensure_ascii=False)
-        except IOError as e:
+            _data_save(DATA_KEY_SNAPSHOTS, self.page_snapshots, legacy_path=SNAPSHOTS_FILE)
+        except Exception as e:
             print(f"スナップショット保存失敗: {e}")
 
     def load_workspaces(self):
         try:
-            with open(WORKSPACES_FILE, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-                if isinstance(data, dict):
-                    clean = {}
-                    for name, urls in data.items():
-                        if isinstance(name, str) and isinstance(urls, list):
-                            clean[name] = [u for u in urls if isinstance(u, str) and u.strip()]
-                    self.workspaces = clean
-                else:
-                    self.workspaces = {}
-        except (FileNotFoundError, json.JSONDecodeError):
+            data = _data_load(DATA_KEY_WORKSPACES, default={}, legacy_path=WORKSPACES_FILE)
+            if isinstance(data, dict):
+                clean = {}
+                for name, urls in data.items():
+                    if isinstance(name, str) and isinstance(urls, list):
+                        clean[name] = [u for u in urls if isinstance(u, str) and u.strip()]
+                self.workspaces = clean
+            else:
+                self.workspaces = {}
+        except Exception:
             self.workspaces = {}
 
     def save_workspaces(self):
         try:
-            with open(WORKSPACES_FILE, 'w', encoding='utf-8') as f:
-                json.dump(self.workspaces, f, indent=4, ensure_ascii=False)
-        except IOError as e:
+            _data_save(DATA_KEY_WORKSPACES, self.workspaces, legacy_path=WORKSPACES_FILE)
+        except Exception as e:
             print(f"ワークスペース保存失敗: {e}")
 
     def load_reading_list(self):
         try:
-            with open(READING_LIST_FILE, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-                if isinstance(data, list):
-                    clean = []
-                    for item in data:
-                        if not isinstance(item, dict):
-                            continue
-                        url = str(item.get("url", "")).strip()
-                        title = str(item.get("title", "")).strip() or "Untitled"
-                        if not url:
-                            continue
-                        clean.append({
-                            "url": url,
-                            "title": title,
-                            "added_at": str(item.get("added_at", "")),
-                            "is_read": bool(item.get("is_read", False)),
-                            "priority": int(item.get("priority", 0)),
-                        })
-                    self.reading_list = clean
-                else:
-                    self.reading_list = []
-        except (FileNotFoundError, json.JSONDecodeError):
+            data = _data_load(DATA_KEY_READING_LIST, default=[], legacy_path=READING_LIST_FILE)
+            if isinstance(data, list):
+                clean = []
+                for item in data:
+                    if not isinstance(item, dict):
+                        continue
+                    url = str(item.get("url", "")).strip()
+                    title = str(item.get("title", "")).strip() or "Untitled"
+                    if not url:
+                        continue
+                    clean.append({
+                        "url": url,
+                        "title": title,
+                        "added_at": str(item.get("added_at", "")),
+                        "is_read": bool(item.get("is_read", False)),
+                        "priority": int(item.get("priority", 0)),
+                    })
+                self.reading_list = clean
+            else:
+                self.reading_list = []
+        except Exception:
             self.reading_list = []
 
     def save_reading_list(self):
         try:
-            with open(READING_LIST_FILE, 'w', encoding='utf-8') as f:
-                json.dump(self.reading_list, f, indent=4, ensure_ascii=False)
-        except IOError as e:
+            _data_save(DATA_KEY_READING_LIST, self.reading_list, legacy_path=READING_LIST_FILE)
+        except Exception as e:
             print(f"リーディングリスト保存失敗: {e}")
+
+    def _default_export_root_dir(self):
+        export_dir = os.path.join(APP_DATA_DIR, "exports")
+        try:
+            os.makedirs(export_dir, exist_ok=True)
+        except Exception:
+            pass
+        return export_dir
+
+    def _build_export_json_path(self, stem):
+        safe_stem = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(stem or "verx-export")).strip("-")
+        if not safe_stem:
+            safe_stem = "verx-export"
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        return os.path.join(self._default_export_root_dir(), f"{safe_stem}-{stamp}.json")
+
+    def export_user_data_snapshot(self, scope_text="all"):
+        key = str(scope_text or "all").strip().lower()
+        aliases = {
+            "all": "all",
+            "history": "history",
+            "bookmarks": "bookmarks",
+            "bookmark": "bookmarks",
+            "reading": "reading_list",
+            "reading-list": "reading_list",
+            "reading_list": "reading_list",
+            "workspaces": "workspaces",
+            "workspace": "workspaces",
+            "snapshots": "snapshots",
+            "snapshot": "snapshots",
+            "settings": "settings",
+        }
+        scope = aliases.get(key, "")
+        if not scope:
+            return "", ""
+        payload = {
+            "app": "VERX",
+            "version": str(self.app_version),
+            "exported_at": datetime.now().isoformat(),
+            "scope": scope,
+            "counts": {},
+            "data": {},
+        }
+        datasets = {
+            "settings": self._settings_snapshot(),
+            "bookmarks": list(self.bookmarks),
+            "history": list(self.history),
+            "reading_list": list(self.reading_list),
+            "workspaces": dict(self.workspaces),
+            "snapshots": list(self.page_snapshots),
+        }
+        include_keys = list(datasets.keys()) if scope == "all" else [scope]
+        for name in include_keys:
+            value = datasets.get(name)
+            payload["data"][name] = value
+            if isinstance(value, dict):
+                payload["counts"][name] = len(value.keys())
+            elif isinstance(value, list):
+                payload["counts"][name] = len(value)
+            else:
+                payload["counts"][name] = 1 if value is not None else 0
+        save_path = self._build_export_json_path(f"verx-{scope}")
+        with open(save_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+        return save_path, scope
 
     def _collect_session_tabs(self):
         tabs = []
@@ -6081,14 +7151,12 @@ class MainWindow(QMainWindow):
             "tabs": tabs,
         }
         try:
-            with open(SESSION_FILE, 'w', encoding='utf-8') as f:
-                json.dump(urls, f, indent=4, ensure_ascii=False)
-        except IOError as e:
+            _data_save(DATA_KEY_SESSION_URLS, urls, legacy_path=SESSION_FILE)
+        except Exception as e:
             print(f"Failed to save session: {e}")
         try:
-            with open(SESSION_STATE_FILE, 'w', encoding='utf-8') as f:
-                json.dump(session_state, f, indent=4, ensure_ascii=False)
-        except IOError as e:
+            _data_save(DATA_KEY_SESSION_STATE, session_state, legacy_path=SESSION_STATE_FILE)
+        except Exception as e:
             print(f"Failed to save session state: {e}")
         self._session_dirty = bool(dirty)
 
@@ -6109,16 +7177,9 @@ class MainWindow(QMainWindow):
     def restore_session(self):
         restored = False
         restored_index = 0
-        state = None
+        state = _data_load(DATA_KEY_SESSION_STATE, default=None, legacy_path=SESSION_STATE_FILE)
         seen_keys = set()
         restored_count = 0
-        if os.path.exists(SESSION_STATE_FILE):
-            try:
-                with open(SESSION_STATE_FILE, 'r', encoding='utf-8') as f:
-                    state = json.load(f)
-            except Exception as e:
-                print(f"セッション状態読込失敗: {e}")
-                state = None
         if isinstance(state, dict):
             tab_items = state.get("tabs", [])
             if isinstance(tab_items, list) and tab_items:
@@ -6139,10 +7200,9 @@ class MainWindow(QMainWindow):
                     restored_index = int(state.get("current_index", 0) or 0)
                     if state.get("dirty", False):
                         self._crash_recovered = True
-        if not restored and os.path.exists(SESSION_FILE):
+        if not restored:
             try:
-                with open(SESSION_FILE, 'r', encoding='utf-8') as f:
-                    urls = json.load(f)
+                urls = _data_load(DATA_KEY_SESSION_URLS, default=[], legacy_path=SESSION_FILE)
                 if urls and isinstance(urls, list):
                     for url in urls:
                         qurl, key = self._normalize_session_restore_url(url)
@@ -6175,6 +7235,10 @@ class MainWindow(QMainWindow):
         # メモを自動保存
         if hasattr(self, 'side_panel'):
             self.side_panel.notes_panel.save_notes()
+        if hasattr(self, "session_timer") and self.session_timer:
+            self.session_timer.stop()
+        if hasattr(self, "tab_sleep_timer") and self.tab_sleep_timer:
+            self.tab_sleep_timer.stop()
         self.save_snapshots()
         self.save_workspaces()
         self.save_reading_list()
@@ -6199,8 +7263,11 @@ class MainWindow(QMainWindow):
             'restore_session': self.restore_session_on_start,
             'show_status_bar': self.show_status_bar_setting,
             'startup_splash_style': self.startup_splash_style,
+            'startup_splash_custom': self.startup_splash_custom,
             'do_not_track': self.do_not_track,
             'javascript_enabled': self.javascript_enabled,
+            'user_agent_mode': self.user_agent_mode,
+            'user_agent_custom': self.user_agent_custom,
             'tool_feature_flags': self.tool_feature_flags,
         }
         dialog = SettingsDialog(self, settings=current_settings)
@@ -6228,11 +7295,17 @@ class MainWindow(QMainWindow):
             self.startup_splash_style = normalize_startup_splash_style(
                 new_settings.get('startup_splash_style', self.startup_splash_style)
             )
+            self.startup_splash_custom = sanitize_startup_splash_custom(
+                new_settings.get('startup_splash_custom', self.startup_splash_custom)
+            )
             self.do_not_track = new_settings['do_not_track']
             self.javascript_enabled = new_settings['javascript_enabled']
+            self.user_agent_mode = normalize_user_agent_mode(new_settings.get('user_agent_mode', self.user_agent_mode))
+            self.user_agent_custom = sanitize_custom_user_agent(new_settings.get('user_agent_custom', self.user_agent_custom))
             self.tool_feature_flags = new_settings.get('tool_feature_flags', DEFAULT_TOOL_FEATURE_FLAGS.copy())
 
             self.save_settings()
+            self.apply_user_agent_settings()
 
             self.ad_blocker.set_enabled(self.adblock_enabled)
             self.ad_blocker.set_blocklists(self.adblock_lists)
@@ -6468,10 +7541,20 @@ class MainWindow(QMainWindow):
 
     def build_history_menu(self):
         self.history_menu.clear()
+        def _menu_label(title, url, limit=72):
+            t = str(title or "").replace("\r", " ").replace("\n", " ").strip()
+            u = str(url or "").strip()
+            if not t:
+                t = u or "Untitled"
+            text = t
+            if len(text) > int(limit):
+                text = text[:max(0, int(limit) - 1)].rstrip() + "…"
+            return text
         recent_history = sorted(self.history, key=lambda item: item['timestamp'], reverse=True)[:20]
         for item in recent_history:
-            action = self.history_menu.addAction(f"{item['title']}")
-            action.setToolTip(item['url'])
+            label = _menu_label(item.get('title', ''), item.get('url', ''))
+            action = self.history_menu.addAction(label)
+            action.setToolTip(f"{str(item.get('title', '')).strip()}\n{str(item.get('url', '')).strip()}".strip())
             action.triggered.connect(partial(self.open_url_in_current_tab, item['url']))
         if self.history:
             self.history_menu.addSeparator()
@@ -7398,7 +8481,7 @@ class MainWindow(QMainWindow):
     def add_history_entry(self, page_data):
         url = page_data["url"]
         title = page_data["title"]
-        if not title or url == "about:blank":
+        if not title or url == "about:blank" or str(url).startswith("verx://sleep"):
             return
         key = self._history_url_key(url)
         if not key:
@@ -7422,6 +8505,61 @@ class MainWindow(QMainWindow):
         if reply == QMessageBox.StandardButton.Yes:
             self.history = []
             self.save_history()
+
+    def dedupe_history_entries(self):
+        if not self.history:
+            return 0
+        seen = set()
+        deduped_reversed = []
+        removed = 0
+        for entry in reversed(self.history):
+            if not isinstance(entry, dict):
+                removed += 1
+                continue
+            key = self._history_url_key(entry.get("url", ""))
+            if key and key in seen:
+                removed += 1
+                continue
+            if key:
+                seen.add(key)
+            deduped_reversed.append(entry)
+        deduped = list(reversed(deduped_reversed))
+        if removed > 0:
+            self.history = deduped
+            self.save_history()
+        return removed
+
+    def clear_history_for_domain(self, domain_text):
+        target = str(domain_text or "").strip().lower()
+        if target.startswith("www."):
+            target = target[4:]
+        if target in ("current", "this", "here"):
+            browser = self.tabs.currentWidget()
+            if browser:
+                current_host = (browser.url().host() or "").strip().lower()
+                if current_host.startswith("www."):
+                    current_host = current_host[4:]
+                target = current_host
+        if not target:
+            return 0, ""
+        kept = []
+        removed = 0
+        for entry in self.history:
+            if not isinstance(entry, dict):
+                continue
+            url = str(entry.get("url", "")).strip()
+            host = (QUrl.fromUserInput(url).host() or "").strip().lower()
+            if host.startswith("www."):
+                host = host[4:]
+            matched = bool(host) and (host == target or host.endswith("." + target))
+            if matched:
+                removed += 1
+            else:
+                kept.append(entry)
+        if removed > 0:
+            self.history = kept
+            self.save_history()
+        return removed, target
 
     def translate_page(self):
         if not self.require_tool_feature('translate', "翻訳機能"):
@@ -7480,14 +8618,62 @@ class MainWindow(QMainWindow):
             return
         host = self._site_key_from_qurl(security_origin)
         prefs = self.site_preferences.get(host, {}) if host else {}
-        if feature == QWebEnginePage.Feature.Notifications:
-            allowed = bool(prefs.get("notifications_enabled", True))
+        permission_key = FEATURE_TO_SITE_PERMISSION_KEY.get(feature)
+        if not permission_key:
+            return
+        if permission_key in prefs:
+            allowed = bool(prefs.get(permission_key))
             policy = (
                 QWebEnginePage.PermissionPolicy.PermissionGrantedByUser
                 if allowed else
                 QWebEnginePage.PermissionPolicy.PermissionDeniedByUser
             )
             browser.page().setFeaturePermission(security_origin, feature, policy)
+            return
+
+        feature_label = SITE_PERMISSION_FEATURES.get(permission_key, (None, permission_key))[1]
+        title = browser.page().title() or host or "このサイト"
+        msg = (
+            f"{title}\n\n"
+            f"{host or security_origin.host()} が {feature_label} の利用を要求しています。"
+        )
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("サイト権限の確認")
+        dialog.setText(msg)
+        allow_btn = dialog.addButton("許可して記憶", QMessageBox.ButtonRole.AcceptRole)
+        deny_btn = dialog.addButton("拒否して記憶", QMessageBox.ButtonRole.DestructiveRole)
+        once_btn = dialog.addButton("今回のみ許可", QMessageBox.ButtonRole.ActionRole)
+        dialog.setDefaultButton(once_btn)
+        dialog.exec()
+        clicked = dialog.clickedButton()
+
+        allow = False
+        persist = False
+        if clicked == allow_btn:
+            allow = True
+            persist = True
+        elif clicked == deny_btn:
+            allow = False
+            persist = True
+        elif clicked == once_btn:
+            allow = True
+            persist = False
+        else:
+            allow = False
+            persist = False
+
+        policy = (
+            QWebEnginePage.PermissionPolicy.PermissionGrantedByUser
+            if allow else
+            QWebEnginePage.PermissionPolicy.PermissionDeniedByUser
+        )
+        browser.page().setFeaturePermission(security_origin, feature, policy)
+
+        if host and persist:
+            pref = self.site_preferences.get(host, {})
+            pref[permission_key] = bool(allow)
+            self.site_preferences[host] = pref
+            self.save_settings()
 
     def save_current_site_preferences(self):
         browser = self.tabs.currentWidget()
@@ -7503,8 +8689,10 @@ class MainWindow(QMainWindow):
             ),
             "zoom_factor": round(float(browser.zoomFactor()), 2),
             "mute_audio": bool(browser.page().isAudioMuted()),
-            "notifications_enabled": bool(current_pref.get("notifications_enabled", True)),
         }
+        for permission_key in SITE_PERMISSION_FEATURES.keys():
+            if permission_key in current_pref:
+                pref[permission_key] = bool(current_pref.get(permission_key))
         self.site_preferences[host] = pref
         self.save_settings()
         self.status_bar.showMessage(f"サイト別設定を保存しました: {host}", 2500)
@@ -7535,6 +8723,58 @@ class MainWindow(QMainWindow):
         self.save_settings()
         state = "allow" if enabled else "block"
         self.status_bar.showMessage(f"通知設定を保存しました: {host} ({state})", 2500)
+
+    def open_site_permissions_dialog(self):
+        browser = self.tabs.currentWidget()
+        if not browser:
+            return
+        host = self._site_key_from_qurl(browser.url())
+        if not host:
+            self.status_bar.showMessage("権限設定対象のサイトがありません", 2500)
+            return
+        pref = dict(self.site_preferences.get(host, {}))
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"サイト権限: {host}")
+        dialog.resize(420, 260)
+        layout = QVBoxLayout(dialog)
+        checks = {}
+        for permission_key, (_feature, label) in SITE_PERMISSION_FEATURES.items():
+            cb = QCheckBox(f"{label} を許可")
+            cb.setChecked(bool(pref.get(permission_key, False)))
+            checks[permission_key] = cb
+            layout.addWidget(cb)
+        row = QHBoxLayout()
+        reset_btn = QPushButton("このサイトの権限を消去")
+        reset_btn.setObjectName("secondary_btn")
+        row.addWidget(reset_btn)
+        row.addStretch(1)
+        ok_btn = QPushButton("保存")
+        cancel_btn = QPushButton("キャンセル")
+        cancel_btn.setObjectName("secondary_btn")
+        row.addWidget(cancel_btn)
+        row.addWidget(ok_btn)
+        layout.addLayout(row)
+
+        def _reset():
+            for permission_key in SITE_PERMISSION_FEATURES.keys():
+                pref.pop(permission_key, None)
+            self.site_preferences[host] = pref
+            self.save_settings()
+            dialog.accept()
+            self.status_bar.showMessage(f"サイト権限を消去しました: {host}", 2500)
+
+        def _save():
+            for permission_key, cb in checks.items():
+                pref[permission_key] = bool(cb.isChecked())
+            self.site_preferences[host] = pref
+            self.save_settings()
+            dialog.accept()
+            self.status_bar.showMessage(f"サイト権限を保存しました: {host}", 2500)
+
+        reset_btn.clicked.connect(_reset)
+        cancel_btn.clicked.connect(dialog.reject)
+        ok_btn.clicked.connect(_save)
+        dialog.exec()
 
     def customize_verx_home(self):
         if not self.require_tool_feature('home_customize_tools', "ホームカスタマイズ"):
@@ -7663,8 +8903,11 @@ class MainWindow(QMainWindow):
             'restore_session': self.restore_session_on_start,
             'show_status_bar': self.show_status_bar_setting,
             'startup_splash_style': self.startup_splash_style,
+            'startup_splash_custom': self.startup_splash_custom,
             'do_not_track': self.do_not_track,
             'javascript_enabled': self.javascript_enabled,
+            'user_agent_mode': self.user_agent_mode,
+            'user_agent_custom': self.user_agent_custom,
             'tool_feature_flags': self.tool_feature_flags,
         }
         dialog = OnboardingWizardDialog(self, settings=current_settings)
@@ -7686,11 +8929,17 @@ class MainWindow(QMainWindow):
             self.startup_splash_style = normalize_startup_splash_style(
                 new_settings.get('startup_splash_style', self.startup_splash_style)
             )
+            self.startup_splash_custom = sanitize_startup_splash_custom(
+                new_settings.get('startup_splash_custom', self.startup_splash_custom)
+            )
             self.do_not_track = new_settings['do_not_track']
             self.javascript_enabled = new_settings['javascript_enabled']
+            self.user_agent_mode = normalize_user_agent_mode(new_settings.get('user_agent_mode', self.user_agent_mode))
+            self.user_agent_custom = sanitize_custom_user_agent(new_settings.get('user_agent_custom', self.user_agent_custom))
             self.tool_feature_flags = new_settings.get('tool_feature_flags', DEFAULT_TOOL_FEATURE_FLAGS.copy())
             self.onboarding_completed = True
             self.save_settings()
+            self.apply_user_agent_settings()
             self.ad_blocker.set_enabled(self.adblock_enabled)
             self.ad_blocker.set_blocklists(self.adblock_lists)
             self.ad_blocker.set_do_not_track(self.do_not_track)
@@ -7722,6 +8971,12 @@ class MainWindow(QMainWindow):
 
         def safe(s):
             return html.escape(str(s or ""))
+
+        def clip_text(value, limit=88):
+            text = str(value or "").replace("\r", " ").replace("\n", " ").strip()
+            if len(text) <= int(limit):
+                return text
+            return text[:max(0, int(limit) - 1)].rstrip() + "…"
 
         is_ja = self.language == "ja"
         home_text = {
@@ -7787,12 +9042,12 @@ class MainWindow(QMainWindow):
         duplicate_open_tabs = max(0, len(regular_url_keys) - len(set(regular_url_keys)))
 
         recent_bookmarks = "".join(
-            f"<li class='item' data-search=\"{safe((b.get('title', '')) + ' ' + (b.get('url', '')))}\"><a href=\"{safe(b.get('url', ''))}\">{safe(b.get('title', 'Untitled'))}</a></li>"
+            f"<li class='item' data-search=\"{safe((b.get('title', '')) + ' ' + (b.get('url', '')))}\"><a href=\"{safe(b.get('url', ''))}\" title=\"{safe(str(b.get('title', 'Untitled')))}\">{safe(clip_text(b.get('title', 'Untitled'), 44))}</a></li>"
             for b in self.bookmarks[-8:]
         ) or "<li>-</li>"
         recent_history = sorted(self.history, key=lambda x: x.get("timestamp", ""), reverse=True)[:8]
         recent_history_html = "".join(
-            f"<li class='item' data-search=\"{safe((item.get('title', '')) + ' ' + (item.get('url', '')))}\"><a href=\"{safe(item.get('url', ''))}\">{safe(item.get('title', 'Untitled'))}</a></li>"
+            f"<li class='item' data-search=\"{safe((item.get('title', '')) + ' ' + (item.get('url', '')))}\"><a href=\"{safe(item.get('url', ''))}\" title=\"{safe(str(item.get('title', 'Untitled')))}\">{safe(clip_text(item.get('title', 'Untitled'), 38))}</a></li>"
             for item in recent_history
         ) or "<li>-</li>"
         workspace_html = "".join(
@@ -7860,8 +9115,12 @@ class MainWindow(QMainWindow):
         recent_closed_html = "".join(
             (
                 f"<li class='item' data-search='{safe((title or '') + ' closed tab restore')}'>"
-                + (f"<a href='{safe(url)}' target='_blank'>{safe(title or 'Untitled')}</a>" if url else safe(title or "Untitled"))
-                + f" <span style='color:{sub};'>{safe(url or '')}</span></li>"
+                + (
+                    f"<a href='{safe(url)}' target='_blank' title='{safe(title or 'Untitled')}'>{safe(clip_text(title or 'Untitled', 72))}</a>"
+                    if url else
+                    safe(clip_text(title or "Untitled", 72))
+                )
+                + f" <span class='suburl' title='{safe(url or '')}'>{safe(clip_text(url or '', 96))}</span></li>"
             )
             for url, title in reversed(self.closed_tabs[-8:])
         ) or "<li>-</li>"
@@ -7918,8 +9177,18 @@ class MainWindow(QMainWindow):
             .k .t {{ font-size:12px; color:{sub}; }}
             ul {{ margin:0; padding-left:18px; }}
             li {{ margin:6px 0; }}
+            li.item {{ overflow:hidden; }}
             a {{ color:{self.accent_color}; text-decoration:none; }}
             a:hover {{ text-decoration:underline; }}
+            .suburl {{
+              color:{sub};
+              display:inline-block;
+              max-width:100%;
+              white-space:nowrap;
+              overflow:hidden;
+              text-overflow:ellipsis;
+              vertical-align:bottom;
+            }}
             .actions {{ display:flex; flex-wrap:wrap; gap:8px; }}
             .chip {{ border:1px solid {border}; border-radius:999px; padding:6px 11px; }}
             #homeSearchResults li {{ list-style: disc; }}
@@ -8422,7 +9691,9 @@ class MainWindow(QMainWindow):
         help_text = help_header + (
             ":help\n"
             ":guide\n"
-            ":tools / :notes / :downloads / :dashboard / :home / :home-customize / :palette\n"
+            ":tools / :notes / :downloads / :downloads-clear / :downloads-clear-completed / :downloads-clear-failed / :downloads-retry-failed\n"
+            ":downloads-filter <all|active|completed|failed|cancelled> / :downloads-search <query> / :downloads-filter-reset / :downloads-summary\n"
+            ":dashboard / :home / :home-customize / :palette\n"
             ":workspace (管理) / :workspace-save\n"
             ":workspace-open <name>\n"
             ":reading / :read-later\n"
@@ -8436,15 +9707,21 @@ class MainWindow(QMainWindow):
             ":reader / :snapshot / :snapshots\n"
             ":reloadall / :muteall / :unmuteall / :mute\n"
             ":dup / :closeleft / :closeright / :closeothers\n"
-            ":site-save / :site-clear / :site-notify on|off\n"
+            ":site-save / :site-clear / :site-notify on|off / :site-permissions\n"
+            ":tabsleep on|off / :tabsleep-min <2-240>\n"
+            ":split / :split on|off / :split-open <url> / :split-orient <v|h>\n"
+            ":ua / :ua list / :ua set <mode>|custom <ua> / :ua reset\n"
             ":yt <query> / :wiki <query> / :gh <query>\n"
+            ":ytdiag\n"
             ":new <url> / :private <url>\n"
             ":calc <expr> / :zoom in|out|reset|<percent>\n"
             ":randpw [len] / :hash <text>\n"
             ":bookmark-random / :today\n"
             ":tab-cleanup / :tab-roulette / :focus\n"
             ":session-report\n"
+            ":export-data [all|history|bookmarks|reading|workspaces|snapshots|settings] / :export-open-dir\n"
             ":bookmark / :bookmarks / :history / :tabman\n"
+            ":history-dedupe / :history-clear-domain <domain|current>\n"
             ":copyurl / :copytitleurl / :copymd\n"
             ":savehtml / :savepdf"
         )
@@ -8474,6 +9751,131 @@ class MainWindow(QMainWindow):
 
         parsed = ast.parse(expr, mode='eval')
         return eval_node(parsed.body)
+
+    def _show_youtube_live_diagnostics(self):
+        browser = self.tabs.currentWidget()
+        if not browser:
+            self.status_bar.showMessage("診断対象のタブがありません", 2500)
+            return
+        js = r"""
+(() => {
+  const v = document.createElement('video');
+  const can = (t) => (v.canPlayType(t) || '');
+  const mse = !!window.MediaSource;
+  const ms = (t) => {
+    try { return (!!window.MediaSource && MediaSource.isTypeSupported(t)); }
+    catch (_) { return false; }
+  };
+  const pr = (window.ytInitialPlayerResponse || null);
+  const sd = (pr && pr.streamingData) ? pr.streamingData : {};
+  const vd = (pr && pr.videoDetails) ? pr.videoDetails : {};
+  const pfr = (pr && pr.playabilityStatus) ? pr.playabilityStatus : {};
+  const f = Array.isArray(sd.formats) ? sd.formats : [];
+  const af = Array.isArray(sd.adaptiveFormats) ? sd.adaptiveFormats : [];
+  const all = f.concat(af);
+  const items = all.slice(0, 120).map(x => ({
+    itag: x && x.itag,
+    mimeType: (x && x.mimeType) ? String(x.mimeType) : "",
+    qualityLabel: (x && x.qualityLabel) ? String(x.qualityLabel) : "",
+  }));
+  const mt = items.map(x => (x.mimeType || "").toLowerCase());
+  const hasCodec = (needle) => mt.some(s => s.includes(needle));
+  const hasH264 = hasCodec("avc1");
+  const hasVp9 = hasCodec("vp9");
+  const hasAv1 = hasCodec("av01");
+  const hasAac = hasCodec("mp4a");
+  const hasOpus = hasCodec("opus");
+
+  const out = {
+    url: location.href || "",
+    ua: navigator.userAgent || "",
+    mse: mse,
+    h264_can: can('video/mp4; codecs="avc1.42E01E"'),
+    h264_mse: ms('video/mp4; codecs="avc1.42E01E,mp4a.40.2"'),
+    vp9_can: can('video/webm; codecs="vp9"'),
+    vp9_mse: ms('video/webm; codecs="vp9,opus"'),
+    av1_can: can('video/mp4; codecs="av01.0.05M.08"'),
+    av1_mse: ms('video/mp4; codecs="av01.0.05M.08,mp4a.40.2"'),
+    hevc_can: can('video/mp4; codecs="hvc1.1.6.L93.B0"'),
+    hevc_mse: ms('video/mp4; codecs="hvc1.1.6.L93.B0,mp4a.40.2"'),
+    eme: !!window.navigator.requestMediaKeySystemAccess,
+    video_id: vd.videoId || "",
+    is_live: !!(vd.isLiveContent),
+    playability_status: pfr.status || "",
+    playability_reason: pfr.reason || "",
+    stream_format_count: items.length,
+    stream_has_h264: hasH264,
+    stream_has_vp9: hasVp9,
+    stream_has_av1: hasAv1,
+    stream_has_aac: hasAac,
+    stream_has_opus: hasOpus,
+    stream_samples: items.slice(0, 12),
+  };
+  return JSON.stringify(out);
+})();
+"""
+
+        def _on_result(result):
+            try:
+                if isinstance(result, str):
+                    result = json.loads(result)
+            except Exception:
+                pass
+            if not isinstance(result, dict):
+                QMessageBox.warning(
+                    self,
+                    "YouTube Live診断",
+                    "診断結果の取得に失敗しました。\nページ読み込み完了後にもう一度 :ytdiag を実行してください。"
+                )
+                return
+            mse = bool(result.get("mse", False))
+            h264 = bool(result.get("h264_mse", False)) or str(result.get("h264_can", "")).lower() in ("maybe", "probably")
+            vp9 = bool(result.get("vp9_mse", False)) or str(result.get("vp9_can", "")).lower() in ("maybe", "probably")
+            av1 = bool(result.get("av1_mse", False)) or str(result.get("av1_can", "")).lower() in ("maybe", "probably")
+            stream_h264 = bool(result.get("stream_has_h264", False))
+            stream_vp9 = bool(result.get("stream_has_vp9", False))
+            stream_av1 = bool(result.get("stream_has_av1", False))
+            probable = []
+            if not mse:
+                probable.append("MSE(MediaSource)未対応のためライブ再生不可")
+            if not (h264 or vp9 or av1):
+                probable.append("主要コーデック(H.264/VP9/AV1)が利用不可の可能性")
+            if mse and (not h264) and stream_h264 and (not stream_vp9) and (not stream_av1):
+                probable.append("この配信はH.264系中心だが、ブラウザ側H.264デコード非対応の可能性")
+            if str(result.get("playability_status", "")).upper() not in ("", "OK"):
+                probable.append(f"YouTube側再生状態: {result.get('playability_status', '')} / {result.get('playability_reason', '')}")
+            if not probable:
+                probable.append("ブラウザ機能上は再生可能。ネットワーク/サイト制限/アカウント要因を確認")
+            lines = [
+                f"URL: {result.get('url', '')}",
+                f"videoId: {result.get('video_id', '')}",
+                f"isLive: {bool(result.get('is_live', False))}",
+                f"MSE: {mse}",
+                f"H264: can={result.get('h264_can', '')}, mse={result.get('h264_mse', False)}",
+                f"VP9:  can={result.get('vp9_can', '')}, mse={result.get('vp9_mse', False)}",
+                f"AV1:  can={result.get('av1_can', '')}, mse={result.get('av1_mse', False)}",
+                f"HEVC: can={result.get('hevc_can', '')}, mse={result.get('hevc_mse', False)}",
+                f"EME: {bool(result.get('eme', False))}",
+                f"stream formats: {int(result.get('stream_format_count', 0) or 0)}",
+                f"stream codecs: h264={stream_h264}, vp9={stream_vp9}, av1={stream_av1}, aac={bool(result.get('stream_has_aac', False))}, opus={bool(result.get('stream_has_opus', False))}",
+                f"playability: {result.get('playability_status', '')} {result.get('playability_reason', '')}".strip(),
+                "",
+                "推定原因:",
+                *[f"- {p}" for p in probable],
+                "",
+                "stream sample:",
+            ]
+            for sample in (result.get("stream_samples", []) or [])[:8]:
+                if isinstance(sample, dict):
+                    lines.append(
+                        f"- itag={sample.get('itag', '')} {sample.get('qualityLabel', '')} {sample.get('mimeType', '')}"
+                    )
+            QMessageBox.information(self, "YouTube Live診断", "\n".join(lines))
+
+        try:
+            browser.page().runJavaScript(js, _on_result)
+        except Exception as e:
+            QMessageBox.warning(self, "YouTube Live診断", f"診断実行に失敗しました。\n{e}")
 
     def execute_url_command(self, text):
         if not text:
@@ -8505,6 +9907,41 @@ class MainWindow(QMainWindow):
         if cmd == "tools":
             self.open_tools_panel()
             return True
+        if cmd in ("site-permissions", "siteperm", "permissions"):
+            self.open_site_permissions_dialog()
+            return True
+        if cmd in ("tabsleep", "sleep-tabs"):
+            v = arg.strip().lower()
+            if v in ("on", "true", "1", "enable"):
+                self.set_tab_sleep_enabled(True)
+                return True
+            if v in ("off", "false", "0", "disable"):
+                self.set_tab_sleep_enabled(False)
+                return True
+            self.status_bar.showMessage("Usage: :tabsleep on|off", 3000)
+            return True
+        if cmd in ("tabsleep-min", "sleep-min"):
+            self.set_tab_sleep_minutes(arg.strip())
+            return True
+        if cmd == "split":
+            v = arg.strip().lower()
+            if not v:
+                self.toggle_split_view()
+                return True
+            if v in ("on", "1", "true", "enable"):
+                self.set_split_view_enabled(True)
+                return True
+            if v in ("off", "0", "false", "disable"):
+                self.set_split_view_enabled(False)
+                return True
+            self.status_bar.showMessage("Usage: :split [on|off]", 3000)
+            return True
+        if cmd in ("split-open", "splitopen"):
+            self.open_url_in_split_view(arg)
+            return True
+        if cmd in ("split-orient", "splitorient"):
+            self.set_split_view_orientation(arg)
+            return True
         if cmd == "notes":
             self.side_panel_visible = True
             self.side_panel.show()
@@ -8513,6 +9950,62 @@ class MainWindow(QMainWindow):
             return True
         if cmd == "downloads":
             self.toggle_downloads_panel()
+            return True
+        if cmd in ("downloads-clear", "dl-clear"):
+            if hasattr(self, "side_panel") and hasattr(self.side_panel, "download_panel"):
+                self.side_panel.download_panel.clear_all()
+                self.status_bar.showMessage("ダウンロード履歴をクリアしました", 2500)
+            return True
+        if cmd in ("downloads-clear-completed", "dl-clear-done"):
+            if hasattr(self, "side_panel") and hasattr(self.side_panel, "download_panel"):
+                removed = self.side_panel.download_panel._remove_items_by_status({"completed"})
+                self.status_bar.showMessage(f"完了ダウンロードを{removed}件削除しました", 2500)
+            return True
+        if cmd in ("downloads-clear-failed", "dl-clear-failed"):
+            if hasattr(self, "side_panel") and hasattr(self.side_panel, "download_panel"):
+                removed = self.side_panel.download_panel._remove_items_by_status({"failed", "cancelled"})
+                self.status_bar.showMessage(f"失敗/中断ダウンロードを{removed}件削除しました", 2500)
+            return True
+        if cmd in ("downloads-retry-failed", "dl-retry-failed"):
+            if hasattr(self, "side_panel") and hasattr(self.side_panel, "download_panel"):
+                self.toggle_downloads_panel()
+                retried = self.side_panel.download_panel.retry_failed_items(show_message=False)
+                if retried > 0:
+                    self.status_bar.showMessage(f"{retried}件の失敗ダウンロードを再試行しました", 3000)
+                else:
+                    self.status_bar.showMessage("再試行できる失敗ダウンロードはありません", 3000)
+            return True
+        if cmd in ("downloads-filter", "dl-filter"):
+            if not arg:
+                self.status_bar.showMessage("Usage: :downloads-filter <all|active|completed|failed|cancelled>", 3500)
+                return True
+            if hasattr(self, "side_panel") and hasattr(self.side_panel, "download_panel"):
+                self.toggle_downloads_panel()
+                ok = self.side_panel.download_panel.set_filter_mode(arg)
+                if ok:
+                    self.status_bar.showMessage(f"ダウンロード表示フィルタ: {arg}", 2500)
+                else:
+                    self.status_bar.showMessage("無効なフィルタです: all|active|completed|failed|cancelled", 3500)
+            return True
+        if cmd in ("downloads-search", "dl-search"):
+            if hasattr(self, "side_panel") and hasattr(self.side_panel, "download_panel"):
+                self.toggle_downloads_panel()
+                self.side_panel.download_panel.set_search_query(arg)
+                self.status_bar.showMessage("ダウンロード検索条件を更新しました", 2500)
+            return True
+        if cmd in ("downloads-filter-reset", "dl-filter-reset"):
+            if hasattr(self, "side_panel") and hasattr(self.side_panel, "download_panel"):
+                self.toggle_downloads_panel()
+                self.side_panel.download_panel.reset_filter()
+                self.status_bar.showMessage("ダウンロード表示フィルタをリセットしました", 2500)
+            return True
+        if cmd in ("downloads-summary", "dl-summary"):
+            if hasattr(self, "side_panel") and hasattr(self.side_panel, "download_panel"):
+                summary = self.side_panel.download_panel.summary()
+                self.status_bar.showMessage(
+                    f"DL total={summary.get('total', 0)} active={summary.get('active', 0)} done={summary.get('completed', 0)} failed={summary.get('failed', 0)} cancelled={summary.get('cancelled', 0)}",
+                    4500
+                )
             return True
         if cmd == "dashboard":
             self.open_dashboard_tab()
@@ -8605,6 +10098,9 @@ class MainWindow(QMainWindow):
         if cmd == "yt" and arg:
             self.add_new_tab(QUrl(f"https://www.youtube.com/results?search_query={quote_plus(arg)}"), "YouTube")
             return True
+        if cmd in ("ytdiag", "youtube-diag"):
+            self._show_youtube_live_diagnostics()
+            return True
         if cmd == "wiki" and arg:
             self.add_new_tab(QUrl(f"https://en.wikipedia.org/wiki/Special:Search?search={quote_plus(arg)}"), "Wikipedia")
             return True
@@ -8680,6 +10176,36 @@ class MainWindow(QMainWindow):
         if cmd in ("session-report", "insight"):
             self.show_session_insight_report()
             return True
+        if cmd in ("export-data", "backup"):
+            scope_text = arg.strip() if arg else "all"
+            try:
+                save_path, scope = self.export_user_data_snapshot(scope_text)
+                if not save_path:
+                    self.status_bar.showMessage(
+                        "Usage: :export-data [all|history|bookmarks|reading|workspaces|snapshots|settings]",
+                        4500,
+                    )
+                    return True
+                QApplication.clipboard().setText(save_path)
+                self.status_bar.showMessage(
+                    f"データエクスポート完了 ({scope}) : {save_path}",
+                    5000,
+                )
+            except Exception as e:
+                self.status_bar.showMessage(f"エクスポート失敗: {e}", 5000)
+            return True
+        if cmd in ("export-open-dir", "backup-dir"):
+            export_dir = self._default_export_root_dir()
+            opened = False
+            try:
+                opened = bool(QDesktopServices.openUrl(QUrl.fromLocalFile(export_dir)))
+            except Exception:
+                opened = False
+            if opened:
+                self.status_bar.showMessage(f"エクスポートフォルダを開きました: {export_dir}", 3500)
+            else:
+                self.status_bar.showMessage(f"エクスポートフォルダ: {export_dir}", 3500)
+            return True
         if cmd == "today":
             now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             QApplication.clipboard().setText(now)
@@ -8694,6 +10220,20 @@ class MainWindow(QMainWindow):
             return True
         if cmd == "history":
             self.show_history_dialog()
+            return True
+        if cmd in ("history-dedupe", "hist-dedupe"):
+            removed = self.dedupe_history_entries()
+            self.status_bar.showMessage(f"履歴の重複を{removed}件整理しました", 2500)
+            return True
+        if cmd in ("history-clear-domain", "hist-clear-domain"):
+            if not arg:
+                self.status_bar.showMessage("Usage: :history-clear-domain <domain|current>", 3000)
+                return True
+            removed, target = self.clear_history_for_domain(arg)
+            if target:
+                self.status_bar.showMessage(f"{target} の履歴を{removed}件削除しました", 3000)
+            else:
+                self.status_bar.showMessage("削除対象ドメインを解決できませんでした", 3000)
             return True
         if cmd == "tabman":
             self.show_tab_manager_dialog()
@@ -8728,6 +10268,49 @@ class MainWindow(QMainWindow):
                 self.set_current_site_notifications(False)
                 return True
             self.status_bar.showMessage("Usage: :site-notify on|off", 3000)
+            return True
+        if cmd in ("ua", "user-agent", "useragent"):
+            raw = str(arg or "").strip()
+            if not raw:
+                mode = normalize_user_agent_mode(self.user_agent_mode)
+                label = self._display_name_for_user_agent_mode(mode)
+                ua_value = self.resolve_user_agent()
+                ua_preview = (ua_value[:100] + "...") if len(ua_value) > 100 else ua_value
+                self.status_bar.showMessage(f"UA: {label} | {ua_preview}", 5000)
+                return True
+            if raw.lower() in ("list", "ls"):
+                lines = ["利用可能なUser-Agentモード:"]
+                for key, pair in USER_AGENT_PRESETS.items():
+                    lines.append(f"- {key}: {pair[0]}")
+                lines.append("")
+                lines.append("例:")
+                lines.append(":ua set firefox_147_windows")
+                lines.append(":ua set custom Mozilla/5.0 ...")
+                QMessageBox.information(self, "User-Agentモード", "\n".join(lines))
+                return True
+            if raw.lower() in ("reset", "default"):
+                ok, message = self._set_user_agent_mode_from_command("default")
+                self.status_bar.showMessage(message, 3500)
+                return True
+            if raw.lower().startswith("set "):
+                payload = raw[4:].strip()
+                if not payload:
+                    self.status_bar.showMessage(
+                        "Usage: :ua set <mode> | :ua set custom <ua>",
+                        4000,
+                    )
+                    return True
+                mode_part, sep, rest = payload.partition(" ")
+                if mode_part.strip().lower().replace("-", "_") == "custom":
+                    ok, message = self._set_user_agent_mode_from_command("custom", rest.strip())
+                else:
+                    ok, message = self._set_user_agent_mode_from_command(mode_part.strip(), "")
+                self.status_bar.showMessage(message, 4000)
+                return True
+            self.status_bar.showMessage(
+                "Usage: :ua | :ua list | :ua set <mode> | :ua set custom <ua> | :ua reset",
+                4500,
+            )
             return True
         return False
 
@@ -8922,6 +10505,208 @@ class MainWindow(QMainWindow):
     def update_zoom_label(self, browser):
         self.zoom_label.setText(f"{int(browser.zoomFactor() * 100)}%")
 
+    def _touch_tab_activity(self, browser):
+        if not browser:
+            return
+        self._tab_last_active[id(browser)] = time.time()
+
+    def _is_sleep_placeholder_url(self, qurl):
+        if not isinstance(qurl, QUrl):
+            return False
+        return qurl.scheme() == "verx" and qurl.host() == "sleep"
+
+    def _is_tab_sleeping(self, browser):
+        return bool(getattr(browser, "_is_sleeping", False))
+
+    def _sleep_placeholder_html(self, title, url):
+        safe_title = html.escape(str(title or "Sleeping Tab"))
+        safe_url = html.escape(str(url or ""))
+        return f"""
+        <html><head><meta charset='utf-8'></head>
+        <body style="margin:0; background:#10131a; color:#dce5ef; font-family:'Segoe UI','Meiryo',sans-serif;">
+          <div style="display:flex; height:100vh; align-items:center; justify-content:center;">
+            <div style="width:min(640px,92vw); background:#151b24; border:1px solid #2c3645; border-radius:14px; padding:26px;">
+              <h2 style="margin:0 0 10px 0;">💤 タブを休止しました</h2>
+              <div style="font-size:14px; opacity:.9; margin-bottom:8px;">{safe_title}</div>
+              <div style="font-size:12px; color:#8fa2b8; word-break:break-all;">{safe_url}</div>
+              <div style="margin-top:16px; font-size:12px; color:#95a5ba;">このタブを選択すると自動で復帰します。</div>
+            </div>
+          </div>
+        </body></html>
+        """
+
+    def _put_tab_to_sleep(self, browser, index=None):
+        if not browser or self._is_tab_sleeping(browser):
+            return False
+        qurl = browser.url()
+        if not qurl or not qurl.isValid():
+            return False
+        text_url = qurl.toString().strip()
+        if not text_url or text_url == "about:blank":
+            return False
+        if qurl.scheme() in ("verx", "about"):
+            return False
+        snapshot = {
+            "url": text_url,
+            "title": browser.page().title() or self.tabs.tabText(self.tabs.indexOf(browser)) or "Untitled",
+            "sleep_at": datetime.now().isoformat(),
+        }
+        browser._sleep_snapshot = snapshot
+        browser._is_sleeping = True
+        browser.setHtml(self._sleep_placeholder_html(snapshot["title"], snapshot["url"]), QUrl("verx://sleep"))
+        idx = self.tabs.indexOf(browser) if index is None else index
+        if idx >= 0:
+            current = self.tabs.tabText(idx)
+            if not current.startswith("💤 "):
+                self.tabs.setTabText(idx, f"💤 {current[:26]}")
+        return True
+
+    def _wake_sleeping_tab(self, browser):
+        if not browser or not self._is_tab_sleeping(browser):
+            return False
+        snapshot = getattr(browser, "_sleep_snapshot", None)
+        if not isinstance(snapshot, dict):
+            browser._is_sleeping = False
+            return False
+        url_text = str(snapshot.get("url", "")).strip()
+        if not url_text:
+            browser._is_sleeping = False
+            return False
+        browser._is_sleeping = False
+        browser._sleep_snapshot = {}
+        idx = self.tabs.indexOf(browser)
+        if idx >= 0:
+            title = str(snapshot.get("title", "")).strip() or "復帰中..."
+            self.tabs.setTabText(idx, f"{title[:30]}...")
+        browser.setUrl(QUrl.fromUserInput(url_text))
+        self._touch_tab_activity(browser)
+        return True
+
+    def _auto_sleep_inactive_tabs(self):
+        if not bool(self.tab_sleep_enabled):
+            return
+        if self.tabs.count() <= 1:
+            return
+        threshold = max(2, int(self.tab_sleep_minutes)) * 60
+        now = time.time()
+        active_index = self.tabs.currentIndex()
+        for i in range(self.tabs.count()):
+            if i == active_index:
+                continue
+            browser = self.tabs.widget(i)
+            if not browser or getattr(browser, "is_private", False):
+                continue
+            if self.tab_sleep_exclude_pinned and i in self.pinned_tabs:
+                continue
+            if self._is_tab_sleeping(browser):
+                continue
+            try:
+                if browser.isLoading():
+                    continue
+            except Exception:
+                pass
+            self._touch_tab_activity(browser) if id(browser) not in self._tab_last_active else None
+            last_active = float(self._tab_last_active.get(id(browser), now))
+            if (now - last_active) < threshold:
+                continue
+            self._put_tab_to_sleep(browser, i)
+
+    def set_tab_sleep_enabled(self, enabled):
+        self.tab_sleep_enabled = bool(enabled)
+        self.save_settings()
+        if not self.tab_sleep_enabled:
+            for i in range(self.tabs.count()):
+                browser = self.tabs.widget(i)
+                if browser and self._is_tab_sleeping(browser):
+                    self._wake_sleeping_tab(browser)
+        self.status_bar.showMessage(
+            "タブ自動休止: ON" if self.tab_sleep_enabled else "タブ自動休止: OFF",
+            2500
+        )
+
+    def set_tab_sleep_minutes(self, minutes):
+        try:
+            value = max(2, min(240, int(minutes)))
+        except Exception:
+            self.status_bar.showMessage("Usage: :tabsleep-min <2-240>", 3000)
+            return False
+        self.tab_sleep_minutes = value
+        self.save_settings()
+        self.status_bar.showMessage(f"タブ自動休止タイマー: {value}分", 2500)
+        return True
+
+    def _apply_split_orientation(self):
+        orient = Qt.Orientation.Horizontal if self.split_view_orientation == "vertical" else Qt.Orientation.Vertical
+        self.split_view_splitter.setOrientation(orient)
+
+    def _ensure_split_secondary_browser(self):
+        if self.split_secondary_browser:
+            return self.split_secondary_browser
+        browser = self._make_browser(is_private=False)
+        self._connect_browser_signals(browser, track_history=False)
+        self.split_secondary_browser = browser
+        return browser
+
+    def set_split_view_enabled(self, enabled):
+        enabled = bool(enabled)
+        if enabled == self.split_view_enabled:
+            return
+        if enabled:
+            self._apply_split_orientation()
+            self.split_primary_layout.addWidget(self.tabs)
+            secondary = self._ensure_split_secondary_browser()
+            if self.split_secondary_placeholder is not None:
+                self.split_secondary_placeholder.setParent(None)
+                self.split_secondary_placeholder.deleteLater()
+                self.split_secondary_placeholder = None
+            self.split_secondary_layout.addWidget(secondary)
+            current = self.tabs.currentWidget()
+            if current:
+                qurl = current.url()
+                if qurl and qurl.isValid() and qurl.toString().strip():
+                    secondary.setUrl(qurl)
+            self.browser_stack.setCurrentWidget(self.split_view_page)
+            self.split_view_splitter.setSizes([600, 600])
+            self.split_view_enabled = True
+            self.status_bar.showMessage("分割ビュー: ON", 2000)
+            return
+        self.tabs_page_layout.addWidget(self.tabs)
+        self.browser_stack.setCurrentWidget(self.tabs_page)
+        self.split_view_enabled = False
+        self.status_bar.showMessage("分割ビュー: OFF", 2000)
+
+    def toggle_split_view(self):
+        self.set_split_view_enabled(not self.split_view_enabled)
+
+    def open_url_in_split_view(self, url_text):
+        qurl = QUrl.fromUserInput(str(url_text or "").strip())
+        if not qurl.isValid() or not qurl.toString().strip():
+            self.status_bar.showMessage("Usage: :split-open <url>", 3000)
+            return False
+        if not self.split_view_enabled:
+            self.set_split_view_enabled(True)
+        secondary = self._ensure_split_secondary_browser()
+        secondary.setUrl(qurl)
+        self.status_bar.showMessage("分割ビュー右側にページを開きました", 2200)
+        return True
+
+    def set_split_view_orientation(self, mode):
+        v = str(mode or "").strip().lower()
+        if v in ("v", "vertical", "lr", "left-right"):
+            self.split_view_orientation = "vertical"
+        elif v in ("h", "horizontal", "tb", "top-bottom"):
+            self.split_view_orientation = "horizontal"
+        else:
+            self.status_bar.showMessage("Usage: :split-orient <v|h>", 3000)
+            return False
+        self._apply_split_orientation()
+        self.save_settings()
+        self.status_bar.showMessage(
+            "分割方向: 左右" if self.split_view_orientation == "vertical" else "分割方向: 上下",
+            2200
+        )
+        return True
+
     def toggle_fullscreen(self):
         if self.isFullScreen():
             self.showNormal()
@@ -8963,8 +10748,10 @@ class MainWindow(QMainWindow):
                 self.tabs.setTabText(index, f"📌 {title}")
 
     def open_url_in_current_tab(self, url):
-        if self.tabs.currentWidget():
-            self.tabs.currentWidget().setUrl(QUrl(url))
+        if not self.tabs.currentWidget():
+            return
+        qurl = QUrl.fromUserInput(str(url or ""))
+        self.tabs.currentWidget().setUrl(qurl)
 
     def hard_reload(self):
         browser = self.tabs.currentWidget()
@@ -8975,6 +10762,39 @@ class MainWindow(QMainWindow):
         self.url_bar.selectAll()
         self.url_bar.setFocus()
 
+    def _is_local_pdf_url(self, qurl):
+        if not isinstance(qurl, QUrl):
+            return False
+        if qurl.scheme().lower() != "file":
+            return False
+        local_path = qurl.toLocalFile()
+        if not local_path:
+            return False
+        return str(local_path).lower().endswith(".pdf") and os.path.isfile(local_path)
+
+    def _looks_like_pdf_url(self, qurl):
+        if not isinstance(qurl, QUrl):
+            return False
+        try:
+            if self._is_local_pdf_url(qurl):
+                return True
+        except Exception:
+            pass
+        text = str(qurl.toString() or "").lower()
+        return ".pdf" in text
+
+    def _open_local_pdf_externally(self, qurl):
+        if not self._is_local_pdf_url(qurl):
+            return False
+        opened = False
+        try:
+            opened = bool(QDesktopServices.openUrl(qurl))
+        except Exception:
+            opened = False
+        if opened and hasattr(self, "status_bar"):
+            self.status_bar.showMessage("ローカルPDFを外部アプリで開きました", 2600)
+        return opened
+
     # ============================================================
     # タブとナビゲーション
     # ============================================================
@@ -8984,10 +10804,27 @@ class MainWindow(QMainWindow):
             download_panel=self.side_panel.download_panel,
             main_window=self
         )
-        browser.page().settings().setAttribute(
+        settings = browser.page().settings()
+        settings.setAttribute(
             QWebEngineSettings.WebAttribute.JavascriptEnabled,
             bool(self.javascript_enabled)
         )
+        try:
+            settings.setAttribute(QWebEngineSettings.WebAttribute.PluginsEnabled, True)
+        except Exception:
+            pass
+        try:
+            settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True)
+        except Exception:
+            pass
+        try:
+            settings.setAttribute(QWebEngineSettings.WebAttribute.PdfViewerEnabled, True)
+        except Exception:
+            pass
+        try:
+            settings.setAttribute(QWebEngineSettings.WebAttribute.PlaybackRequiresUserGesture, False)
+        except Exception:
+            pass
         browser.page().featurePermissionRequested.connect(
             lambda origin, feature, b=browser: self.on_feature_permission_requested(b, origin, feature)
         )
@@ -8998,6 +10835,7 @@ class MainWindow(QMainWindow):
         browser.urlChanged.connect(lambda url, b=browser: self.update_url_bar(url, b))
         browser.urlChanged.connect(lambda url, b=browser: self.update_status_url(url, b))
         browser.urlChanged.connect(lambda url, b=browser: self.apply_site_preferences(b, url))
+        browser.urlChanged.connect(lambda _url, b=browser: self._touch_tab_activity(b))
         browser.urlChanged.connect(lambda _url: self.save_session(dirty=True))
         if track_history:
             browser.loadFinishedSignal.connect(self.add_history_entry)
@@ -9027,6 +10865,7 @@ class MainWindow(QMainWindow):
         i = self.tabs.addTab(browser, localize_text_value(label, self.language))
         self.tabs.setCurrentIndex(i)
         self._connect_browser_signals(browser, track_history=True)
+        self._touch_tab_activity(browser)
         self.apply_site_preferences(browser, qurl)
         self.save_session(dirty=True)
 
@@ -9048,6 +10887,7 @@ class MainWindow(QMainWindow):
         browser.loadStarted.connect(lambda b=browser: self._on_browser_load_started(b))
         browser.loadProgress.connect(lambda value, b=browser: self._on_browser_load_progress(value, b))
         browser.loadFinished.connect(lambda ok, b=browser: self._on_browser_load_finished(ok, b))
+        self._touch_tab_activity(browser)
         # プライベートタブは履歴に追加しない
 
     def handle_title_change(self, title, browser):
@@ -9077,6 +10917,9 @@ class MainWindow(QMainWindow):
                 self.apply_site_preferences(browser, browser.url())
                 self.update_security_icon(browser.url())
                 self.update_zoom_label(browser)
+                self._touch_tab_activity(browser)
+                if self._is_tab_sleeping(browser):
+                    self._wake_sleeping_tab(browser)
                 title = browser.page().title()
                 prefix = "[Private] " if browser.is_private else ""
                 self.setWindowTitle(f"{prefix}{title} - VERX")
@@ -9099,17 +10942,24 @@ class MainWindow(QMainWindow):
             self.pinned_tabs.discard(i)
             self.reader_mode_tabs.discard(widget)
             self._browser_load_state.pop(id(widget), None)
+            self._tab_last_active.pop(id(widget), None)
         self.tabs.removeTab(i)
         if widget:
             widget.deleteLater()
         self.save_session(dirty=True)
 
     def _on_browser_load_started(self, browser):
+        if browser and self._is_tab_sleeping(browser):
+            qurl = browser.url()
+            if not self._is_sleep_placeholder_url(qurl):
+                browser._is_sleeping = False
+                browser._sleep_snapshot = {}
         self._browser_load_state[id(browser)] = {
             "loading": True,
             "progress": 0,
             "started_at": time.perf_counter(),
         }
+        self._touch_tab_activity(browser)
         if browser == self.tabs.currentWidget():
             self.load_indicator.setText("⟳ 読み込み中 0%")
             self.page_load_progress.setValue(0)
@@ -9132,6 +10982,11 @@ class MainWindow(QMainWindow):
     def _on_browser_load_finished(self, ok, browser):
         state = self._browser_load_state.get(id(browser), {})
         elapsed = max(0.0, time.perf_counter() - float(state.get("started_at", time.perf_counter())))
+        fallback_opened = False
+        if not ok and self._looks_like_pdf_url(browser.url()):
+            fallback_opened = self._open_local_pdf_externally(browser.url())
+            if fallback_opened:
+                ok = True
         self._browser_load_state[id(browser)] = {
             "loading": False,
             "progress": 100 if ok else 0,
@@ -9140,7 +10995,10 @@ class MainWindow(QMainWindow):
         if browser != self.tabs.currentWidget():
             return
         if ok:
-            self.load_indicator.setText(f"✓ 読み込み完了 ({elapsed:.2f}s)")
+            if fallback_opened:
+                self.load_indicator.setText(f"✓ PDFを外部で開きました ({elapsed:.2f}s)")
+            else:
+                self.load_indicator.setText(f"✓ 読み込み完了 ({elapsed:.2f}s)")
             self.page_load_progress.setValue(100)
         else:
             self.load_indicator.setText(f"! 読み込み失敗 ({elapsed:.2f}s)")
@@ -9279,6 +11137,8 @@ class MainWindow(QMainWindow):
         text = str(raw_text or "").replace("\u3000", " ").strip()
         if not text:
             return None
+        if text.lower().startswith("files://"):
+            text = "file://" + text[8:]
 
         prefix, _, rest = text.partition(" ")
         prefix = prefix.lower()
@@ -9310,6 +11170,8 @@ class MainWindow(QMainWindow):
             return self._build_search_qurl(text)
 
         qurl = QUrl.fromUserInput(text)
+        if qurl.scheme().lower() == "files":
+            qurl.setScheme("file")
         if qurl.scheme() == "":
             qurl.setScheme("https")
         return qurl
@@ -9379,6 +11241,7 @@ if __name__ == "__main__":
     app = QApplication(sys.argv)
     startup_theme, startup_accent = load_startup_theme_from_file()
     splash_style = load_startup_splash_style_from_file()
+    splash_custom = load_startup_splash_custom_from_file()
 
     splash = None
     splash_log = None
@@ -9392,6 +11255,8 @@ if __name__ == "__main__":
             splash.setFixedSize(560, 280)
         elif splash_style in ("classic", "sunrise"):
             splash.setFixedSize(500, 180)
+        elif splash_style == "custom":
+            splash.setFixedSize(520, 220)
         else:
             splash.setFixedSize(460, 140)
         splash_layout = QVBoxLayout(splash)
@@ -9439,6 +11304,19 @@ if __name__ == "__main__":
             splash_title.setStyleSheet("font-size: 24px; font-weight: 700; color: #fff7e6;")
             splash_message.setStyleSheet("font-size: 9pt; color: #ffe0b0;")
             splash_progress.setFormat("START %p%")
+        elif splash_style == "custom":
+            splash_header.setText(str(splash_custom.get("header_text", "CUSTOM BOOT")))
+            splash_title.setText(str(splash_custom.get("title_text", "VERX")))
+            splash_header.setStyleSheet(
+                f"font-size: {int(splash_custom['header_font_size'])}pt; color: {splash_custom['message_color']};"
+            )
+            splash_title.setStyleSheet(
+                f"font-size: {int(splash_custom['title_font_size'])}px; font-weight: 700; color: {splash_custom['title_color']};"
+            )
+            splash_message.setStyleSheet(
+                f"font-size: {int(splash_custom['message_font_size'])}pt; color: {splash_custom['message_color']};"
+            )
+            splash_progress.setFormat("%p%")
         elif splash_style == "mono":
             splash_header.setText("MONO BOOT")
             splash_header.setStyleSheet("font-size: 9pt; color: #bbbbbb;")
@@ -9490,6 +11368,14 @@ if __name__ == "__main__":
                 QWidget#startupSplash { background-color: #2a1200; border: 1px solid #cc7a00; border-radius: 8px; }
                 QProgressBar { border: 1px solid #e09f3e; border-radius: 5px; background-color: #4a2306; color: #fff2dd; text-align: center; height: 15px; }
                 QProgressBar::chunk { background-color: #ffd166; border-radius: 4px; }
+                """
+            )
+        elif splash_style == "custom":
+            splash.setStyleSheet(
+                f"""
+                QWidget#startupSplash {{ background-color: {splash_custom['bg_color']}; border: 1px solid {splash_custom['border_color']}; border-radius: 8px; }}
+                QProgressBar {{ border: 1px solid {splash_custom['border_color']}; border-radius: 4px; background-color: {splash_custom['progress_bg_color']}; color: {splash_custom['title_color']}; text-align: center; height: 13px; }}
+                QProgressBar::chunk {{ background-color: {splash_custom['progress_chunk_color']}; border-radius: 3px; }}
                 """
             )
         elif splash_style == "mono":
