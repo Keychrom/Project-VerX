@@ -1,73 +1,105 @@
 
+import os
 import sys
-from cx_Freeze import setup, Executable
+from pathlib import Path
+
+from cx_Freeze import Executable, setup
 
 # Keep this GUID stable across all future versions of VERX MSI.
 # If this value changes, Windows Installer treats it as a different product line.
 MSI_UPGRADE_CODE = "{5D11E2A9-6638-4E53-88E0-51A1F24AE8AB}"
-APP_NAME = "VERX"
-APP_VERSION = "0.8.4"
-APP_DESCRIPTION = "VERX Application"
 
-# Dependencies are automatically detected, but it might need fine tuning.
-# Add files that your application needs to the "include_files" list
+APP_NAME = "VERX"
+APP_VERSION = os.environ.get("VERX_VERSION", "0.9.1")
+APP_DESCRIPTION = "VERX Application"
+APP_PUBLISHER = "Studio Nosa"
+
+ROOT_DIR = Path(__file__).resolve().parent
+
+
+def existing_include_files():
+    files = []
+    for rel_path in ("VERX.ico", "VERX.png"):
+        abs_path = ROOT_DIR / rel_path
+        if abs_path.exists():
+            files.append(rel_path)
+    return files
+
+
 build_exe_options = {
-    "packages": ["PySide6.QtWidgets", "PySide6.QtCore", "PySide6.QtGui"],
-    "include_files": [
-        "VERX.ico",
-        "VERX.png",
+    "packages": [
+        "PySide6",
+        "PySide6.QtCore",
+        "PySide6.QtGui",
+        "PySide6.QtWidgets",
+        "PySide6.QtWebEngineCore",
+        "PySide6.QtWebEngineWidgets",
     ],
+    "excludes": ["tkinter", "unittest", "pydoc_data"],
+    "include_files": existing_include_files(),
+    "include_msvcr": True,
+    "optimize": 1,
 }
 
-# Options for creating the MSI installer
 bdist_msi_options = {
     "upgrade_code": MSI_UPGRADE_CODE,
+    "all_users": True,
+    "install_icon": "VERX.ico",
+    "summary_data": {
+        "author": APP_PUBLISHER,
+        "comments": APP_DESCRIPTION,
+        "keywords": "browser,verx,qt,pyside6",
+    },
     "data": {
         "Shortcut": [
             (
-                "DesktopShortcut",        # Shortcut
-                "DesktopFolder",          # Directory
-                "VERX",                   # Name
-                "TARGETDIR",              # Component
-                "[TARGETDIR]verx.exe",    # Target
-                None,                     # Arguments
-                "VERX Application",       # Description
-                None,                     # Hotkey
-                None,                     # Icon
-                None,                     # IconIndex
-                None,                     # ShowCmd
-                "TARGETDIR",              # WkDir
+                "DesktopShortcut",
+                "DesktopFolder",
+                APP_NAME,
+                "TARGETDIR",
+                "[TARGETDIR]verx.exe",
+                None,
+                APP_DESCRIPTION,
+                None,
+                None,
+                None,
+                None,
+                "TARGETDIR",
             ),
             (
-                "ProgramMenuShortcut",    # Shortcut
-                "ProgramMenuFolder",      # Directory
-                "VERX",                   # Name
-                "TARGETDIR",              # Component
-                "[TARGETDIR]verx.exe",    # Target
-                None,                     # Arguments
-                "VERX Application",       # Description
-                None,                     # Hotkey
-                None,                     # Icon
-                None,                     # IconIndex
-                None,                     # ShowCmd
-                "TARGETDIR",              # WkDir
+                "ProgramMenuShortcut",
+                "ProgramMenuFolder",
+                APP_NAME,
+                "TARGETDIR",
+                "[TARGETDIR]verx.exe",
+                None,
+                APP_DESCRIPTION,
+                None,
+                None,
+                None,
+                None,
+                "TARGETDIR",
             ),
         ]
-    }
+    },
 }
 
-# base="gui" should be used only for Windows GUI app
-base = None
-if sys.platform == "win32":
-    base = "gui"
+# cx_Freeze (current versions) expects "gui" for Windows GUI apps.
+base = "gui" if sys.platform == "win32" else None
 
 setup(
     name=APP_NAME,
     version=APP_VERSION,
     description=APP_DESCRIPTION,
-    options={
-        "build_exe": build_exe_options,
-        "bdist_msi": bdist_msi_options,
-    },
-    executables=[Executable("verx.py", base=base, icon="VERX.ico")],
+    options={"build_exe": build_exe_options, "bdist_msi": bdist_msi_options},
+    executables=[
+        Executable(
+            script="verx.py",
+            target_name="verx.exe",
+            base=base,
+            icon="VERX.ico",
+            shortcut_name=APP_NAME,
+            shortcut_dir="ProgramMenuFolder",
+        )
+    ],
 )

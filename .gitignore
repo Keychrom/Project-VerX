@@ -15,3 +15,7 @@ session_state.json
 .DS_Store
 benchmark_history.json
 bookmarks.json
+scripts/__pycache__/peek_lines.cpython-313.pyc.2325082157776
+.gitignore
+scripts/peek_lines.py
+scripts/__pycache__/run_stability_checks.cpython-313.pyc.2092845523088

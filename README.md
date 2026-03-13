@@ -37,13 +37,22 @@ python verx.py
 
 ## 配布用ビルド（cx_Freeze）
 
+実行ファイルを作る:
+
 ```bash
 python setup.py build
 ```
 
-Windows 向け MSI を作る場合（標準MSI UI）:
+Windows 向け MSI を作る（標準 MSI UI）:
 
 ```bash
+python setup.py bdist_msi
+```
+
+バージョンを一時上書きして作る場合:
+
+```bash
+set VERX_VERSION=0.8.5
 python setup.py bdist_msi
 ```
 
@@ -59,14 +68,28 @@ python setup.py bdist_msi
 
 ### ビルド
 
+MSI のみ作る（既定）:
+
 ```bash
 py scripts/build_installer.py
 ```
 
-または:
+Inno Setup EXE のみ作る:
 
 ```bash
-build_installer.bat
+py scripts/build_installer.py --target inno
+```
+
+MSI と Inno Setup EXE の両方を作る:
+
+```bash
+py scripts/build_installer.py --target both
+```
+
+バッチから実行する場合:
+
+```bash
+build_installer.bat --target both
 ```
 
 生成物:
@@ -76,7 +99,7 @@ build_installer.bat
 補足:
 
 - Inno Setup スクリプトは `installer/VERX.iss`
-- バージョンは `setup.py` の `APP_VERSION` を参照
+- バージョンは `setup.py` の `APP_VERSION`（または環境変数 `VERX_VERSION`）を参照
 
 ## データ保存ファイル
 
@@ -100,5 +123,5 @@ build_installer.bat
 
 ## 補足
 
-- 現在のアプリバージョンは `setup.py` 上で `0.7` として定義されています。
+- 現在の既定バージョンは `setup.py` の `APP_VERSION` で管理しています。
 - 依存関係は `requirements.txt` で管理しています。

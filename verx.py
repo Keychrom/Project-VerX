@@ -95,6 +95,26 @@ DATA_KEY_WORKSPACES = "workspaces"
 DATA_KEY_READING_LIST = "reading_list"
 DATA_KEY_BENCHMARK_HISTORY = "benchmark_history"
 
+DEFAULT_PROFILE_NAME = "default"
+PROFILE_META_KEY_ACTIVE = "active_profile"
+PROFILE_META_KEY_NAMES = "profile_names"
+CURRENT_PROFILE_NAME = DEFAULT_PROFILE_NAME
+
+
+def sanitize_profile_name(value):
+    name = str(value or "").strip().lower()
+    name = re.sub(r"[^a-z0-9_-]+", "-", name)
+    name = name.strip("-_")
+    if not name:
+        return DEFAULT_PROFILE_NAME
+    return name[:32]
+
+
+def _profile_data_key(base_key, profile_name=None):
+    key = str(base_key or "").strip()
+    profile = sanitize_profile_name(profile_name if profile_name is not None else CURRENT_PROFILE_NAME)
+    return f"profile:{profile}:{key}"
+
 
 def _ensure_data_paths_and_migrate():
     try:
@@ -282,6 +302,27 @@ class VerxDataStore:
         except Exception:
             return default
 
+    def list_profile_names(self):
+        if not self.available:
+            return []
+        names = set()
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT key FROM kv_store WHERE key LIKE 'profile:%:%'"
+                ).fetchall()
+            for row in rows:
+                key = str(row[0] if row else "")
+                if not key.startswith("profile:"):
+                    continue
+                parts = key.split(":", 2)
+                if len(parts) < 3:
+                    continue
+                names.add(sanitize_profile_name(parts[1]))
+        except Exception:
+            return []
+        return sorted(names)
+
 
 DATA_STORE = VerxDataStore(APP_DB_FILE)
 LEGACY_JSON_DATASETS = {
@@ -296,6 +337,59 @@ LEGACY_JSON_DATASETS = {
     DATA_KEY_READING_LIST: READING_LIST_FILE,
     DATA_KEY_BENCHMARK_HISTORY: BENCHMARK_HISTORY_FILE,
 }
+
+
+def load_profile_names():
+    names = {DEFAULT_PROFILE_NAME}
+    try:
+        raw = DATA_STORE.get_meta(PROFILE_META_KEY_NAMES, "[]")
+        parsed = json.loads(raw) if raw else []
+        if isinstance(parsed, list):
+            for item in parsed:
+                names.add(sanitize_profile_name(item))
+    except Exception:
+        pass
+    try:
+        for name in DATA_STORE.list_profile_names():
+            names.add(sanitize_profile_name(name))
+    except Exception:
+        pass
+    cleaned = sorted(x for x in names if x)
+    return cleaned or [DEFAULT_PROFILE_NAME]
+
+
+def save_profile_names(names):
+    clean = sorted({sanitize_profile_name(x) for x in (names or []) if str(x or "").strip()})
+    if DEFAULT_PROFILE_NAME not in clean:
+        clean.insert(0, DEFAULT_PROFILE_NAME)
+    try:
+        DATA_STORE.set_meta(PROFILE_META_KEY_NAMES, json.dumps(clean, ensure_ascii=False))
+    except Exception:
+        pass
+    return clean
+
+
+def load_active_profile_name():
+    names = load_profile_names()
+    current = DEFAULT_PROFILE_NAME
+    try:
+        current = sanitize_profile_name(DATA_STORE.get_meta(PROFILE_META_KEY_ACTIVE, DEFAULT_PROFILE_NAME))
+    except Exception:
+        current = DEFAULT_PROFILE_NAME
+    if current not in names:
+        current = DEFAULT_PROFILE_NAME
+    return current
+
+
+def set_active_profile_name(name):
+    global CURRENT_PROFILE_NAME
+    active = sanitize_profile_name(name)
+    CURRENT_PROFILE_NAME = active
+    try:
+        DATA_STORE.set_meta(PROFILE_META_KEY_ACTIVE, active)
+    except Exception:
+        pass
+    return active
 
 
 def _deepcopy_default(default):
@@ -324,7 +418,13 @@ def _write_json_file(path, payload):
 
 def _data_load(key, default=None, legacy_path=None):
     if DATA_STORE.available:
-        data = DATA_STORE.load(key, default=None)
+        scoped_key = _profile_data_key(key)
+        data = DATA_STORE.load(scoped_key, default=None)
+        # Backward compatibility: old global keys are treated as default profile.
+        if data is None and sanitize_profile_name(CURRENT_PROFILE_NAME) == DEFAULT_PROFILE_NAME:
+            data = DATA_STORE.load(key, default=None)
+            if data is not None:
+                DATA_STORE.save(scoped_key, data)
         if data is not None:
             # If DB payload type is invalid, allow legacy fallback for recovery.
             if key == DATA_KEY_SETTINGS and not isinstance(data, dict):
@@ -342,7 +442,8 @@ def _data_load(key, default=None, legacy_path=None):
 
 def _data_save(key, payload, legacy_path=None):
     if DATA_STORE.available:
-        return DATA_STORE.save(key, payload)
+        scoped_key = _profile_data_key(key)
+        return DATA_STORE.save(scoped_key, payload)
     return False
 
 
@@ -370,6 +471,7 @@ def migrate_legacy_json_to_db(force=False):
 
 
 LAST_JSON_DB_MIGRATION_SUMMARY = migrate_legacy_json_to_db(force=False)
+CURRENT_PROFILE_NAME = load_active_profile_name()
 
 DEFAULT_URL = "https://www.google.com"
 DEFAULT_STOCK_SYMBOLS = ["AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "TSLA", "BRK-B"]
@@ -946,7 +1048,7 @@ UI_TEXT_PAIRS = [
     ("🌐 <b>i18n強化</b> - 日本語/英語の表示を広範囲で統一<br>", "🌐 <b>Improved i18n</b> - More consistent Japanese/English localization<br>"),
     ("🧭 <b>初回セットアップウィザード</b> - Next/Back形式で初期設定を案内<br>", "🧭 <b>First-run Setup Wizard</b> - Guided initial setup with Next/Back flow<br>"),
     ("技術情報", "Technical Information"),
-    ("v0.8.4の新機能", "New in v0.8.4"),
+    ("v0.9.1の新機能", "New in v0.9.1"),
     ("最新の新機能", "Latest Features"),
     ("クレジットとライセンス", "Credits and License"),
     ("キーボードショートカット", "Keyboard Shortcuts"),
@@ -3165,17 +3267,29 @@ class SnapshotDialog(QDialog):
         super().__init__(parent)
         self.main_window = main_window
         self.setWindowTitle("ページスナップショット")
-        self.resize(560, 480)
+        self.resize(760, 560)
         layout = QVBoxLayout(self)
 
         self.list_widget = QListWidget()
         self.list_widget.itemDoubleClicked.connect(self.open_selected_snapshot)
+        self.list_widget.currentItemChanged.connect(self.update_details)
         layout.addWidget(self.list_widget)
+
+        self.details_label = QLabel("")
+        self.details_label.setWordWrap(True)
+        self.details_label.setStyleSheet("color:#a0a0a0;")
+        layout.addWidget(self.details_label)
 
         row = QHBoxLayout()
         open_btn = QPushButton("開く")
         open_btn.clicked.connect(self.open_selected_snapshot)
         row.addWidget(open_btn)
+        compare_btn = QPushButton("直前との差分")
+        compare_btn.clicked.connect(self.compare_selected_snapshot)
+        row.addWidget(compare_btn)
+        refresh_compare_btn = QPushButton("現在ページを再取得して比較")
+        refresh_compare_btn.clicked.connect(self.capture_current_page_and_compare)
+        row.addWidget(refresh_compare_btn)
         delete_btn = QPushButton("削除")
         delete_btn.setObjectName("secondary_btn")
         delete_btn.clicked.connect(self.delete_selected_snapshot)
@@ -3194,11 +3308,35 @@ class SnapshotDialog(QDialog):
             title = snap.get("title", "Untitled")
             url = snap.get("url", "")
             ts = snap.get("timestamp", "")
-            item = QListWidgetItem(f"{ts} | {title}")
+            marker = ""
+            if snap.get("diff_summary", ""):
+                marker = " Δ"
+            item = QListWidgetItem(f"{ts} | {title}{marker}")
             item.setToolTip(url)
             original_index = len(self.main_window.page_snapshots) - 1 - i
             item.setData(Qt.ItemDataRole.UserRole, original_index)
             self.list_widget.addItem(item)
+        if self.list_widget.count() > 0:
+            self.list_widget.setCurrentRow(0)
+        else:
+            self.update_details()
+
+    def update_details(self, *_args):
+        item = self.list_widget.currentItem()
+        if not item:
+            self.details_label.setText("スナップショットを選択すると本文サイズや差分概要を表示します。")
+            return
+        idx = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(idx, int) or not (0 <= idx < len(self.main_window.page_snapshots)):
+            self.details_label.setText("")
+            return
+        snap = self.main_window.page_snapshots[idx]
+        diff_text = str(snap.get("diff_summary", "")).strip() or "差分未計算"
+        chars = int(snap.get("content_length", 0) or 0)
+        self.details_label.setText(
+            f"URL: {snap.get('url', '')}\n"
+            f"本文文字数: {chars}  |  差分: {diff_text}"
+        )
 
     def open_selected_snapshot(self):
         item = self.list_widget.currentItem()
@@ -3212,6 +3350,17 @@ class SnapshotDialog(QDialog):
         if url:
             self.main_window.add_new_tab(QUrl(url), "スナップショット")
             self.accept()
+
+    def compare_selected_snapshot(self):
+        item = self.list_widget.currentItem()
+        if not item:
+            return
+        idx = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(idx, int):
+            self.main_window.show_snapshot_diff_dialog(snapshot_index=idx)
+
+    def capture_current_page_and_compare(self):
+        self.main_window.capture_page_snapshot(compare_existing=True, notify_with_dialog=True)
 
     def delete_selected_snapshot(self):
         item = self.list_widget.currentItem()
@@ -3247,7 +3396,12 @@ class WorkspaceManagerDialog(QDialog):
         layout = QVBoxLayout(self)
         self.list_widget = QListWidget()
         self.list_widget.itemDoubleClicked.connect(self.open_selected_replace)
+        self.list_widget.currentItemChanged.connect(self.update_details)
         layout.addWidget(self.list_widget)
+        self.details_label = QLabel("")
+        self.details_label.setWordWrap(True)
+        self.details_label.setStyleSheet("color:#a0a0a0;")
+        layout.addWidget(self.details_label)
 
         row1 = QHBoxLayout()
         open_replace_btn = QPushButton("開く（置き換え）")
@@ -3267,6 +3421,10 @@ class WorkspaceManagerDialog(QDialog):
         save_current_btn = QPushButton("現在を名前付き保存...")
         save_current_btn.clicked.connect(self.save_current_as_workspace)
         row2.addWidget(save_current_btn)
+        smart_save_btn = QPushButton("スマート保存")
+        smart_save_btn.setObjectName("secondary_btn")
+        smart_save_btn.clicked.connect(self.smart_save_current_workspace)
+        row2.addWidget(smart_save_btn)
         rename_btn = QPushButton("名前変更")
         rename_btn.setObjectName("secondary_btn")
         rename_btn.clicked.connect(self.rename_selected)
@@ -3283,11 +3441,16 @@ class WorkspaceManagerDialog(QDialog):
         self.list_widget.clear()
         names = sorted(self.main_window.workspaces.keys(), key=lambda n: n.lower())
         for name in names:
-            urls = self.main_window.workspaces.get(name, [])
-            item = QListWidgetItem(f"{name} ({len(urls)} タブ)")
+            entries = self.main_window._workspace_tabs(name)
+            urls = self.main_window._workspace_entry_url_list(entries)
+            meta = self.main_window._workspace_meta(name)
+            note = str(meta.get("summary", "")).strip()
+            suffix = f" | {note}" if note else ""
+            item = QListWidgetItem(f"{name} ({len(urls)} タブ){suffix}")
             item.setData(Qt.ItemDataRole.UserRole, name)
-            item.setToolTip("\n".join(urls[:10]))
+            item.setToolTip(self.main_window._workspace_tooltip(name))
             self.list_widget.addItem(item)
+        self.update_details()
 
     def _selected_name(self):
         item = self.list_widget.currentItem()
@@ -3314,6 +3477,17 @@ class WorkspaceManagerDialog(QDialog):
         self.main_window.save_current_as_workspace()
         self.populate()
 
+    def smart_save_current_workspace(self):
+        self.main_window.save_current_as_workspace(use_smart_name=True)
+        self.populate()
+
+    def update_details(self, *_args):
+        name = self._selected_name()
+        if not name:
+            self.details_label.setText("ワークスペースを選択すると概要を表示します。")
+            return
+        self.details_label.setText(self.main_window._workspace_tooltip(name))
+
     def rename_selected(self):
         name = self._selected_name()
         if not name:
@@ -3327,7 +3501,8 @@ class WorkspaceManagerDialog(QDialog):
         if new_name in self.main_window.workspaces:
             QMessageBox.warning(self, "重複", "そのワークスペース名は既に存在します。")
             return
-        self.main_window.workspaces[new_name] = self.main_window.workspaces.pop(name, [])
+        record = self.main_window.workspaces.pop(name, [])
+        self.main_window.workspaces[new_name] = self.main_window._normalize_workspace_record(new_name, record)
         self.main_window.save_workspaces()
         self.populate()
 
@@ -3354,12 +3529,17 @@ class CommandPaletteDialog(QDialog):
         super().__init__(parent)
         self.main_window = main_window
         self.setWindowTitle("コマンドパレット")
-        self.resize(700, 520)
+        self.resize(760, 600)
         layout = QVBoxLayout(self)
         self.search = QLineEdit()
-        self.search.setPlaceholderText("機能・履歴・ブックマーク・ワークスペースを検索...")
+        self.search.setPlaceholderText("機能検索、URL入力、または :command を実行...")
         layout.addWidget(self.search)
+        self.preview_label = QLabel("")
+        self.preview_label.setWordWrap(True)
+        self.preview_label.setStyleSheet("color:#a0a0a0;")
+        layout.addWidget(self.preview_label)
         self.list_widget = QListWidget()
+        self.list_widget.currentItemChanged.connect(self.update_preview)
         layout.addWidget(self.list_widget)
         row = QHBoxLayout()
         open_btn = QPushButton("実行")
@@ -3384,7 +3564,8 @@ class CommandPaletteDialog(QDialog):
     def populate(self, query):
         q = (query or "").strip().lower()
         self.list_widget.clear()
-        for item in self.items:
+        dynamic_items = self.main_window.build_palette_runtime_items(query)
+        for item in dynamic_items + self.items:
             if not isinstance(item, dict):
                 continue
             text = str(item.get("label", ""))
@@ -3396,6 +3577,25 @@ class CommandPaletteDialog(QDialog):
             self.list_widget.addItem(lw)
         if self.list_widget.count() > 0:
             self.list_widget.setCurrentRow(0)
+        self.update_preview()
+
+    def update_preview(self, *_args):
+        item = self.list_widget.currentItem()
+        if not item:
+            raw = self.search.text().strip()
+            self.preview_label.setText("Enter で上位候補を実行します。" if raw else "よく使う機能、履歴、URL、:command を横断検索します。")
+            return
+        payload = item.data(Qt.ItemDataRole.UserRole)
+        description = ""
+        if isinstance(payload, dict):
+            description = str(payload.get("description", "")).strip()
+            if not description and payload.get("kind") == "command":
+                description = f"コマンド実行: {payload.get('command', '')}"
+            elif not description and payload.get("kind") == "url":
+                description = str(payload.get("url", "")).strip()
+            elif not description and payload.get("kind") == "workspace":
+                description = self.main_window._workspace_tooltip(str(payload.get("workspace", "")))
+        self.preview_label.setText(description or "Enter でこの候補を実行します。")
 
     def execute_selected(self):
         item = self.list_widget.currentItem()
@@ -4376,6 +4576,21 @@ class SettingsDialog(QDialog):
         self.show_status_bar_checkbox.setChecked(self.settings.get('show_status_bar', True))
         general_layout.addRow("", self.show_status_bar_checkbox)
 
+        tab_sleep_group = QGroupBox("タブ自動休止")
+        tab_sleep_layout = QFormLayout(tab_sleep_group)
+        self.tab_sleep_enabled_checkbox = QCheckBox("一定時間非アクティブなタブを自動で休止する")
+        self.tab_sleep_enabled_checkbox.setChecked(self.settings.get('tab_sleep_enabled', True))
+        tab_sleep_layout.addRow("", self.tab_sleep_enabled_checkbox)
+        self.tab_sleep_minutes_spin = QSpinBox()
+        self.tab_sleep_minutes_spin.setRange(2, 240)
+        self.tab_sleep_minutes_spin.setSuffix("分")
+        self.tab_sleep_minutes_spin.setValue(max(2, min(240, int(self.settings.get('tab_sleep_minutes', 25)))))
+        tab_sleep_layout.addRow("休止までの時間:", self.tab_sleep_minutes_spin)
+        self.tab_sleep_exclude_pinned_checkbox = QCheckBox("ピン留めタブは自動休止しない")
+        self.tab_sleep_exclude_pinned_checkbox.setChecked(self.settings.get('tab_sleep_exclude_pinned', True))
+        tab_sleep_layout.addRow("", self.tab_sleep_exclude_pinned_checkbox)
+        general_layout.addRow(tab_sleep_group)
+
         self.startup_splash_style_combo = QComboBox()
         self.startup_splash_style_combo.addItem("Studio Nosa", "studio_nosa")
         self.startup_splash_style_combo.addItem("Classic", "classic")
@@ -4644,11 +4859,23 @@ class SettingsDialog(QDialog):
         today_group = QGroupBox("最近の実装・強化一覧")
         today_layout = QVBoxLayout(today_group)
         today_label = QLabel(
+            "• タブ自動休止を実用強化（手動休止/復帰、設定UI、セッション保存改善）<br>"
+            "• ページ差分ウォッチを追加（本文付きスナップショット、前回比較、差分表示）<br>"
+            "• スマートワークスペースを追加（自動命名、概要保存、重複構成検出）<br>"
+            "• コマンドパレットを強化（:command 実行、URL候補、操作プレビュー）<br>"
+            "• サイトルールセンターを追加（サイト設定 / 権限 / 自動化ルールの統合管理）<br>"
+            "• 安定化チェックを追加（構文 + データ正規化の回帰テスト）<br>"
             "• User-Agent偽装を強化（プリセット選択 + :ua コマンド）<br>"
             "• 履歴メンテ機能を追加（:history-dedupe / :history-clear-domain）<br>"
             "• ダウンロード操作を強化（:downloads-retry-failed / :downloads-filter / :downloads-search / :downloads-summary）<br>"
             "• データエクスポートを追加（:export-data でJSONバックアップ、:export-open-dir で保存先を開く）<br>"
-            "• ホームHTMLのサブタイトル文言を更新"
+            "• ホームHTMLのサブタイトル文言を更新<br>"
+            "• プロファイル分離を実装（設定・履歴・ブックマーク等をプロファイル単位で分離）<br>"
+            "• プロファイル操作を追加（:profile list / switch / add / delete、プロファイル管理UI）<br>"
+            "• サイト別ルール自動化を追加（ミュート/リーダー/分割、:rule コマンド、管理UI）<br>"
+            "• タブグループ機能を追加（タブ右クリックでグループ追加/解除、色設定）<br>"
+            "• ワークスペース連動を強化（タブのグループ/ピン状態を保存・復元）<br>"
+            "• タブグループURLコマンドを追加（:group list / set / clear）"
         )
         today_label.setWordWrap(True)
         today_layout.addWidget(today_label)
@@ -4718,6 +4945,9 @@ class SettingsDialog(QDialog):
             'search_engine': self.search_engine_combo.currentText(),
             'restore_session': self.restore_session_checkbox.isChecked(),
             'show_status_bar': self.show_status_bar_checkbox.isChecked(),
+            'tab_sleep_enabled': self.tab_sleep_enabled_checkbox.isChecked(),
+            'tab_sleep_minutes': self.tab_sleep_minutes_spin.value(),
+            'tab_sleep_exclude_pinned': self.tab_sleep_exclude_pinned_checkbox.isChecked(),
             'startup_splash_style': self.startup_splash_style_combo.currentData() or "studio_nosa",
             'startup_splash_custom': sanitize_startup_splash_custom(self.startup_splash_custom),
             'do_not_track': self.do_not_track_checkbox.isChecked(),
@@ -5936,6 +6166,12 @@ class MainWindow(QMainWindow):
         super().__init__()
         self._startup_progress_callback = startup_progress_callback
         self._report_startup_progress(3, "起動準備中...")
+        self.available_profiles = load_profile_names()
+        self.active_profile_name = load_active_profile_name()
+        if self.active_profile_name not in self.available_profiles:
+            self.available_profiles.append(self.active_profile_name)
+        self.available_profiles = save_profile_names(self.available_profiles)
+        set_active_profile_name(self.active_profile_name)
 
         # --- データ初期化 ---
         self.bookmarks = []
@@ -5965,10 +6201,13 @@ class MainWindow(QMainWindow):
         self.reader_mode_tabs = set()
         self.page_snapshots = []
         self.workspaces = {}
+        self.tab_groups = {}
+        self.tab_group_assignments = {}
         self.reading_list = []
         self.stock_favorites = DEFAULT_STOCK_SYMBOLS[:6]
         self.tool_feature_flags = DEFAULT_TOOL_FEATURE_FLAGS.copy()
         self.site_preferences = {}
+        self.site_automation_rules = {}
         self.home_card_visibility = DEFAULT_HOME_CARD_VISIBILITY.copy()
         self.home_pinned_links = []
         self.download_auto_sort_enabled = False
@@ -6188,6 +6427,7 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(3500, lambda: self.check_for_updates(manual=False))
         if not self.onboarding_completed:
             QTimer.singleShot(0, self.show_welcome_and_initial_settings)
+        self._set_window_title_for_current_tab()
         self._report_startup_progress(100, "起動完了")
 
     def _report_startup_progress(self, value, message):
@@ -6403,9 +6643,17 @@ class MainWindow(QMainWindow):
         translate_action.triggered.connect(self.translate_page)
         tools_menu.addAction(translate_action)
 
+        site_rule_center_action = QAction(qta.icon('fa5s.user-cog'), "サイトルールセンター", self)
+        site_rule_center_action.triggered.connect(self.open_site_rule_center_dialog)
+        tools_menu.addAction(site_rule_center_action)
+
         site_perm_action = QAction(qta.icon('fa5s.user-shield'), "サイト権限マネージャ", self)
         site_perm_action.triggered.connect(self.open_site_permissions_dialog)
         tools_menu.addAction(site_perm_action)
+
+        automation_action = QAction(qta.icon('fa5s.cogs'), "ルール自動化", self)
+        automation_action.triggered.connect(self.open_automation_rules_dialog)
+        tools_menu.addAction(automation_action)
 
         copy_url_action = QAction(qta.icon('fa5s.copy'), "ページURLをコピー", self)
         copy_url_action.triggered.connect(self.copy_page_url)
@@ -6482,6 +6730,10 @@ class MainWindow(QMainWindow):
         command_help_action = QAction(qta.icon('fa5s.terminal'), "URLコマンドヘルプ", self)
         command_help_action.triggered.connect(self.show_url_command_help)
         tools_menu.addAction(command_help_action)
+
+        profile_manage_action = QAction(qta.icon('fa5s.user-circle'), "プロファイル管理", self)
+        profile_manage_action.triggered.connect(self.open_profile_manager_dialog)
+        tools_menu.addAction(profile_manage_action)
 
         tools_menu.addSeparator()
 
@@ -6833,6 +7085,20 @@ class MainWindow(QMainWindow):
                             if permission_key in pref:
                                 clean_pref[permission_key] = bool(pref.get(permission_key))
                         self.site_preferences[host.lower()] = clean_pref
+            loaded_automation_rules = settings.get('site_automation_rules', {})
+            self.site_automation_rules = {}
+            if isinstance(loaded_automation_rules, dict):
+                for host, rule in loaded_automation_rules.items():
+                    if not isinstance(host, str) or not isinstance(rule, dict):
+                        continue
+                    key = self._normalize_host_key(host)
+                    if not key:
+                        continue
+                    self.site_automation_rules[key] = {
+                        "mute": bool(rule.get("mute", False)),
+                        "reader": bool(rule.get("reader", False)),
+                        "split": bool(rule.get("split", False)),
+                    }
             loaded_home_visibility = settings.get('home_card_visibility', {})
             self.home_card_visibility = DEFAULT_HOME_CARD_VISIBILITY.copy()
             if isinstance(loaded_home_visibility, dict):
@@ -6872,6 +7138,7 @@ class MainWindow(QMainWindow):
             self.adblock_lists = ["https://easylist.to/easylist/easylist.txt"]
             self.tool_feature_flags = DEFAULT_TOOL_FEATURE_FLAGS.copy()
             self.site_preferences = {}
+            self.site_automation_rules = {}
             self.home_card_visibility = DEFAULT_HOME_CARD_VISIBILITY.copy()
             self.home_pinned_links = []
             self.stock_favorites = DEFAULT_STOCK_SYMBOLS[:6]
@@ -6921,6 +7188,7 @@ class MainWindow(QMainWindow):
             'split_view_orientation': self.split_view_orientation,
             'tool_feature_flags': self.tool_feature_flags,
             'site_preferences': self.site_preferences,
+            'site_automation_rules': self.site_automation_rules,
             'home_card_visibility': self.home_card_visibility,
             'home_pinned_links': self.home_pinned_links,
             'stock_favorites': self.stock_favorites,
@@ -6997,7 +7265,12 @@ class MainWindow(QMainWindow):
         try:
             data = _data_load(DATA_KEY_SNAPSHOTS, default=[], legacy_path=SNAPSHOTS_FILE)
             if isinstance(data, list):
-                self.page_snapshots = data
+                clean = []
+                for item in data:
+                    normalized = self._normalize_snapshot_entry(item)
+                    if normalized:
+                        clean.append(normalized)
+                self.page_snapshots = clean
             else:
                 self.page_snapshots = []
         except Exception:
@@ -7009,14 +7282,166 @@ class MainWindow(QMainWindow):
         except Exception as e:
             print(f"スナップショット保存失敗: {e}")
 
+    def _normalize_snapshot_entry(self, entry):
+        if not isinstance(entry, dict):
+            return None
+        url = str(entry.get("url", "")).strip()
+        if not url:
+            return None
+        title = str(entry.get("title", "")).replace("\r", " ").replace("\n", " ").strip() or "Untitled"
+        timestamp = str(entry.get("timestamp", "")).strip() or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        content_text = str(entry.get("content_text", "") or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+        if len(content_text) > 50000:
+            content_text = content_text[:50000]
+        diff_summary = str(entry.get("diff_summary", "") or "").replace("\r", " ").replace("\n", " ").strip()
+        try:
+            content_length = max(0, int(entry.get("content_length", len(content_text)) or 0))
+        except Exception:
+            content_length = len(content_text)
+        content_hash = str(entry.get("content_hash", "") or "").strip()
+        if content_text and not content_hash:
+            content_hash = hashlib.sha256(content_text.encode("utf-8")).hexdigest()[:16]
+        return {
+            "title": title[:160],
+            "url": url,
+            "timestamp": timestamp,
+            "content_text": content_text,
+            "content_hash": content_hash[:64],
+            "content_length": content_length,
+            "diff_summary": diff_summary[:240],
+        }
+
+    def _snapshot_extract_text_js(self):
+        return """
+            (() => {
+                const pick = document.querySelector('article, main, [role="main"]') || document.body;
+                const raw = pick ? (pick.innerText || pick.textContent || '') : '';
+                const normalized = raw.replace(/\\s+/g, ' ').trim().slice(0, 50000);
+                return {
+                    title: (document.title || '').trim(),
+                    text: normalized,
+                    length: normalized.length,
+                };
+            })();
+        """
+
+    def _make_snapshot_entry(self, url, title, content_text="", diff_summary=""):
+        clean_text = str(content_text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+        clean_text = clean_text[:50000]
+        return self._normalize_snapshot_entry({
+            "title": title,
+            "url": url,
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "content_text": clean_text,
+            "content_hash": hashlib.sha256(clean_text.encode("utf-8")).hexdigest()[:16] if clean_text else "",
+            "content_length": len(clean_text),
+            "diff_summary": diff_summary,
+        })
+
+    def _find_previous_snapshot_index(self, url, before_index=None):
+        target = str(url or "").strip()
+        if not target:
+            return -1
+        limit = len(self.page_snapshots) if before_index is None else max(0, int(before_index))
+        for idx in range(limit - 1, -1, -1):
+            snap = self.page_snapshots[idx]
+            if str(snap.get("url", "")).strip() == target:
+                return idx
+        return -1
+
+    def _build_snapshot_diff_payload(self, previous_entry, current_entry):
+        previous_text = str((previous_entry or {}).get("content_text", "") or "").strip()
+        current_text = str((current_entry or {}).get("content_text", "") or "").strip()
+        if not previous_text and not current_text:
+            return {
+                "summary": "本文が取得できなかったため差分は計算できません",
+                "diff_text": "No extracted content available.",
+            }
+        if previous_text == current_text:
+            return {
+                "summary": "本文差分なし",
+                "diff_text": "No content change detected.",
+            }
+        before_lines = previous_text.splitlines() or [previous_text]
+        after_lines = current_text.splitlines() or [current_text]
+        diff_lines = list(
+            difflib.unified_diff(
+                before_lines,
+                after_lines,
+                fromfile=(previous_entry or {}).get("timestamp", "before"),
+                tofile=(current_entry or {}).get("timestamp", "after"),
+                lineterm="",
+                n=2,
+            )
+        )
+        additions = sum(1 for line in diff_lines if line.startswith("+") and not line.startswith("+++"))
+        deletions = sum(1 for line in diff_lines if line.startswith("-") and not line.startswith("---"))
+        summary = f"変更あり (+{additions} / -{deletions})"
+        limited = diff_lines[:400]
+        if len(diff_lines) > len(limited):
+            limited.append(f"... ({len(diff_lines) - len(limited)} more lines)")
+        return {
+            "summary": summary,
+            "diff_text": "\n".join(limited) if limited else "Change detected, but diff is empty.",
+        }
+
+    def show_snapshot_diff_dialog(self, snapshot_index=None, left_index=None, right_index=None, payload=None):
+        if payload is None:
+            if snapshot_index is not None:
+                right_index = int(snapshot_index)
+                if not (0 <= right_index < len(self.page_snapshots)):
+                    self.status_bar.showMessage("差分対象のスナップショットが見つかりません", 2500)
+                    return
+                current_entry = self.page_snapshots[right_index]
+                left_index = self._find_previous_snapshot_index(current_entry.get("url", ""), before_index=right_index)
+                if left_index < 0:
+                    QMessageBox.information(self, "スナップショット差分", "同じURLの比較元スナップショットがありません。")
+                    return
+                previous_entry = self.page_snapshots[left_index]
+            else:
+                if left_index is None or right_index is None:
+                    return
+                previous_entry = self.page_snapshots[int(left_index)]
+                current_entry = self.page_snapshots[int(right_index)]
+            payload = self._build_snapshot_diff_payload(previous_entry, current_entry)
+        else:
+            previous_entry = payload.get("previous_entry", {}) or {}
+            current_entry = payload.get("current_entry", {}) or {}
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("スナップショット差分")
+        dialog.resize(900, 640)
+        layout = QVBoxLayout(dialog)
+        header = QLabel(
+            f"{current_entry.get('title', 'Untitled')}\n"
+            f"{current_entry.get('url', '')}\n"
+            f"比較: {previous_entry.get('timestamp', 'before')} -> {current_entry.get('timestamp', 'after')}  |  {payload.get('summary', '')}"
+        )
+        header.setWordWrap(True)
+        header.setStyleSheet("color:#a0a0a0;")
+        layout.addWidget(header)
+        editor = QTextEdit()
+        editor.setReadOnly(True)
+        editor.setFont(QFont("Courier New", 10))
+        editor.setPlainText(str(payload.get("diff_text", "")))
+        layout.addWidget(editor, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, dialog)
+        buttons.rejected.connect(dialog.reject)
+        buttons.accepted.connect(dialog.accept)
+        layout.addWidget(buttons)
+        dialog.exec()
+
     def load_workspaces(self):
         try:
             data = _data_load(DATA_KEY_WORKSPACES, default={}, legacy_path=WORKSPACES_FILE)
             if isinstance(data, dict):
                 clean = {}
-                for name, urls in data.items():
-                    if isinstance(name, str) and isinstance(urls, list):
-                        clean[name] = [u for u in urls if isinstance(u, str) and u.strip()]
+                for name, items in data.items():
+                    if not isinstance(name, str):
+                        continue
+                    record = self._normalize_workspace_record(name, items)
+                    if record.get("tabs"):
+                        clean[name] = record
                 self.workspaces = clean
             else:
                 self.workspaces = {}
@@ -7025,7 +7450,16 @@ class MainWindow(QMainWindow):
 
     def save_workspaces(self):
         try:
-            _data_save(DATA_KEY_WORKSPACES, self.workspaces, legacy_path=WORKSPACES_FILE)
+            payload = {}
+            for name, record in self.workspaces.items():
+                if not isinstance(name, str):
+                    continue
+                normalized = self._normalize_workspace_record(name, record)
+                if normalized.get("tabs"):
+                    normalized["meta"]["updated_at"] = datetime.now().isoformat()
+                    payload[name] = normalized
+            self.workspaces = payload
+            _data_save(DATA_KEY_WORKSPACES, payload, legacy_path=WORKSPACES_FILE)
         except Exception as e:
             print(f"ワークスペース保存失敗: {e}")
 
@@ -7059,6 +7493,187 @@ class MainWindow(QMainWindow):
             _data_save(DATA_KEY_READING_LIST, self.reading_list, legacy_path=READING_LIST_FILE)
         except Exception as e:
             print(f"リーディングリスト保存失敗: {e}")
+
+    def _set_window_title_for_current_tab(self):
+        browser = self.tabs.currentWidget() if hasattr(self, "tabs") else None
+        base = (browser.page().title() if browser else "") or "VERX"
+        prefix = "[Private] " if (browser and getattr(browser, "is_private", False)) else ""
+        profile_tag = f"[{self.active_profile_name}] "
+        self.setWindowTitle(f"{profile_tag}{prefix}{base} - VERX")
+
+    def _force_close_all_tabs(self):
+        if not hasattr(self, "tabs"):
+            return
+        for i in range(self.tabs.count() - 1, -1, -1):
+            w = self.tabs.widget(i)
+            self.tabs.removeTab(i)
+            if w:
+                try:
+                    w.deleteLater()
+                except Exception:
+                    pass
+        self.pinned_tabs = set()
+        self.tab_group_assignments = {}
+        self.tab_groups = {}
+        self.reader_mode_tabs = set()
+        self.closed_tabs = []
+        self._browser_load_state = {}
+        self._tab_last_active = {}
+
+    def _reload_profile_data(self):
+        self.load_settings()
+        self.apply_user_agent_settings()
+        self.load_bookmarks()
+        self.load_history()
+        self.load_snapshots()
+        self.load_workspaces()
+        self.load_reading_list()
+        self.refresh_bookmark_bar()
+
+    def switch_profile(self, name, recreate_tabs=True):
+        target = sanitize_profile_name(name)
+        if target == self.active_profile_name:
+            self.status_bar.showMessage(f"既にプロファイル {target} を使用中です", 2200)
+            return True
+        if target not in self.available_profiles:
+            self.available_profiles.append(target)
+            self.available_profiles = save_profile_names(self.available_profiles)
+
+        if hasattr(self, "side_panel"):
+            self.side_panel.notes_panel.save_notes()
+        self.save_settings()
+        self.save_bookmarks()
+        self.save_history()
+        self.save_snapshots()
+        self.save_workspaces()
+        self.save_reading_list()
+        self.save_session(dirty=False)
+
+        self.active_profile_name = target
+        set_active_profile_name(target)
+        self._reload_profile_data()
+        self.apply_theme()
+        self.apply_localization_ui()
+        self.apply_tool_settings_ui()
+        self.apply_tab_bar_style()
+        self.apply_tab_bar_position()
+        if self.show_status_bar_setting:
+            self.status_bar.show()
+        else:
+            self.status_bar.hide()
+
+        if recreate_tabs:
+            self._force_close_all_tabs()
+            if self.restore_session_on_start:
+                self.restore_session()
+            else:
+                self.add_new_tab(QUrl(self.new_tab_url), "ホーム")
+        self._set_window_title_for_current_tab()
+        self.status_bar.showMessage(f"プロファイルを切替: {target}", 2600)
+        return True
+
+    def create_profile(self, name):
+        target = sanitize_profile_name(name)
+        if target in self.available_profiles:
+            self.status_bar.showMessage(f"既存プロファイルです: {target}", 2500)
+            return False
+        self.available_profiles.append(target)
+        self.available_profiles = save_profile_names(self.available_profiles)
+        self.status_bar.showMessage(f"プロファイルを作成しました: {target}", 2500)
+        return True
+
+    def delete_profile(self, name):
+        target = sanitize_profile_name(name)
+        if target == DEFAULT_PROFILE_NAME:
+            self.status_bar.showMessage("default プロファイルは削除できません", 2800)
+            return False
+        if target not in self.available_profiles:
+            self.status_bar.showMessage(f"プロファイルが見つかりません: {target}", 2800)
+            return False
+        self.available_profiles = [x for x in self.available_profiles if x != target]
+        self.available_profiles = save_profile_names(self.available_profiles)
+        if self.active_profile_name == target:
+            self.switch_profile(DEFAULT_PROFILE_NAME, recreate_tabs=True)
+        self.status_bar.showMessage(f"プロファイルを削除しました: {target}", 2600)
+        return True
+
+    def open_profile_manager_dialog(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("プロファイル管理")
+        dialog.resize(420, 320)
+        layout = QVBoxLayout(dialog)
+
+        info = QLabel(f"現在のプロファイル: {self.active_profile_name}")
+        info.setStyleSheet("color:#a0a0a0;")
+        layout.addWidget(info)
+
+        profile_list = QListWidget()
+        for name in self.available_profiles:
+            item = QListWidgetItem(name)
+            if name == self.active_profile_name:
+                item.setText(f"{name} (active)")
+            profile_list.addItem(item)
+        layout.addWidget(profile_list)
+
+        row = QHBoxLayout()
+        create_btn = QPushButton("新規作成")
+        switch_btn = QPushButton("切替")
+        delete_btn = QPushButton("削除")
+        delete_btn.setObjectName("secondary_btn")
+        row.addWidget(create_btn)
+        row.addWidget(switch_btn)
+        row.addWidget(delete_btn)
+        layout.addLayout(row)
+
+        close_btn = QPushButton("閉じる")
+        close_btn.setObjectName("secondary_btn")
+        layout.addWidget(close_btn)
+
+        def _selected_name():
+            item = profile_list.currentItem()
+            if not item:
+                return ""
+            return str(item.text()).replace(" (active)", "").strip()
+
+        def _refresh():
+            profile_list.clear()
+            for n in self.available_profiles:
+                txt = f"{n} (active)" if n == self.active_profile_name else n
+                profile_list.addItem(txt)
+            info.setText(f"現在のプロファイル: {self.active_profile_name}")
+
+        def _create():
+            name, ok = QInputDialog.getText(dialog, "新規プロファイル", "プロファイル名 (英数字/-/_):")
+            if ok and str(name).strip():
+                self.create_profile(name)
+                _refresh()
+
+        def _switch():
+            n = _selected_name()
+            if n:
+                self.switch_profile(n, recreate_tabs=True)
+                _refresh()
+
+        def _delete():
+            n = _selected_name()
+            if not n:
+                return
+            ans = QMessageBox.question(
+                dialog,
+                "プロファイル削除",
+                f"プロファイル {n} を削除しますか？\n(保存データはDB上に残る場合があります)",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans == QMessageBox.StandardButton.Yes:
+                self.delete_profile(n)
+                _refresh()
+
+        create_btn.clicked.connect(_create)
+        switch_btn.clicked.connect(_switch)
+        delete_btn.clicked.connect(_delete)
+        close_btn.clicked.connect(dialog.accept)
+        dialog.exec()
 
     def _default_export_root_dir(self):
         export_dir = os.path.join(APP_DATA_DIR, "exports")
@@ -7097,6 +7712,7 @@ class MainWindow(QMainWindow):
         payload = {
             "app": "VERX",
             "version": str(self.app_version),
+            "profile": self.active_profile_name,
             "exported_at": datetime.now().isoformat(),
             "scope": scope,
             "counts": {},
@@ -7131,14 +7747,13 @@ class MainWindow(QMainWindow):
             browser = self.tabs.widget(i)
             if not browser or browser.is_private:
                 continue
-            qurl = browser.url()
-            if qurl and qurl.isValid():
-                u = qurl.toString()
-                if u and u != "about:blank":
-                    tabs.append({
-                        "url": u,
-                        "title": browser.page().title() or self.tabs.tabText(i) or "Untitled",
-                    })
+            snapshot = self._tab_state_snapshot(browser, i)
+            u = snapshot.get("url", "")
+            if u and u != "about:blank":
+                tabs.append({
+                    "url": u,
+                    "title": snapshot.get("title", "Untitled"),
+                })
         return tabs
 
     def save_session(self, dirty=True):
@@ -7262,6 +7877,9 @@ class MainWindow(QMainWindow):
             'search_engine': self.search_engine,
             'restore_session': self.restore_session_on_start,
             'show_status_bar': self.show_status_bar_setting,
+            'tab_sleep_enabled': self.tab_sleep_enabled,
+            'tab_sleep_minutes': self.tab_sleep_minutes,
+            'tab_sleep_exclude_pinned': self.tab_sleep_exclude_pinned,
             'startup_splash_style': self.startup_splash_style,
             'startup_splash_custom': self.startup_splash_custom,
             'do_not_track': self.do_not_track,
@@ -7292,6 +7910,9 @@ class MainWindow(QMainWindow):
             self.search_engine = new_settings['search_engine']
             self.restore_session_on_start = new_settings['restore_session']
             self.show_status_bar_setting = new_settings['show_status_bar']
+            self.tab_sleep_enabled = bool(new_settings.get('tab_sleep_enabled', self.tab_sleep_enabled))
+            self.tab_sleep_minutes = max(2, min(240, int(new_settings.get('tab_sleep_minutes', self.tab_sleep_minutes))))
+            self.tab_sleep_exclude_pinned = bool(new_settings.get('tab_sleep_exclude_pinned', self.tab_sleep_exclude_pinned))
             self.startup_splash_style = normalize_startup_splash_style(
                 new_settings.get('startup_splash_style', self.startup_splash_style)
             )
@@ -7580,6 +8201,7 @@ class MainWindow(QMainWindow):
         browser = self.tabs.widget(index)
         if not browser:
             return
+        snapshot = self._tab_state_snapshot(browser, index)
 
         context_menu = QMenu(self)
 
@@ -7611,12 +8233,20 @@ class MainWindow(QMainWindow):
         snapshot_action = context_menu.addAction(qta.icon('fa5s.camera-retro'), "スナップショット保存")
         snapshot_action.triggered.connect(lambda: run_on_tab(self.capture_page_snapshot))
 
+        sleep_text = "タブを復帰" if snapshot.get("sleeping", False) else "タブを休止"
+        sleep_icon = qta.icon('fa5s.play-circle') if snapshot.get("sleeping", False) else qta.icon('fa5s.moon')
+        sleep_action = context_menu.addAction(sleep_icon, sleep_text)
+        if snapshot.get("sleeping", False):
+            sleep_action.triggered.connect(lambda: self.wake_tab_at_index(index))
+        else:
+            sleep_action.triggered.connect(lambda: self.sleep_tab_at_index(index))
+
         copy_url_action = context_menu.addAction(qta.icon('fa5s.copy'), "タブURLをコピー")
-        copy_url_action.triggered.connect(lambda: QApplication.clipboard().setText(browser.url().toString()))
+        copy_url_action.triggered.connect(lambda: QApplication.clipboard().setText(snapshot.get("url", "")))
 
         copy_title_url_action = context_menu.addAction(qta.icon('fa5s.share-alt'), "タブのタイトル + URLをコピー")
         copy_title_url_action.triggered.connect(
-            lambda: QApplication.clipboard().setText(f"{browser.page().title()}\n{browser.url().toString()}")
+            lambda: QApplication.clipboard().setText(f"{snapshot.get('title', '')}\n{snapshot.get('url', '')}")
         )
 
         save_html_action = context_menu.addAction(qta.icon('fa5s.file-alt'), "タブをHTML保存")
@@ -7627,7 +8257,27 @@ class MainWindow(QMainWindow):
 
         # Duplicate
         dup_action = context_menu.addAction(qta.icon('fa5s.clone'), "タブを複製")
-        dup_action.triggered.connect(lambda: self.add_new_tab(browser.url()))
+        dup_action.triggered.connect(lambda: self.add_new_tab(QUrl.fromUserInput(snapshot.get("url", ""))))
+
+        context_menu.addSeparator()
+        current_group = self._tab_group_for_index(index)
+        if current_group:
+            clear_group_action = context_menu.addAction(qta.icon('fa5s.times-circle'), f"グループ解除 ({current_group})")
+            clear_group_action.triggered.connect(lambda: self._clear_tab_group_for_index(index))
+        add_group_action = context_menu.addAction(qta.icon('fa5s.object-group'), "グループに追加...")
+        def _assign_group_from_menu():
+            default_name = current_group or ""
+            name, ok = QInputDialog.getText(self, "タブグループ", "グループ名:", text=default_name)
+            if not ok:
+                return
+            name = self._normalize_tab_group_name(name)
+            if not name:
+                return
+            existing_color = self.tab_groups.get(name, {}).get("color", "#6ea8ff")
+            color = QColorDialog.getColor(QColor(existing_color), self, "グループ色")
+            hex_color = color.name() if color.isValid() else existing_color
+            self._set_tab_group_for_index(index, name, hex_color)
+        add_group_action.triggered.connect(_assign_group_from_menu)
 
         context_menu.addSeparator()
 
@@ -7637,11 +8287,25 @@ class MainWindow(QMainWindow):
         site_clear_action = context_menu.addAction(qta.icon('fa5s.eraser'), "このサイト設定を削除")
         site_clear_action.triggered.connect(lambda: run_on_tab(self.clear_current_site_preferences))
 
+        site_rule_center_action = context_menu.addAction(qta.icon('fa5s.user-cog'), "サイトルールセンター")
+        site_rule_center_action.triggered.connect(lambda: run_on_tab(self.open_site_rule_center_dialog))
+
         host = self._site_key_from_qurl(browser.url())
         notif_enabled = bool(self.site_preferences.get(host, {}).get("notifications_enabled", True))
         notif_text = "このサイトの通知をブロック" if notif_enabled else "このサイトの通知を許可"
         notif_action = context_menu.addAction(qta.icon('fa5s.bell'), notif_text)
         notif_action.triggered.connect(lambda: run_on_tab(lambda: self.set_current_site_notifications(not notif_enabled)))
+
+        norm_host = self._normalize_host_key(host)
+        auto_mute_enabled = bool(self.site_automation_rules.get(norm_host, {}).get("mute", False)) if norm_host else False
+        auto_mute_text = "このサイト自動ミュートを解除" if auto_mute_enabled else "このサイト自動ミュートを有効化"
+        auto_mute_action = context_menu.addAction(qta.icon('fa5s.volume-mute'), auto_mute_text)
+        auto_mute_action.triggered.connect(
+            lambda: run_on_tab(lambda: self.set_automation_rule(norm_host, "mute", not auto_mute_enabled))
+        )
+
+        auto_rules_manage = context_menu.addAction(qta.icon('fa5s.cogs'), "自動化ルールを管理")
+        auto_rules_manage.triggered.connect(self.open_automation_rules_dialog)
 
         home_customize_action = context_menu.addAction(qta.icon('fa5s.sliders-h'), "ホームをカスタマイズ")
         home_customize_action.triggered.connect(self.customize_verx_home)
@@ -7673,28 +8337,29 @@ class MainWindow(QMainWindow):
     # ============================================================
     def build_command_palette_items(self):
         items = [
-            {"label": "開く: VerXホーム", "search": "home dashboard verx", "kind": "action", "action": "open_home"},
-            {"label": "開く: ヘルプ", "search": "help manual guide docs", "kind": "action", "action": "open_help"},
-            {"label": "開く: 設定", "search": "settings", "kind": "action", "action": "open_settings"},
-            {"label": "開く: ブックマーク管理", "search": "bookmark manager organize delete", "kind": "action", "action": "open_bookmarks_manage"},
-            {"label": "開く: 履歴", "search": "history", "kind": "action", "action": "open_history"},
-            {"label": "開く: ワークスペース管理", "search": "workspace", "kind": "action", "action": "open_workspaces"},
-            {"label": "開く: リーディングリスト", "search": "reading list", "kind": "action", "action": "open_reading_list"},
-            {"label": "開く: PCベンチマーク", "search": "benchmark pc speed", "kind": "action", "action": "open_benchmark"},
-            {"label": "開く: 株価表示ツール", "search": "stock quote market finance", "kind": "action", "action": "open_stock_tool"},
-            {"label": "開く: バルクURLオープナー", "search": "bulk url open batch", "kind": "action", "action": "bulk_url_open"},
-            {"label": "開く: タブ健全性レポート", "search": "tab health security duplicate", "kind": "action", "action": "tab_health_report"},
-            {"label": "実行: 読了時間インサイト", "search": "reading time estimate", "kind": "action", "action": "read_time_insight"},
-            {"label": "実行: 現在タブを複製", "search": "duplicate clone tab", "kind": "action", "action": "duplicate_tab"},
-            {"label": "実行: ランダムなブックマークを開く", "search": "bookmark random", "kind": "action", "action": "open_random_bookmark"},
-            {"label": "実行: 右側のタブを閉じる", "search": "close right tabs", "kind": "action", "action": "close_tabs_right"},
-            {"label": "実行: 現在ページをリーディングリストへ追加", "search": "read later save", "kind": "action", "action": "add_reading"},
-            {"label": "開く: ホームカスタマイズ", "search": "home customize", "kind": "action", "action": "customize_home"},
-            {"label": "開く: コマンドヘルプ", "search": "url command help", "kind": "action", "action": "url_help"},
-            {"label": "実行: 重複タブを整理", "search": "cleanup duplicate tabs", "kind": "action", "action": "cleanup_tabs"},
-            {"label": "実行: タブルーレット", "search": "tab roulette random jump", "kind": "action", "action": "tab_roulette"},
-            {"label": "実行: フォーカスモード開始", "search": "focus mode distraction", "kind": "action", "action": "focus_mode"},
-            {"label": "実行: セッション分析レポート", "search": "session insight report analytics", "kind": "action", "action": "session_report"},
+            {"label": "開く: VerXホーム", "search": "home dashboard verx", "kind": "action", "action": "open_home", "description": "内部ホームページを開きます。"},
+            {"label": "開く: ヘルプ", "search": "help manual guide docs", "kind": "action", "action": "open_help", "description": "ショートカットと URL コマンド一覧を表示します。"},
+            {"label": "開く: 設定", "search": "settings", "kind": "action", "action": "open_settings", "description": "設定ダイアログを開きます。"},
+            {"label": "開く: ブックマーク管理", "search": "bookmark manager organize delete", "kind": "action", "action": "open_bookmarks_manage", "description": "保存済みブックマークを整理します。"},
+            {"label": "開く: 履歴", "search": "history", "kind": "action", "action": "open_history", "description": "閲覧履歴ダイアログを開きます。"},
+            {"label": "開く: ワークスペース管理", "search": "workspace", "kind": "action", "action": "open_workspaces", "description": "ワークスペース一覧を開きます。"},
+            {"label": "開く: サイトルールセンター", "search": "site rules permissions automation", "kind": "action", "action": "open_site_rule_center", "description": "サイト別設定・権限・自動化ルールを統合管理します。"},
+            {"label": "開く: リーディングリスト", "search": "reading list", "kind": "action", "action": "open_reading_list", "description": "あとで読む一覧を開きます。"},
+            {"label": "開く: PCベンチマーク", "search": "benchmark pc speed", "kind": "action", "action": "open_benchmark", "description": "内蔵ベンチマークを起動します。"},
+            {"label": "開く: 株価表示ツール", "search": "stock quote market finance", "kind": "action", "action": "open_stock_tool", "description": "株価ツールを開きます。"},
+            {"label": "開く: バルクURLオープナー", "search": "bulk url open batch", "kind": "action", "action": "bulk_url_open", "description": "複数 URL をまとめて開きます。"},
+            {"label": "開く: タブ健全性レポート", "search": "tab health security duplicate", "kind": "action", "action": "tab_health_report", "description": "タブの状態を診断します。"},
+            {"label": "実行: 読了時間インサイト", "search": "reading time estimate", "kind": "action", "action": "read_time_insight", "description": "現在ページの読了時間を推定します。"},
+            {"label": "実行: 現在タブを複製", "search": "duplicate clone tab", "kind": "action", "action": "duplicate_tab", "description": "現在タブを複製します。"},
+            {"label": "実行: ランダムなブックマークを開く", "search": "bookmark random", "kind": "action", "action": "open_random_bookmark", "description": "保存済みブックマークからランダムに開きます。"},
+            {"label": "実行: 右側のタブを閉じる", "search": "close right tabs", "kind": "action", "action": "close_tabs_right", "description": "現在タブより右のタブを閉じます。"},
+            {"label": "実行: 現在ページをリーディングリストへ追加", "search": "read later save", "kind": "action", "action": "add_reading", "description": "現在ページをあとで読むに追加します。"},
+            {"label": "開く: ホームカスタマイズ", "search": "home customize", "kind": "action", "action": "customize_home", "description": "ホームカード表示やピン留めを編集します。"},
+            {"label": "開く: コマンドヘルプ", "search": "url command help", "kind": "action", "action": "url_help", "description": "URL コマンド一覧を表示します。"},
+            {"label": "実行: 重複タブを整理", "search": "cleanup duplicate tabs", "kind": "action", "action": "cleanup_tabs", "description": "重複 URL のタブを整理します。"},
+            {"label": "実行: タブルーレット", "search": "tab roulette random jump", "kind": "action", "action": "tab_roulette", "description": "ランダムなタブへ移動します。"},
+            {"label": "実行: フォーカスモード開始", "search": "focus mode distraction", "kind": "action", "action": "focus_mode", "description": "余計な UI を減らした閲覧モードへ入ります。"},
+            {"label": "実行: セッション分析レポート", "search": "session insight report analytics", "kind": "action", "action": "session_report", "description": "現在のセッション統計を表示します。"},
         ]
         for b in self.bookmarks[-80:]:
             title = str(b.get("title", "Untitled"))
@@ -7705,6 +8370,7 @@ class MainWindow(QMainWindow):
                     "search": f"{title} {url} bookmark",
                     "kind": "url",
                     "url": url,
+                    "description": url,
                 })
         for h in reversed(self.history[-120:]):
             title = str(h.get("title", "Untitled"))
@@ -7715,13 +8381,18 @@ class MainWindow(QMainWindow):
                     "search": f"{title} {url} history",
                     "kind": "url",
                     "url": url,
+                    "description": url,
                 })
-        for name, urls in sorted(self.workspaces.items(), key=lambda x: x[0].lower())[:50]:
+        for name in sorted(self.workspaces.keys(), key=lambda x: x.lower())[:50]:
+            tabs = self._workspace_tabs(name)
+            meta = self._workspace_meta(name)
+            summary = str(meta.get("summary", "")).strip()
             items.append({
-                "label": f"ワークスペース: {name} ({len(urls)} タブ)",
-                "search": f"{name} workspace",
+                "label": f"ワークスペース: {name} ({len(tabs)} タブ){' | ' + summary if summary else ''}",
+                "search": f"{name} workspace {summary}",
                 "kind": "workspace",
                 "workspace": name,
+                "description": self._workspace_tooltip(name),
             })
         for r in self.reading_list[-80:]:
             title = str(r.get("title", "Untitled"))
@@ -7732,6 +8403,51 @@ class MainWindow(QMainWindow):
                     "search": f"{title} {url} reading read later",
                     "kind": "reading",
                     "url": url,
+                    "description": url,
+                })
+        return items
+
+    def build_palette_runtime_items(self, raw_query):
+        text = str(raw_query or "").strip()
+        items = []
+        command_templates = [
+            (":workspace-smart", "現在のタブ構成からスマート命名でワークスペース保存"),
+            (":snapshot-refresh", "現在ページを再取得して前回スナップショットと比較"),
+            (":tabsleep-now", "現在タブを即時休止"),
+            (":tabwake", "現在タブを復帰"),
+            (":group list", "定義済みタブグループ一覧"),
+            (":rule list", "自動化ルール一覧"),
+            (":downloads-summary", "ダウンロード状況サマリ"),
+        ]
+        lower = text.lower()
+        for command, description in command_templates:
+            search = f"{command} {description}".lower()
+            if not text or lower in search:
+                items.append({
+                    "label": f"コマンド: {command}",
+                    "search": search,
+                    "kind": "command",
+                    "command": command,
+                    "description": description,
+                })
+        if text.startswith(":") or text.startswith("!"):
+            items.insert(0, {
+                "label": f"実行: {text}",
+                "search": text.lower(),
+                "kind": "command",
+                "command": text,
+                "description": "URL コマンドとしてそのまま実行します。",
+            })
+        elif text:
+            qurl = self._resolve_navigation_input(text)
+            if qurl and qurl.isValid() and qurl.toString().strip():
+                target = qurl.toString()
+                items.insert(0, {
+                    "label": f"開く: {target}",
+                    "search": f"{text.lower()} {target.lower()}",
+                    "kind": "navigate",
+                    "url": target,
+                    "description": "現在の入力を URL または検索クエリとして開きます。",
                 })
         return items
 
@@ -7739,6 +8455,16 @@ class MainWindow(QMainWindow):
         kind = payload.get("kind")
         if kind == "url":
             self.add_new_tab(QUrl(str(payload.get("url", ""))))
+            return
+        if kind == "navigate":
+            qurl = self._resolve_navigation_input(str(payload.get("url", "")))
+            if qurl and qurl.isValid():
+                self.add_new_tab(qurl)
+            return
+        if kind == "command":
+            command = str(payload.get("command", "")).strip()
+            if command:
+                self.execute_url_command(command if command.startswith((":","!")) else ":" + command)
             return
         if kind == "workspace":
             name = str(payload.get("workspace", "")).strip()
@@ -7761,6 +8487,8 @@ class MainWindow(QMainWindow):
             self.show_bookmark_manager_dialog()
         elif action == "open_workspaces":
             self.show_workspace_manager_dialog()
+        elif action == "open_site_rule_center":
+            self.open_site_rule_center_dialog()
         elif action == "open_reading_list":
             self.show_reading_list_dialog()
         elif action == "add_reading":
@@ -8584,16 +9312,375 @@ class MainWindow(QMainWindow):
             browser = self.tabs.widget(i)
             if not browser or browser.is_private:
                 continue
-            url = browser.url().toString()
+            url = self._tab_state_snapshot(browser, i).get("url", "")
             if url and url != "about:blank":
                 urls.append(url)
         return urls
+
+    def _normalize_tab_group_name(self, value):
+        name = str(value or "").replace("\r", " ").replace("\n", " ").strip()
+        if not name:
+            return ""
+        return name[:24]
+
+    def _normalize_tab_group_color(self, value):
+        color = _normalize_hex_color(value)
+        if not color:
+            return "#6ea8ff"
+        return color
+
+    def _workspace_entry_url_list(self, entries):
+        urls = []
+        if not isinstance(entries, list):
+            return urls
+        for entry in entries:
+            if isinstance(entry, str):
+                u = entry.strip()
+            elif isinstance(entry, dict):
+                u = str(entry.get("url", "")).strip()
+            else:
+                continue
+            if u:
+                urls.append(u)
+        return urls
+
+    def _workspace_entry_items(self, entries):
+        items = []
+        if not isinstance(entries, list):
+            return items
+        for entry in entries:
+            if isinstance(entry, str):
+                u = entry.strip()
+                if u:
+                    items.append({"url": u})
+                continue
+            if not isinstance(entry, dict):
+                continue
+            u = str(entry.get("url", "")).strip()
+            if not u:
+                continue
+            item = {"url": u}
+            title = str(entry.get("title", "")).replace("\r", " ").replace("\n", " ").strip()
+            if title:
+                item["title"] = title[:120]
+            if bool(entry.get("pinned", False)):
+                item["pinned"] = True
+            group = self._normalize_tab_group_name(entry.get("group", ""))
+            if group:
+                item["group"] = group
+                color = self._normalize_tab_group_color(entry.get("group_color", ""))
+                if color:
+                    item["group_color"] = color
+            items.append(item)
+        return items
+
+    def _workspace_tabs(self, name_or_record):
+        if isinstance(name_or_record, str):
+            record = self.workspaces.get(name_or_record, [])
+        else:
+            record = name_or_record
+        if isinstance(record, dict):
+            return self._workspace_entry_items(record.get("tabs", []))
+        return self._workspace_entry_items(record)
+
+    def _workspace_meta(self, name_or_record):
+        if isinstance(name_or_record, str):
+            record = self.workspaces.get(name_or_record, {})
+        else:
+            record = name_or_record
+        if isinstance(record, dict):
+            meta = record.get("meta", {})
+            return dict(meta) if isinstance(meta, dict) else {}
+        return {}
+
+    def _workspace_signature(self, entries):
+        keys = []
+        for entry in self._workspace_entry_items(entries):
+            url = self._history_url_key(entry.get("url", ""))
+            if url:
+                keys.append(url)
+        return hashlib.sha256("|".join(sorted(keys)).encode("utf-8")).hexdigest()[:16] if keys else ""
+
+    def _workspace_host_terms(self, entries):
+        hosts = []
+        for entry in self._workspace_entry_items(entries):
+            host = self._normalize_host_key(entry.get("url", ""))
+            if not host:
+                continue
+            root = host.split(".")
+            if len(root) >= 2:
+                host = root[-2]
+            hosts.append(host)
+        return hosts
+
+    def _workspace_keyword_terms(self, entries):
+        stop = {
+            "www", "com", "net", "org", "jp", "co", "docs", "home", "index", "github", "google",
+            "search", "watch", "the", "and", "for", "with", "from", "your", "this",
+        }
+        terms = []
+        for entry in self._workspace_entry_items(entries):
+            title = str(entry.get("title", "")).lower()
+            for raw in re.findall(r"[a-z0-9]{3,}", title):
+                if raw in stop:
+                    continue
+                terms.append(raw)
+        return terms
+
+    def _workspace_top_labels(self, values, limit=3):
+        if not values:
+            return []
+        counter = Counter(v for v in values if v)
+        ordered = sorted(counter.items(), key=lambda item: (-item[1], item[0]))
+        return [name for name, _count in ordered[:limit]]
+
+    def _suggest_workspace_name(self, entries):
+        items = self._workspace_entry_items(entries)
+        if not items:
+            return "workspace"
+        hosts = self._workspace_top_labels(self._workspace_host_terms(items), limit=2)
+        keywords = self._workspace_top_labels(self._workspace_keyword_terms(items), limit=2)
+        parts = hosts + [term for term in keywords if term not in hosts]
+        if not parts:
+            parts = ["workspace"]
+        base = "-".join(parts[:3])
+        if len(items) > 4:
+            base += f"-{len(items)}tabs"
+        return sanitize_profile_name(base).replace("-", "_")
+
+    def _build_workspace_summary(self, entries):
+        items = self._workspace_entry_items(entries)
+        hosts = self._workspace_top_labels(self._workspace_host_terms(items), limit=3)
+        groups = sorted({self._normalize_tab_group_name(item.get("group", "")) for item in items if item.get("group")})
+        parts = []
+        if hosts:
+            parts.append(" / ".join(hosts))
+        if groups:
+            parts.append("groups:" + ",".join(groups[:3]))
+        if not parts:
+            parts.append("tabs:" + str(len(items)))
+        return " | ".join(parts)[:140]
+
+    def _normalize_workspace_record(self, name, payload):
+        tabs = []
+        meta = {}
+        if isinstance(payload, dict):
+            tabs = self._workspace_entry_items(payload.get("tabs", []))
+            raw_meta = payload.get("meta", {})
+            if isinstance(raw_meta, dict):
+                meta = dict(raw_meta)
+        else:
+            tabs = self._workspace_entry_items(payload)
+        if not tabs:
+            return {"tabs": [], "meta": {}}
+        summary = self._build_workspace_summary(tabs)
+        meta["tab_count"] = len(tabs)
+        meta["summary"] = str(meta.get("summary", "")).strip() or summary
+        meta["signature"] = self._workspace_signature(tabs)
+        meta["suggested_name"] = self._suggest_workspace_name(tabs)
+        meta["updated_at"] = str(meta.get("updated_at", "")).strip() or datetime.now().isoformat()
+        return {"tabs": tabs, "meta": meta}
+
+    def _workspace_tooltip(self, name):
+        tabs = self._workspace_tabs(name)
+        meta = self._workspace_meta(name)
+        urls = self._workspace_entry_url_list(tabs)
+        lines = [f"名前: {name}", f"タブ数: {len(tabs)}"]
+        summary = str(meta.get("summary", "")).strip()
+        if summary:
+            lines.append(f"概要: {summary}")
+        updated_at = str(meta.get("updated_at", "")).strip()
+        if updated_at:
+            lines.append(f"更新: {updated_at}")
+        if urls:
+            lines.append("")
+            lines.extend(urls[:8])
+        return "\n".join(lines)
+
+    def _tab_group_for_index(self, index):
+        return self._normalize_tab_group_name(self.tab_group_assignments.get(int(index), ""))
+
+    def _refresh_tab_caption(self, index, base_title=None):
+        if index < 0 or index >= self.tabs.count():
+            return
+        browser = self.tabs.widget(index)
+        if not browser:
+            return
+        if base_title is None:
+            base_title = browser.property("verx_base_title")
+        text = str(base_title or "").strip()
+        if not text:
+            text = "Untitled"
+        browser.setProperty("verx_base_title", text)
+        pieces = []
+        if self._is_tab_sleeping(browser):
+            pieces.append("💤")
+        if index in self.pinned_tabs:
+            pieces.append("📌")
+        group = self._tab_group_for_index(index)
+        if group and not getattr(browser, "is_private", False):
+            pieces.append(f"[{group}]")
+        rendered = text
+        if pieces:
+            rendered = f"{' '.join(pieces)} {text}"
+        self.tabs.setTabText(index, rendered)
+        if getattr(browser, "is_private", False):
+            self.tabs.tabBar().setTabTextColor(index, QColor("#ff9f0a"))
+            return
+        if group:
+            color = self._normalize_tab_group_color(self.tab_groups.get(group, {}).get("color", "#6ea8ff"))
+            self.tabs.tabBar().setTabTextColor(index, QColor(color))
+        else:
+            default_color = QApplication.palette().color(QPalette.ColorRole.WindowText)
+            self.tabs.tabBar().setTabTextColor(index, default_color)
+
+    def _set_tab_group_for_index(self, index, group_name, color=None):
+        if index < 0 or index >= self.tabs.count():
+            return False
+        browser = self.tabs.widget(index)
+        if not browser or getattr(browser, "is_private", False):
+            return False
+        group = self._normalize_tab_group_name(group_name)
+        if not group:
+            return False
+        resolved_color = self._normalize_tab_group_color(color or self.tab_groups.get(group, {}).get("color", "#6ea8ff"))
+        self.tab_groups[group] = {"color": resolved_color}
+        self.tab_group_assignments[int(index)] = group
+        for idx, assigned in self.tab_group_assignments.items():
+            if assigned == group:
+                self._refresh_tab_caption(int(idx))
+        return True
+
+    def _clear_tab_group_for_index(self, index):
+        idx = int(index)
+        if idx in self.tab_group_assignments:
+            self.tab_group_assignments.pop(idx, None)
+            self._refresh_tab_caption(idx)
+            return True
+        return False
+
+    def _cleanup_unused_tab_groups(self):
+        used = {g for g in self.tab_group_assignments.values() if g}
+        for name in list(self.tab_groups.keys()):
+            if name not in used:
+                self.tab_groups.pop(name, None)
+
+    def _collect_workspace_tab_entries(self):
+        entries = []
+        for i in range(self.tabs.count()):
+            browser = self.tabs.widget(i)
+            if not browser or browser.is_private:
+                continue
+            snapshot = self._tab_state_snapshot(browser, i)
+            url = snapshot.get("url", "")
+            if not url or url == "about:blank":
+                continue
+            title = snapshot.get("title", "Untitled")
+            item = {"url": url, "title": title[:120]}
+            if i in self.pinned_tabs:
+                item["pinned"] = True
+            group = self._tab_group_for_index(i)
+            if group:
+                item["group"] = group
+                item["group_color"] = self._normalize_tab_group_color(self.tab_groups.get(group, {}).get("color", "#6ea8ff"))
+            entries.append(item)
+        return entries
 
     def _site_key_from_qurl(self, qurl):
         if not qurl or not isinstance(qurl, QUrl):
             return ""
         host = (qurl.host() or "").strip().lower()
         return host
+
+    def _normalize_host_key(self, raw_host):
+        host = str(raw_host or "").strip().lower()
+        if host.startswith("http://") or host.startswith("https://"):
+            host = QUrl.fromUserInput(host).host().strip().lower()
+        if host.startswith("www."):
+            host = host[4:]
+        return host
+
+    def _find_automation_rule(self, qurl):
+        host = self._normalize_host_key(self._site_key_from_qurl(qurl))
+        if not host:
+            return "", None
+        if host in self.site_automation_rules:
+            return host, self.site_automation_rules.get(host)
+        parts = host.split(".")
+        for i in range(1, len(parts) - 1):
+            candidate = ".".join(parts[i:])
+            if candidate in self.site_automation_rules:
+                return candidate, self.site_automation_rules.get(candidate)
+        return host, None
+
+    def _set_reader_mode_for_browser(self, browser, enabled):
+        if not browser:
+            return
+        if bool(enabled):
+            js = """
+                (function() {
+                    const id = '__verx_reader_mode_style__';
+                    if (!document.getElementById(id)) {
+                        const style = document.createElement('style');
+                        style.id = id;
+                        style.textContent = `
+                            img, video, iframe, aside, nav, footer, header { opacity: 0.15 !important; }
+                            body { max-width: 920px !important; margin: 0 auto !important; line-height: 1.8 !important; font-size: 18px !important; padding: 20px !important; }
+                            p, li, h1, h2, h3, h4 { letter-spacing: 0.01em !important; }
+                        `;
+                        document.head.appendChild(style);
+                    }
+                    return 'on';
+                })();
+            """
+            browser.page().runJavaScript(js)
+            self.reader_mode_tabs.add(browser)
+            return
+        js = """
+            (function() {
+                const id = '__verx_reader_mode_style__';
+                const el = document.getElementById(id);
+                if (el) el.remove();
+                return 'off';
+            })();
+        """
+        browser.page().runJavaScript(js)
+        self.reader_mode_tabs.discard(browser)
+
+    def apply_automation_rules(self, browser, qurl, only_if_current=False):
+        if not browser or not qurl:
+            return
+        if only_if_current and browser != self.tabs.currentWidget():
+            return
+        if browser.is_private:
+            return
+        if qurl.scheme() in ("about", "verx"):
+            return
+        host, rule = self._find_automation_rule(qurl)
+        if not host or not isinstance(rule, dict):
+            return
+
+        if bool(rule.get("mute", False)):
+            try:
+                browser.page().setAudioMuted(True)
+            except Exception:
+                pass
+
+        if bool(rule.get("reader", False)):
+            self._set_reader_mode_for_browser(browser, True)
+        else:
+            self.reader_mode_tabs.discard(browser)
+
+        if bool(rule.get("split", False)) and browser == self.tabs.currentWidget():
+            try:
+                if not self.split_view_enabled:
+                    self.set_split_view_enabled(True)
+                secondary = self._ensure_split_secondary_browser()
+                current_url = qurl.toString().strip()
+                if current_url and current_url != secondary.url().toString().strip():
+                    secondary.setUrl(qurl)
+            except Exception:
+                pass
 
     def apply_site_preferences(self, browser, qurl):
         if not browser or not qurl:
@@ -8724,57 +9811,270 @@ class MainWindow(QMainWindow):
         state = "allow" if enabled else "block"
         self.status_bar.showMessage(f"通知設定を保存しました: {host} ({state})", 2500)
 
-    def open_site_permissions_dialog(self):
+    def _collect_site_rule_hosts(self):
+        hosts = set()
+        for key in self.site_preferences.keys():
+            host = self._normalize_host_key(key)
+            if host:
+                hosts.add(host)
+        for key in self.site_automation_rules.keys():
+            host = self._normalize_host_key(key)
+            if host:
+                hosts.add(host)
         browser = self.tabs.currentWidget()
-        if not browser:
-            return
-        host = self._site_key_from_qurl(browser.url())
+        if browser:
+            current_host = self._normalize_host_key(self._site_key_from_qurl(browser.url()))
+            if current_host:
+                hosts.add(current_host)
+        return sorted(hosts)
+
+    def _site_rule_state(self, host_text):
+        host = self._normalize_host_key(host_text)
+        pref = dict(self.site_preferences.get(host, {})) if host else {}
+        rule = dict(self.site_automation_rules.get(host, {})) if host else {}
+        return host, {
+            "javascript_enabled": bool(pref.get("javascript_enabled", self.javascript_enabled)),
+            "zoom_factor": float(pref.get("zoom_factor", 1.0) or 1.0),
+            "mute_audio": bool(pref.get("mute_audio", False)),
+            "notifications_enabled": bool(pref.get("notifications_enabled", True)),
+            "permissions": {
+                key: bool(pref.get(key, False))
+                for key in SITE_PERMISSION_FEATURES.keys()
+            },
+            "automation": {
+                "mute": bool(rule.get("mute", False)),
+                "reader": bool(rule.get("reader", False)),
+                "split": bool(rule.get("split", False)),
+            },
+        }
+
+    def _save_site_rule_state(self, host_text, state):
+        host = self._normalize_host_key(host_text)
         if not host:
-            self.status_bar.showMessage("権限設定対象のサイトがありません", 2500)
-            return
-        pref = dict(self.site_preferences.get(host, {}))
+            return False
+        state = state if isinstance(state, dict) else {}
+        pref = {
+            "javascript_enabled": bool(state.get("javascript_enabled", self.javascript_enabled)),
+            "zoom_factor": round(max(0.25, min(5.0, float(state.get("zoom_factor", 1.0) or 1.0))), 2),
+            "mute_audio": bool(state.get("mute_audio", False)),
+            "notifications_enabled": bool(state.get("notifications_enabled", True)),
+        }
+        permissions = state.get("permissions", {})
+        if isinstance(permissions, dict):
+            for key in SITE_PERMISSION_FEATURES.keys():
+                if key in permissions:
+                    pref[key] = bool(permissions.get(key))
+        self.site_preferences[host] = pref
+        automation = state.get("automation", {})
+        if isinstance(automation, dict):
+            self.site_automation_rules[host] = {
+                "mute": bool(automation.get("mute", False)),
+                "reader": bool(automation.get("reader", False)),
+                "split": bool(automation.get("split", False)),
+            }
+        self.save_settings()
+        browser = self.tabs.currentWidget()
+        if browser and self._normalize_host_key(self._site_key_from_qurl(browser.url())) == host:
+            self.apply_site_preferences(browser, browser.url())
+            self.apply_automation_rules(browser, browser.url(), only_if_current=False)
+        return True
+
+    def _delete_site_rule_state(self, host_text):
+        host = self._normalize_host_key(host_text)
+        if not host:
+            return False
+        removed = False
+        if host in self.site_preferences:
+            self.site_preferences.pop(host, None)
+            removed = True
+        if host in self.site_automation_rules:
+            self.site_automation_rules.pop(host, None)
+            removed = True
+        if removed:
+            self.save_settings()
+            browser = self.tabs.currentWidget()
+            if browser and self._normalize_host_key(self._site_key_from_qurl(browser.url())) == host:
+                self.apply_site_preferences(browser, browser.url())
+                self.apply_automation_rules(browser, browser.url(), only_if_current=False)
+        return removed
+
+    def open_site_rule_center_dialog(self):
+        browser = self.tabs.currentWidget()
+        current_host = self._normalize_host_key(self._site_key_from_qurl(browser.url())) if browser else ""
         dialog = QDialog(self)
-        dialog.setWindowTitle(f"サイト権限: {host}")
-        dialog.resize(420, 260)
+        dialog.setWindowTitle("サイトルールセンター")
+        dialog.resize(760, 620)
         layout = QVBoxLayout(dialog)
-        checks = {}
+
+        info = QLabel("サイト別設定・権限・自動化ルールを1か所で管理します。")
+        info.setStyleSheet("color:#a0a0a0;")
+        layout.addWidget(info)
+
+        host_row = QHBoxLayout()
+        host_edit = QLineEdit(current_host)
+        host_edit.setPlaceholderText("example.com")
+        host_row.addWidget(QLabel("対象ホスト:"))
+        host_row.addWidget(host_edit, 1)
+        load_current_btn = QPushButton("現在サイト")
+        load_current_btn.setObjectName("secondary_btn")
+        host_row.addWidget(load_current_btn)
+        layout.addLayout(host_row)
+
+        form = QFormLayout()
+        js_cb = QCheckBox("JavaScriptを許可")
+        mute_cb = QCheckBox("このサイトをミュート")
+        notifications_cb = QCheckBox("通知を許可")
+        zoom_spin = QSpinBox()
+        zoom_spin.setRange(25, 500)
+        zoom_spin.setSuffix("%")
+        form.addRow("", js_cb)
+        form.addRow("", mute_cb)
+        form.addRow("", notifications_cb)
+        form.addRow("ズーム:", zoom_spin)
+        layout.addLayout(form)
+
+        perm_group = QGroupBox("サイト権限")
+        perm_layout = QVBoxLayout(perm_group)
+        permission_checks = {}
         for permission_key, (_feature, label) in SITE_PERMISSION_FEATURES.items():
             cb = QCheckBox(f"{label} を許可")
-            cb.setChecked(bool(pref.get(permission_key, False)))
-            checks[permission_key] = cb
-            layout.addWidget(cb)
+            permission_checks[permission_key] = cb
+            perm_layout.addWidget(cb)
+        layout.addWidget(perm_group)
+
+        auto_group = QGroupBox("自動化ルール")
+        auto_layout = QVBoxLayout(auto_group)
+        auto_mute_cb = QCheckBox("自動ミュート")
+        auto_reader_cb = QCheckBox("自動Reader Mode")
+        auto_split_cb = QCheckBox("自動Split View")
+        auto_layout.addWidget(auto_mute_cb)
+        auto_layout.addWidget(auto_reader_cb)
+        auto_layout.addWidget(auto_split_cb)
+        layout.addWidget(auto_group)
+
+        rules_view = QTextEdit()
+        rules_view.setReadOnly(True)
+        layout.addWidget(rules_view, 1)
+
         row = QHBoxLayout()
-        reset_btn = QPushButton("このサイトの権限を消去")
-        reset_btn.setObjectName("secondary_btn")
-        row.addWidget(reset_btn)
+        save_btn = QPushButton("保存")
+        delete_btn = QPushButton("削除")
+        delete_btn.setObjectName("danger_btn")
+        close_btn = QPushButton("閉じる")
+        close_btn.setObjectName("secondary_btn")
+        row.addWidget(save_btn)
+        row.addWidget(delete_btn)
         row.addStretch(1)
-        ok_btn = QPushButton("保存")
-        cancel_btn = QPushButton("キャンセル")
-        cancel_btn.setObjectName("secondary_btn")
-        row.addWidget(cancel_btn)
-        row.addWidget(ok_btn)
+        row.addWidget(close_btn)
         layout.addLayout(row)
 
-        def _reset():
-            for permission_key in SITE_PERMISSION_FEATURES.keys():
-                pref.pop(permission_key, None)
-            self.site_preferences[host] = pref
-            self.save_settings()
-            dialog.accept()
-            self.status_bar.showMessage(f"サイト権限を消去しました: {host}", 2500)
+        def _refresh_view():
+            lines = []
+            for host in self._collect_site_rule_hosts():
+                _host, state = self._site_rule_state(host)
+                tags = []
+                if state["mute_audio"]:
+                    tags.append("mute")
+                if not state["javascript_enabled"]:
+                    tags.append("no-js")
+                if not state["notifications_enabled"]:
+                    tags.append("notify-block")
+                for key, enabled in state["automation"].items():
+                    if enabled:
+                        tags.append(key)
+                allowed_perms = [SITE_PERMISSION_FEATURES[key][1] for key, enabled in state["permissions"].items() if enabled]
+                if allowed_perms:
+                    tags.append("perm:" + ",".join(allowed_perms))
+                lines.append(f"- {host}: {', '.join(tags) if tags else '(default)'}")
+            rules_view.setPlainText("\n".join(lines) if lines else "(ルールなし)")
+
+        def _load_host(target_host):
+            host, state = self._site_rule_state(target_host)
+            if target_host and not host:
+                return
+            host_edit.setText(host)
+            js_cb.setChecked(state["javascript_enabled"])
+            mute_cb.setChecked(state["mute_audio"])
+            notifications_cb.setChecked(state["notifications_enabled"])
+            zoom_spin.setValue(int(round(max(0.25, min(5.0, state["zoom_factor"])) * 100)))
+            for key, cb in permission_checks.items():
+                cb.setChecked(bool(state["permissions"].get(key, False)))
+            auto_mute_cb.setChecked(bool(state["automation"].get("mute", False)))
+            auto_reader_cb.setChecked(bool(state["automation"].get("reader", False)))
+            auto_split_cb.setChecked(bool(state["automation"].get("split", False)))
 
         def _save():
-            for permission_key, cb in checks.items():
-                pref[permission_key] = bool(cb.isChecked())
-            self.site_preferences[host] = pref
-            self.save_settings()
-            dialog.accept()
-            self.status_bar.showMessage(f"サイト権限を保存しました: {host}", 2500)
+            host = self._normalize_host_key(host_edit.text())
+            if not host:
+                self.status_bar.showMessage("ドメインを入力してください", 2500)
+                return
+            state = {
+                "javascript_enabled": js_cb.isChecked(),
+                "mute_audio": mute_cb.isChecked(),
+                "notifications_enabled": notifications_cb.isChecked(),
+                "zoom_factor": zoom_spin.value() / 100.0,
+                "permissions": {key: cb.isChecked() for key, cb in permission_checks.items()},
+                "automation": {
+                    "mute": auto_mute_cb.isChecked(),
+                    "reader": auto_reader_cb.isChecked(),
+                    "split": auto_split_cb.isChecked(),
+                },
+            }
+            if self._save_site_rule_state(host, state):
+                _refresh_view()
+                self.status_bar.showMessage(f"サイトルールを保存しました: {host}", 2800)
 
-        reset_btn.clicked.connect(_reset)
-        cancel_btn.clicked.connect(dialog.reject)
-        ok_btn.clicked.connect(_save)
+        def _delete():
+            host = self._normalize_host_key(host_edit.text())
+            if not host:
+                return
+            if self._delete_site_rule_state(host):
+                _load_host("")
+                _refresh_view()
+                self.status_bar.showMessage(f"サイトルールを削除しました: {host}", 2500)
+
+        load_current_btn.clicked.connect(lambda: _load_host(current_host))
+        host_edit.editingFinished.connect(lambda: _load_host(host_edit.text()))
+        save_btn.clicked.connect(_save)
+        delete_btn.clicked.connect(_delete)
+        close_btn.clicked.connect(dialog.accept)
+
+        _load_host(current_host)
+        _refresh_view()
         dialog.exec()
+
+    def open_site_permissions_dialog(self):
+        self.open_site_rule_center_dialog()
+
+    def set_automation_rule(self, host_text, rule_key, enabled):
+        host = self._normalize_host_key(host_text)
+        if not host:
+            self.status_bar.showMessage("ドメインが無効です", 2600)
+            return False
+        if rule_key not in ("mute", "reader", "split"):
+            self.status_bar.showMessage("ルールキーが無効です: mute|reader|split", 2600)
+            return False
+        rule = dict(self.site_automation_rules.get(host, {"mute": False, "reader": False, "split": False}))
+        rule[rule_key] = bool(enabled)
+        self.site_automation_rules[host] = rule
+        self.save_settings()
+        self.status_bar.showMessage(f"自動化ルール更新: {host} {rule_key}={'on' if enabled else 'off'}", 2600)
+        return True
+
+    def delete_automation_rule(self, host_text):
+        host = self._normalize_host_key(host_text)
+        if not host:
+            return False
+        if host in self.site_automation_rules:
+            self.site_automation_rules.pop(host, None)
+            self.save_settings()
+            self.status_bar.showMessage(f"自動化ルール削除: {host}", 2500)
+            return True
+        self.status_bar.showMessage(f"自動化ルールが見つかりません: {host}", 2500)
+        return False
+
+    def open_automation_rules_dialog(self):
+        self.open_site_rule_center_dialog()
 
     def customize_verx_home(self):
         if not self.require_tool_feature('home_customize_tools', "ホームカスタマイズ"):
@@ -8846,34 +10146,67 @@ class MainWindow(QMainWindow):
         self.save_settings()
         self.status_bar.showMessage("VerXホーム表示を更新しました", 2500)
 
-    def save_current_as_workspace(self):
+    def save_current_as_workspace(self, use_smart_name=False):
         if not self.require_tool_feature('workspace_tools', "ワークスペース機能"):
             return
-        urls = self.get_open_regular_tab_urls()
-        if not urls:
+        entries = self._collect_workspace_tab_entries()
+        if not entries:
             QMessageBox.information(self, "ワークスペース", "保存対象の通常タブがありません。")
             return
-        name, ok = QInputDialog.getText(self, "ワークスペース保存", "ワークスペース名:")
+        suggested_name = self._suggest_workspace_name(entries)
+        summary = self._build_workspace_summary(entries)
+        default_name = suggested_name if use_smart_name else ""
+        prompt = "ワークスペース名:"
+        if summary:
+            prompt += f"\n候補: {suggested_name} / {summary}"
+        name, ok = QInputDialog.getText(self, "ワークスペース保存", prompt, text=default_name)
         if not ok:
             return
         name = name.strip()
         if not name:
             return
-        self.workspaces[name] = urls
+        existing_name = ""
+        signature = self._workspace_signature(entries)
+        for ws_name in sorted(self.workspaces.keys()):
+            meta = self._workspace_meta(ws_name)
+            if signature and signature == str(meta.get("signature", "")).strip():
+                existing_name = ws_name
+                break
+        if existing_name and existing_name != name:
+            reply = QMessageBox.question(
+                self,
+                "似たワークスペース",
+                f"同じ構成のワークスペース '{existing_name}' があります。上書きしますか？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Yes,
+            )
+            if reply == QMessageBox.StandardButton.Cancel:
+                return
+            if reply == QMessageBox.StandardButton.Yes:
+                name = existing_name
+        self.workspaces[name] = self._normalize_workspace_record(name, {
+            "tabs": entries,
+            "meta": {
+                "summary": summary,
+                "suggested_name": suggested_name,
+                "signature": signature,
+                "updated_at": datetime.now().isoformat(),
+            },
+        })
         self.save_workspaces()
-        self.status_bar.showMessage(f"ワークスペース保存: {name} ({len(urls)} タブ)", 3000)
+        self.status_bar.showMessage(f"ワークスペース保存: {name} ({len(entries)} タブ)", 3000)
 
     def open_workspace(self, name, append=False):
         if not self.require_tool_feature('workspace_tools', "ワークスペース機能"):
             return
-        urls = self.workspaces.get(name, [])
-        if not urls:
+        items = self._workspace_tabs(name)
+        if not items:
             name_map = {k.lower(): k for k in self.workspaces.keys()}
             matched_name = name_map.get(name.lower(), "")
             if matched_name:
                 name = matched_name
-                urls = self.workspaces.get(name, [])
-        if not urls:
+                items = self._workspace_tabs(name)
+        if not items:
             QMessageBox.warning(self, "ワークスペース", f"ワークスペース '{name}' は空、または存在しません。")
             return
         if not append:
@@ -8884,8 +10217,23 @@ class MainWindow(QMainWindow):
                     self.reader_mode_tabs.discard(widget)
                     widget.deleteLater()
             self.pinned_tabs.clear()
-        for url in urls:
-            self.add_new_tab(QUrl(url))
+            self.tab_group_assignments = {}
+        for item in items:
+            url = str(item.get("url", "")).strip()
+            if not url:
+                continue
+            title = str(item.get("title", "")).strip() or "新しいタブ"
+            new_index = self.add_new_tab(QUrl(url), title)
+            if not isinstance(new_index, int) or new_index < 0:
+                continue
+            group = self._normalize_tab_group_name(item.get("group", ""))
+            if group:
+                color = self._normalize_tab_group_color(item.get("group_color", ""))
+                self._set_tab_group_for_index(new_index, group, color)
+            if bool(item.get("pinned", False)):
+                self.pinned_tabs.add(new_index)
+                self._refresh_tab_caption(new_index)
+        self._cleanup_unused_tab_groups()
         self.status_bar.showMessage(f"ワークスペース読み込み: {name}", 3000)
 
     def show_welcome_and_initial_settings(self):
@@ -9051,8 +10399,8 @@ class MainWindow(QMainWindow):
             for item in recent_history
         ) or "<li>-</li>"
         workspace_html = "".join(
-            f"<li class='item' data-search='{safe(name)}'>{safe(name)} ({len(urls)} tabs)</li>"
-            for name, urls in sorted(self.workspaces.items(), key=lambda x: x[0].lower())[:12]
+            f"<li class='item' data-search='{safe(name)}'>{safe(name)} ({len(self._workspace_tabs(name))} tabs)</li>"
+            for name in sorted(self.workspaces.keys(), key=lambda x: x.lower())[:12]
         ) or "<li>-</li>"
         market_symbols = self.stock_favorites[:8]
         market_quotes = self._fetch_stock_quotes(market_symbols) if market_symbols else {}
@@ -9696,6 +11044,7 @@ class MainWindow(QMainWindow):
             ":dashboard / :home / :home-customize / :palette\n"
             ":workspace (管理) / :workspace-save\n"
             ":workspace-open <name>\n"
+            ":group list / :group set <name> [#hex] / :group clear\n"
             ":reading / :read-later\n"
             ":download-sort\n"
             ":benchmark\n"
@@ -9704,12 +11053,14 @@ class MainWindow(QMainWindow):
             ":bulkopen\n"
             ":tabhealth\n"
             ":readtime\n"
-            ":reader / :snapshot / :snapshots\n"
+            ":reader / :snapshot / :snapshot-diff / :snapshot-refresh / :snapshots\n"
             ":reloadall / :muteall / :unmuteall / :mute\n"
             ":dup / :closeleft / :closeright / :closeothers\n"
-            ":site-save / :site-clear / :site-notify on|off / :site-permissions\n"
-            ":tabsleep on|off / :tabsleep-min <2-240>\n"
+            ":site-save / :site-clear / :site-notify on|off / :site-permissions / :site-rules\n"
+            ":rule list / :rule set <domain> <mute|reader|split> <on|off> / :rule delete <domain>\n"
+            ":tabsleep on|off / :tabsleep-min <2-240> / :tabsleep-pin on|off / :tabsleep-now / :tabwake\n"
             ":split / :split on|off / :split-open <url> / :split-orient <v|h>\n"
+            ":profile / :profile list / :profile switch <name> / :profile add <name> / :profile delete <name>\n"
             ":ua / :ua list / :ua set <mode>|custom <ua> / :ua reset\n"
             ":yt <query> / :wiki <query> / :gh <query>\n"
             ":ytdiag\n"
@@ -9907,8 +11258,70 @@ class MainWindow(QMainWindow):
         if cmd == "tools":
             self.open_tools_panel()
             return True
+        if cmd in ("profile", "profiles", "pf"):
+            raw = arg.strip()
+            if not raw:
+                self.status_bar.showMessage(f"Active profile: {self.active_profile_name}", 3000)
+                return True
+            if raw in ("list", "ls"):
+                self.status_bar.showMessage("Profiles: " + ", ".join(self.available_profiles), 5000)
+                return True
+            if raw.startswith("switch "):
+                self.switch_profile(raw[7:].strip(), recreate_tabs=True)
+                return True
+            if raw.startswith("add "):
+                self.create_profile(raw[4:].strip())
+                return True
+            if raw.startswith("delete "):
+                self.delete_profile(raw[7:].strip())
+                return True
+            if raw in ("manage", "ui"):
+                self.open_profile_manager_dialog()
+                return True
+            self.status_bar.showMessage("Usage: :profile [list|switch <name>|add <name>|delete <name>|manage]", 4500)
+            return True
+        if cmd in ("rule", "rules", "automation"):
+            raw = arg.strip()
+            if not raw or raw in ("list", "ls"):
+                if not self.site_automation_rules:
+                    self.status_bar.showMessage("Automation rules: (none)", 3500)
+                else:
+                    lines = []
+                    for host in sorted(self.site_automation_rules.keys()):
+                        rule = self.site_automation_rules.get(host, {})
+                        tags = []
+                        if bool(rule.get("mute", False)):
+                            tags.append("mute")
+                        if bool(rule.get("reader", False)):
+                            tags.append("reader")
+                        if bool(rule.get("split", False)):
+                            tags.append("split")
+                        lines.append(f"{host}={'/'.join(tags) if tags else 'none'}")
+                    self.status_bar.showMessage("Automation: " + " | ".join(lines[:6]), 6000)
+                return True
+            if raw.startswith("set "):
+                parts = raw.split()
+                if len(parts) != 5:
+                    self.status_bar.showMessage("Usage: :rule set <domain> <mute|reader|split> <on|off>", 4200)
+                    return True
+                _, host, key, val = parts
+                enabled = val.lower() in ("on", "true", "1", "allow", "enable")
+                self.set_automation_rule(host, key.lower(), enabled)
+                return True
+            if raw.startswith("delete "):
+                host = raw[7:].strip()
+                self.delete_automation_rule(host)
+                return True
+            if raw in ("manage", "ui"):
+                self.open_automation_rules_dialog()
+                return True
+            self.status_bar.showMessage("Usage: :rule list | :rule set <domain> <mute|reader|split> <on|off> | :rule delete <domain>", 5000)
+            return True
         if cmd in ("site-permissions", "siteperm", "permissions"):
             self.open_site_permissions_dialog()
+            return True
+        if cmd in ("site-rules", "siterules", "rule-center", "site-center"):
+            self.open_site_rule_center_dialog()
             return True
         if cmd in ("tabsleep", "sleep-tabs"):
             v = arg.strip().lower()
@@ -9922,6 +11335,22 @@ class MainWindow(QMainWindow):
             return True
         if cmd in ("tabsleep-min", "sleep-min"):
             self.set_tab_sleep_minutes(arg.strip())
+            return True
+        if cmd in ("tabsleep-pin", "sleep-pin"):
+            v = arg.strip().lower()
+            if v in ("on", "true", "1", "enable"):
+                self.set_tab_sleep_exclude_pinned(True)
+                return True
+            if v in ("off", "false", "0", "disable"):
+                self.set_tab_sleep_exclude_pinned(False)
+                return True
+            self.status_bar.showMessage("Usage: :tabsleep-pin on|off", 3000)
+            return True
+        if cmd in ("tabsleep-now", "sleep-now"):
+            self.sleep_tab_at_index(self.tabs.currentIndex())
+            return True
+        if cmd in ("tabwake", "wake-tab", "tabsleep-wake"):
+            self.wake_tab_at_index(self.tabs.currentIndex())
             return True
         if cmd == "split":
             v = arg.strip().lower()
@@ -10052,17 +11481,63 @@ class MainWindow(QMainWindow):
         if cmd in ("workspace-save", "wssave"):
             self.save_current_as_workspace()
             return True
+        if cmd in ("workspace-smart", "wssmart"):
+            self.save_current_as_workspace(use_smart_name=True)
+            return True
         if cmd == "workspace-open":
             if arg:
                 self.open_workspace(arg, append=False)
             else:
                 self.show_workspace_manager_dialog()
             return True
+        if cmd in ("group", "tab-group", "tabgroup"):
+            raw = arg.strip()
+            if not raw or raw in ("list", "ls"):
+                if not self.tab_groups:
+                    self.status_bar.showMessage("Tab groups: (none)", 3200)
+                else:
+                    parts = []
+                    for name in sorted(self.tab_groups.keys()):
+                        color = self.tab_groups.get(name, {}).get("color", "#6ea8ff")
+                        count = sum(1 for g in self.tab_group_assignments.values() if g == name)
+                        parts.append(f"{name}({count},{color})")
+                    self.status_bar.showMessage("Tab groups: " + " | ".join(parts[:8]), 5000)
+                return True
+            if raw.startswith("set "):
+                payload = raw[4:].strip()
+                if not payload:
+                    self.status_bar.showMessage("Usage: :group set <name> [#hex]", 3200)
+                    return True
+                pieces = payload.split()
+                name = pieces[0]
+                color = pieces[1] if len(pieces) > 1 else "#6ea8ff"
+                idx = self.tabs.currentIndex()
+                if self._set_tab_group_for_index(idx, name, color):
+                    self.status_bar.showMessage(f"タブグループ設定: {self._tab_group_for_index(idx)}", 2800)
+                return True
+            if raw in ("clear", "unset", "remove"):
+                if self._clear_tab_group_for_index(self.tabs.currentIndex()):
+                    self._cleanup_unused_tab_groups()
+                    self.status_bar.showMessage("タブグループを解除しました", 2500)
+                else:
+                    self.status_bar.showMessage("現在タブにグループ設定はありません", 2500)
+                return True
+            self.status_bar.showMessage("Usage: :group list | :group set <name> [#hex] | :group clear", 4500)
+            return True
         if cmd == "reader":
             self.toggle_reader_mode()
             return True
         if cmd == "snapshot":
             self.capture_page_snapshot()
+            return True
+        if cmd in ("snapshot-diff", "snapdiff"):
+            if self.page_snapshots:
+                self.show_snapshot_diff_dialog(snapshot_index=len(self.page_snapshots) - 1)
+            else:
+                self.status_bar.showMessage("比較できるスナップショットがありません", 2500)
+            return True
+        if cmd in ("snapshot-refresh", "snapshot-watch", "snaprefresh"):
+            self.capture_page_snapshot(compare_existing=True, notify_with_dialog=True)
             return True
         if cmd == "snapshots":
             self.show_snapshot_dialog()
@@ -10329,38 +11804,9 @@ class MainWindow(QMainWindow):
         browser = self.tabs.currentWidget()
         if not browser:
             return
-        if browser in self.reader_mode_tabs:
-            js = """
-                (function() {
-                    const id = '__verx_reader_mode_style__';
-                    const el = document.getElementById(id);
-                    if (el) el.remove();
-                    return 'off';
-                })();
-            """
-            browser.page().runJavaScript(js)
-            self.reader_mode_tabs.discard(browser)
-            self.status_bar.showMessage("Reader mode disabled", 2000)
-        else:
-            js = """
-                (function() {
-                    const id = '__verx_reader_mode_style__';
-                    if (!document.getElementById(id)) {
-                        const style = document.createElement('style');
-                        style.id = id;
-                        style.textContent = `
-                            img, video, iframe, aside, nav, footer, header { opacity: 0.15 !important; }
-                            body { max-width: 920px !important; margin: 0 auto !important; line-height: 1.8 !important; font-size: 18px !important; padding: 20px !important; }
-                            p, li, h1, h2, h3, h4 { letter-spacing: 0.01em !important; }
-                        `;
-                        document.head.appendChild(style);
-                    }
-                    return 'on';
-                })();
-            """
-            browser.page().runJavaScript(js)
-            self.reader_mode_tabs.add(browser)
-            self.status_bar.showMessage("Reader mode enabled", 2000)
+        enabled = browser not in self.reader_mode_tabs
+        self._set_reader_mode_for_browser(browser, enabled)
+        self.status_bar.showMessage("Reader mode enabled" if enabled else "Reader mode disabled", 2000)
 
     def copy_page_markdown_link(self):
         if not self.require_tool_feature('page_export', "ページ出力機能"):
@@ -10376,7 +11822,7 @@ class MainWindow(QMainWindow):
         QApplication.clipboard().setText(markdown)
         self.status_bar.showMessage("Markdown link copied", 2000)
 
-    def capture_page_snapshot(self):
+    def capture_page_snapshot(self, compare_existing=False, notify_with_dialog=False):
         if not self.require_tool_feature('snapshots', "スナップショット"):
             return
         browser = self.tabs.currentWidget()
@@ -10385,17 +11831,44 @@ class MainWindow(QMainWindow):
         url = browser.url().toString()
         if not url or url == "about:blank":
             return
-        title = browser.page().title() or "Untitled"
-        entry = {
-            "title": title,
-            "url": url,
-            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        }
-        self.page_snapshots.append(entry)
-        if len(self.page_snapshots) > 1000:
-            self.page_snapshots = self.page_snapshots[-1000:]
-        self.save_snapshots()
-        self.status_bar.showMessage(f"Snapshot saved: {title}", 2500)
+        default_title = browser.page().title() or "Untitled"
+        previous_index = self._find_previous_snapshot_index(url)
+
+        def _on_snapshot_ready(result):
+            title = default_title
+            content_text = ""
+            if isinstance(result, dict):
+                maybe_title = str(result.get("title", "")).strip()
+                if maybe_title:
+                    title = maybe_title
+                content_text = str(result.get("text", "") or "").strip()
+            entry = self._make_snapshot_entry(url, title, content_text)
+            if not entry:
+                return
+            compare_payload = None
+            if previous_index >= 0:
+                previous_entry = self.page_snapshots[previous_index]
+                compare_payload = self._build_snapshot_diff_payload(previous_entry, entry)
+                entry["diff_summary"] = compare_payload.get("summary", "")
+            self.page_snapshots.append(entry)
+            if len(self.page_snapshots) > 1000:
+                self.page_snapshots = self.page_snapshots[-1000:]
+            self.save_snapshots()
+            summary = str(entry.get("diff_summary", "")).strip()
+            if summary:
+                self.status_bar.showMessage(f"Snapshot saved: {title} / {summary}", 3500)
+            else:
+                self.status_bar.showMessage(f"Snapshot saved: {title}", 2500)
+            if notify_with_dialog and compare_payload:
+                compare_payload = dict(compare_payload)
+                compare_payload["previous_entry"] = previous_entry
+                compare_payload["current_entry"] = entry
+                self.show_snapshot_diff_dialog(payload=compare_payload)
+
+        try:
+            browser.page().runJavaScript(self._snapshot_extract_text_js(), _on_snapshot_ready)
+        except Exception:
+            _on_snapshot_ready({})
 
     def show_find_widget(self):
         self.find_widget.show()
@@ -10510,6 +11983,46 @@ class MainWindow(QMainWindow):
             return
         self._tab_last_active[id(browser)] = time.time()
 
+    def _tab_state_snapshot(self, browser, index=None):
+        if not browser:
+            return {"url": "", "title": "Untitled", "sleeping": False}
+        idx = self.tabs.indexOf(browser) if index is None else int(index)
+        base_title = str(browser.property("verx_base_title") or "").strip()
+        title = base_title or "Untitled"
+        qurl = browser.url() if hasattr(browser, "url") else QUrl()
+        text_url = qurl.toString().strip() if isinstance(qurl, QUrl) and qurl.isValid() else ""
+        sleeping = self._is_tab_sleeping(browser)
+        snapshot = getattr(browser, "_sleep_snapshot", {}) if sleeping else {}
+        if isinstance(snapshot, dict):
+            saved_url = str(snapshot.get("url", "")).strip()
+            saved_title = str(snapshot.get("title", "")).strip()
+            if saved_url:
+                text_url = saved_url
+            if saved_title:
+                title = saved_title
+        if title == "Untitled":
+            page_title = str(browser.page().title() or "").strip()
+            if page_title:
+                title = page_title
+        if title == "Untitled" and idx >= 0:
+            tab_text = str(self.tabs.tabText(idx) or "").strip()
+            tab_text = re.sub(r"^[💤📌\s]+", "", tab_text).strip()
+            if tab_text:
+                title = tab_text
+        return {
+            "url": text_url,
+            "title": title or "Untitled",
+            "sleeping": sleeping,
+        }
+
+    def _effective_browser_qurl(self, browser, index=None):
+        snapshot = self._tab_state_snapshot(browser, index)
+        url_text = str(snapshot.get("url", "")).strip()
+        if url_text:
+            return QUrl.fromUserInput(url_text)
+        qurl = browser.url() if browser else QUrl()
+        return qurl if isinstance(qurl, QUrl) else QUrl()
+
     def _is_sleep_placeholder_url(self, qurl):
         if not isinstance(qurl, QUrl):
             return False
@@ -10548,7 +12061,7 @@ class MainWindow(QMainWindow):
             return False
         snapshot = {
             "url": text_url,
-            "title": browser.page().title() or self.tabs.tabText(self.tabs.indexOf(browser)) or "Untitled",
+            "title": self._tab_state_snapshot(browser, index).get("title", "Untitled"),
             "sleep_at": datetime.now().isoformat(),
         }
         browser._sleep_snapshot = snapshot
@@ -10556,9 +12069,8 @@ class MainWindow(QMainWindow):
         browser.setHtml(self._sleep_placeholder_html(snapshot["title"], snapshot["url"]), QUrl("verx://sleep"))
         idx = self.tabs.indexOf(browser) if index is None else index
         if idx >= 0:
-            current = self.tabs.tabText(idx)
-            if not current.startswith("💤 "):
-                self.tabs.setTabText(idx, f"💤 {current[:26]}")
+            browser.setProperty("verx_base_title", snapshot["title"])
+            self._refresh_tab_caption(idx, snapshot["title"])
         return True
 
     def _wake_sleeping_tab(self, browser):
@@ -10577,7 +12089,8 @@ class MainWindow(QMainWindow):
         idx = self.tabs.indexOf(browser)
         if idx >= 0:
             title = str(snapshot.get("title", "")).strip() or "復帰中..."
-            self.tabs.setTabText(idx, f"{title[:30]}...")
+            browser.setProperty("verx_base_title", title)
+            self._refresh_tab_caption(idx, f"{title[:30]}...")
         browser.setUrl(QUrl.fromUserInput(url_text))
         self._touch_tab_activity(browser)
         return True
@@ -10634,6 +12147,42 @@ class MainWindow(QMainWindow):
         self.save_settings()
         self.status_bar.showMessage(f"タブ自動休止タイマー: {value}分", 2500)
         return True
+
+    def set_tab_sleep_exclude_pinned(self, enabled):
+        self.tab_sleep_exclude_pinned = bool(enabled)
+        self.save_settings()
+        self.status_bar.showMessage(
+            "ピン留めタブを自動休止対象から除外" if self.tab_sleep_exclude_pinned else "ピン留めタブも自動休止対象に含めます",
+            2800
+        )
+
+    def sleep_tab_at_index(self, index):
+        if index < 0 or index >= self.tabs.count():
+            return False
+        browser = self.tabs.widget(index)
+        if not browser or getattr(browser, "is_private", False):
+            return False
+        if self._is_tab_sleeping(browser):
+            self.status_bar.showMessage("このタブは既に休止中です", 2200)
+            return False
+        if self._put_tab_to_sleep(browser, index):
+            self.save_session(dirty=True)
+            self.status_bar.showMessage("現在タブを休止しました", 2200)
+            return True
+        self.status_bar.showMessage("このタブは休止できません", 2200)
+        return False
+
+    def wake_tab_at_index(self, index):
+        if index < 0 or index >= self.tabs.count():
+            return False
+        browser = self.tabs.widget(index)
+        if not browser or not self._is_tab_sleeping(browser):
+            return False
+        if self._wake_sleeping_tab(browser):
+            self.save_session(dirty=True)
+            self.status_bar.showMessage("タブを復帰しました", 2200)
+            return True
+        return False
 
     def _apply_split_orientation(self):
         orient = Qt.Orientation.Horizontal if self.split_view_orientation == "vertical" else Qt.Orientation.Vertical
@@ -10737,15 +12286,9 @@ class MainWindow(QMainWindow):
     def toggle_pin_tab(self, index):
         if index in self.pinned_tabs:
             self.pinned_tabs.discard(index)
-            # ピン留めマーカーを削除
-            title = self.tabs.tabText(index)
-            if title.startswith("📌 "):
-                self.tabs.setTabText(index, title[3:])
         else:
             self.pinned_tabs.add(index)
-            title = self.tabs.tabText(index)
-            if not title.startswith("📌 "):
-                self.tabs.setTabText(index, f"📌 {title}")
+        self._refresh_tab_caption(index)
 
     def open_url_in_current_tab(self, url):
         if not self.tabs.currentWidget():
@@ -10835,6 +12378,7 @@ class MainWindow(QMainWindow):
         browser.urlChanged.connect(lambda url, b=browser: self.update_url_bar(url, b))
         browser.urlChanged.connect(lambda url, b=browser: self.update_status_url(url, b))
         browser.urlChanged.connect(lambda url, b=browser: self.apply_site_preferences(b, url))
+        browser.urlChanged.connect(lambda url, b=browser: self.apply_automation_rules(b, url, only_if_current=True))
         browser.urlChanged.connect(lambda _url, b=browser: self._touch_tab_activity(b))
         browser.urlChanged.connect(lambda _url: self.save_session(dirty=True))
         if track_history:
@@ -10842,6 +12386,7 @@ class MainWindow(QMainWindow):
         browser.loadStarted.connect(lambda b=browser: self._on_browser_load_started(b))
         browser.loadProgress.connect(lambda value, b=browser: self._on_browser_load_progress(value, b))
         browser.loadFinished.connect(lambda ok, b=browser: self._on_browser_load_finished(ok, b))
+        browser.loadFinished.connect(lambda ok, b=browser: self.apply_automation_rules(b, b.url(), only_if_current=False))
         browser.loadFinished.connect(lambda ok: self.save_session(dirty=True))
 
     def add_new_tab(self, qurl=None, label="新しいタブ"):
@@ -10864,10 +12409,13 @@ class MainWindow(QMainWindow):
 
         i = self.tabs.addTab(browser, localize_text_value(label, self.language))
         self.tabs.setCurrentIndex(i)
+        browser.setProperty("verx_base_title", localize_text_value(label, self.language))
         self._connect_browser_signals(browser, track_history=True)
         self._touch_tab_activity(browser)
         self.apply_site_preferences(browser, qurl)
+        self._refresh_tab_caption(i)
         self.save_session(dirty=True)
+        return i
 
     def add_private_tab(self, qurl=None):
         if qurl is None or isinstance(qurl, bool):
@@ -10877,6 +12425,7 @@ class MainWindow(QMainWindow):
 
         i = self.tabs.addTab(browser, "🔒 Private")
         self.tabs.setCurrentIndex(i)
+        browser.setProperty("verx_base_title", "Private")
 
         # プライベートタブのスタイル
         self.tabs.tabBar().setTabTextColor(i, QColor("#ff9f0a"))
@@ -10894,35 +12443,34 @@ class MainWindow(QMainWindow):
         index = self.tabs.indexOf(browser)
         if index != -1:
             display_title = title[:30] + "..." if len(title) > 30 else title
-            # ピン留めマーカーを保持
-            if index in self.pinned_tabs:
-                display_title = f"📌 {display_title}"
-            self.tabs.setTabText(index, display_title)
+            self._refresh_tab_caption(index, display_title)
             if self.tabs.currentWidget() == browser:
-                self.setWindowTitle(f"{title} - VERX")
+                self.setWindowTitle(f"[{self.active_profile_name}] {title} - VERX")
 
     def handle_private_title_change(self, title, browser):
         index = self.tabs.indexOf(browser)
         if index != -1:
             short = title[:25] + "..." if len(title) > 25 else title
+            browser.setProperty("verx_base_title", short)
             self.tabs.setTabText(index, f"🔒 {short}")
             if self.tabs.currentWidget() == browser:
-                self.setWindowTitle(f"[Private] {title} - VERX")
+                self.setWindowTitle(f"[{self.active_profile_name}] [Private] {title} - VERX")
 
     def current_tab_changed(self, i):
         if i > -1:
             browser = self.tabs.widget(i)
             if browser:
-                self.update_url_bar(browser.url(), browser)
-                self.apply_site_preferences(browser, browser.url())
-                self.update_security_icon(browser.url())
-                self.update_zoom_label(browser)
-                self._touch_tab_activity(browser)
                 if self._is_tab_sleeping(browser):
                     self._wake_sleeping_tab(browser)
-                title = browser.page().title()
+                qurl = self._effective_browser_qurl(browser, i)
+                self.update_url_bar(qurl, browser)
+                self.apply_site_preferences(browser, qurl)
+                self.update_security_icon(qurl)
+                self.update_zoom_label(browser)
+                self._touch_tab_activity(browser)
+                title = self._tab_state_snapshot(browser, i).get("title", "") or browser.page().title()
                 prefix = "[Private] " if browser.is_private else ""
-                self.setWindowTitle(f"{prefix}{title} - VERX")
+                self.setWindowTitle(f"[{self.active_profile_name}] {prefix}{title} - VERX")
                 if self.find_widget.isVisible():
                     for tab_index in range(self.tabs.count()):
                         if tab_index != i:
@@ -10937,15 +12485,37 @@ class MainWindow(QMainWindow):
         if widget:
             # 閉じたタブをスタックに保存（プライベートでなければ）
             if not widget.is_private:
-                self.closed_tabs.append((widget.url().toString(), self.tabs.tabText(i)))
+                snapshot = self._tab_state_snapshot(widget, i)
+                closed_url = snapshot.get("url", "")
+                if closed_url:
+                    self.closed_tabs.append((closed_url, snapshot.get("title", self.tabs.tabText(i))))
             # ピン留めセットを更新
             self.pinned_tabs.discard(i)
             self.reader_mode_tabs.discard(widget)
             self._browser_load_state.pop(id(widget), None)
             self._tab_last_active.pop(id(widget), None)
+        remapped_groups = {}
+        for index, group in self.tab_group_assignments.items():
+            if index == i:
+                continue
+            if index > i:
+                remapped_groups[index - 1] = group
+            else:
+                remapped_groups[index] = group
+        self.tab_group_assignments = remapped_groups
+        remapped_pins = set()
+        for index in self.pinned_tabs:
+            if index > i:
+                remapped_pins.add(index - 1)
+            else:
+                remapped_pins.add(index)
+        self.pinned_tabs = remapped_pins
         self.tabs.removeTab(i)
         if widget:
             widget.deleteLater()
+        self._cleanup_unused_tab_groups()
+        for idx in range(self.tabs.count()):
+            self._refresh_tab_caption(idx)
         self.save_session(dirty=True)
 
     def _on_browser_load_started(self, browser):
@@ -11037,6 +12607,19 @@ class MainWindow(QMainWindow):
             else:
                 remapped.add(index)
         self.pinned_tabs = remapped
+        remapped_groups = {}
+        for index, group in self.tab_group_assignments.items():
+            if index == from_index:
+                remapped_groups[to_index] = group
+            elif from_index < to_index and from_index < index <= to_index:
+                remapped_groups[index - 1] = group
+            elif to_index < from_index and to_index <= index < from_index:
+                remapped_groups[index + 1] = group
+            else:
+                remapped_groups[index] = group
+        self.tab_group_assignments = remapped_groups
+        for idx in range(self.tabs.count()):
+            self._refresh_tab_caption(idx)
         self.save_session(dirty=True)
 
     def close_tab_shortcut(self):
