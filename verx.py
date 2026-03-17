@@ -3,6 +3,7 @@ import json
 import os
 import copy
 import ast
+import importlib.util
 import random
 import string
 import base64
@@ -70,6 +71,8 @@ WORKSPACES_FILE = os.path.join(APP_DATA_DIR, "workspaces.json")
 READING_LIST_FILE = os.path.join(APP_DATA_DIR, "reading_list.json")
 BENCHMARK_HISTORY_FILE = os.path.join(APP_DATA_DIR, "benchmark_history.json")
 FRESH_START_MARKER_FILE = os.path.join(APP_DATA_DIR, "fresh_start_v1.done")
+USER_EXTENSIONS_DIR = os.path.join(APP_DATA_DIR, "extensions")
+PROJECT_EXTENSIONS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "VERX", "extensions")
 
 LEGACY_JSON_FILES = [
     SETTINGS_FILE,
@@ -2817,11 +2820,57 @@ class ToolsHubPanel(QWidget):
         self.diff_output.setPlaceholderText("差分結果...")
         diff_layout.addWidget(self.diff_output)
         layout.addWidget(diff_group)
+
+        extension_group = QGroupBox("拡張機能")
+        extension_layout = QVBoxLayout(extension_group)
+        extension_info = QLabel("VerX-API 拡張の管理、インポート、エクスポートを行います。")
+        extension_info.setStyleSheet("color: #a0a0a0; font-size: 9pt;")
+        extension_layout.addWidget(extension_info)
+        extension_row = QHBoxLayout()
+        extension_manage_btn = QPushButton("管理ツールを開く")
+        extension_manage_btn.clicked.connect(self.open_extension_manager)
+        extension_row.addWidget(extension_manage_btn)
+        extension_reload_btn = QPushButton("再読み込み")
+        extension_reload_btn.setObjectName("secondary_btn")
+        extension_reload_btn.clicked.connect(self.reload_extensions)
+        extension_row.addWidget(extension_reload_btn)
+        extension_layout.addLayout(extension_row)
+        self.extension_summary = QLabel("VerX-API: 読み込み待ち")
+        self.extension_summary.setStyleSheet("color: #a0a0a0; font-size: 9pt;")
+        extension_layout.addWidget(self.extension_summary)
+        layout.addWidget(extension_group)
         layout.addStretch()
+        self.refresh_extension_summary()
 
     def _open_url(self, url):
         if self.main_window:
             self.main_window.add_new_tab(QUrl(url), "アプリ")
+
+    def open_extension_manager(self):
+        if self.main_window:
+            self.main_window.open_extension_manager_dialog()
+            self.refresh_extension_summary()
+
+    def reload_extensions(self):
+        if self.main_window:
+            self.main_window.reload_verx_extensions(show_status=True)
+            self.refresh_extension_summary()
+
+    def refresh_extension_summary(self):
+        if not hasattr(self, "extension_summary"):
+            return
+        if not self.main_window or not hasattr(self.main_window, "verx_api"):
+            self.extension_summary.setText("VerX-API: 利用不可")
+            return
+        summary = self.main_window.verx_api.reload_extensions() if not self.main_window.verx_api.extensions else {
+            "extensions": len(self.main_window.verx_api.extensions),
+            "commands": len(self.main_window.verx_api.commands),
+            "pages": len(self.main_window.verx_api.pages),
+            "errors": len(self.main_window.verx_api.load_errors),
+        }
+        self.extension_summary.setText(
+            f"ext={summary['extensions']} / cmd={summary['commands']} / page={summary['pages']} / err={summary['errors']}"
+        )
 
     def start_pomodoro(self):
         if self.remaining_seconds <= 0:
@@ -3113,6 +3162,178 @@ class ToolsHubPanel(QWidget):
         right_text = self.diff_right.toPlainText()
         self.diff_left.setPlainText(right_text)
         self.diff_right.setPlainText(left_text)
+
+
+class ExtensionManagerDialog(QDialog):
+    def __init__(self, main_window, parent=None):
+        super().__init__(parent or main_window)
+        self.main_window = main_window
+        self.setWindowTitle("拡張機能マネージャー")
+        self.resize(860, 540)
+
+        layout = QVBoxLayout(self)
+        info = QLabel("VerX-API 拡張機能の一覧、インポート、エクスポート、再読み込みを行います。")
+        info.setStyleSheet("color: #a0a0a0;")
+        layout.addWidget(info)
+
+        self.table = QTableWidget(0, 6, self)
+        self.table.setHorizontalHeaderLabels(["ID", "名前", "Version", "場所", "Commands", "Pages"])
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.verticalHeader().setVisible(False)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        layout.addWidget(self.table, 1)
+
+        self.details = QTextEdit(self)
+        self.details.setReadOnly(True)
+        self.details.setMaximumHeight(150)
+        layout.addWidget(self.details)
+
+        btn_row = QHBoxLayout()
+        import_btn = QPushButton("インポート")
+        import_btn.clicked.connect(self.import_extension)
+        btn_row.addWidget(import_btn)
+        export_btn = QPushButton("エクスポート")
+        export_btn.setObjectName("secondary_btn")
+        export_btn.clicked.connect(self.export_selected_extension)
+        btn_row.addWidget(export_btn)
+        open_dir_btn = QPushButton("ユーザー拡張フォルダを開く")
+        open_dir_btn.setObjectName("secondary_btn")
+        open_dir_btn.clicked.connect(self.open_user_extension_dir)
+        btn_row.addWidget(open_dir_btn)
+        reload_btn = QPushButton("再読み込み")
+        reload_btn.setObjectName("secondary_btn")
+        reload_btn.clicked.connect(self.reload_extensions)
+        btn_row.addWidget(reload_btn)
+        close_btn = QPushButton("閉じる")
+        close_btn.clicked.connect(self.accept)
+        btn_row.addWidget(close_btn)
+        layout.addLayout(btn_row)
+
+        self.status_label = QLabel("")
+        self.status_label.setStyleSheet("color: #a0a0a0; font-size: 9pt;")
+        layout.addWidget(self.status_label)
+
+        self.table.itemSelectionChanged.connect(self.update_details)
+        self.refresh()
+
+    def refresh(self):
+        items = self.main_window.verx_api.list_extensions()
+        self.table.setRowCount(len(items))
+        for row, item in enumerate(items):
+            area = "Built-in" if item.get("is_builtin") else "User" if item.get("is_user") else "External"
+            values = [
+                item.get("id", ""),
+                item.get("name", ""),
+                item.get("version", ""),
+                area,
+                str(len(item.get("commands", []))),
+                str(len(item.get("pages", []))),
+            ]
+            for col, value in enumerate(values):
+                cell = QTableWidgetItem(str(value))
+                if col == 0:
+                    cell.setData(Qt.ItemDataRole.UserRole, item.get("id", ""))
+                self.table.setItem(row, col, cell)
+        if items and self.table.currentRow() < 0:
+            self.table.selectRow(0)
+        self.update_details()
+        self.status_label.setText(
+            f"extensions={len(self.main_window.verx_api.extensions)} / errors={len(self.main_window.verx_api.load_errors)} / user-dir={self.main_window.verx_api.user_extension_dir()}"
+        )
+
+    def selected_extension_id(self):
+        row = self.table.currentRow()
+        if row < 0:
+            return ""
+        item = self.table.item(row, 0)
+        return str(item.data(Qt.ItemDataRole.UserRole) or item.text() or "").strip()
+
+    def update_details(self):
+        ext_id = self.selected_extension_id()
+        if not ext_id:
+            self.details.setPlainText("拡張機能を選択してください。")
+            return
+        ext = self.main_window.verx_api.extensions.get(ext_id, {})
+        lines = [
+            f"ID: {ext_id}",
+            f"Name: {ext.get('name', ext_id)}",
+            f"Version: {ext.get('version', '')}",
+            f"Author: {ext.get('author', '')}",
+            f"Path: {ext.get('source_path', '')}",
+            f"Description: {ext.get('description', '')}",
+            "",
+            "Commands:",
+        ]
+        commands = ext.get("commands", [])
+        lines.extend([f"- {name}" for name in commands] or ["- なし"])
+        lines.append("")
+        lines.append("Pages:")
+        pages = ext.get("pages", [])
+        lines.extend([f"- {page_id}" for page_id in pages] or ["- なし"])
+        self.details.setPlainText("\n".join(lines))
+
+    def import_extension(self):
+        source_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "拡張機能をインポート",
+            "",
+            "Python Files (*.py)",
+        )
+        if not source_path:
+            return
+        try:
+            target = self.main_window.verx_api.import_extension_file(source_path)
+            self.main_window.reload_verx_extensions(show_status=False)
+            self.refresh()
+            self.main_window.status_bar.showMessage(f"拡張機能をインポートしました: {os.path.basename(target)}", 4000)
+        except Exception as e:
+            QMessageBox.warning(self, "インポート失敗", f"拡張機能をインポートできませんでした。\n{e}")
+
+    def export_selected_extension(self):
+        ext_id = self.selected_extension_id()
+        if not ext_id:
+            QMessageBox.information(self, "エクスポート", "エクスポートする拡張機能を選択してください。")
+            return
+        ext = self.main_window.verx_api.extensions.get(ext_id, {})
+        default_name = os.path.basename(str(ext.get("source_path") or f"{ext_id}.py"))
+        save_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "拡張機能をエクスポート",
+            default_name,
+            "Python Files (*.py)",
+        )
+        if not save_path:
+            return
+        try:
+            target = self.main_window.verx_api.export_extension(ext_id, save_path)
+            self.main_window.status_bar.showMessage(f"拡張機能をエクスポートしました: {target}", 4500)
+        except Exception as e:
+            QMessageBox.warning(self, "エクスポート失敗", f"拡張機能をエクスポートできませんでした。\n{e}")
+
+    def open_user_extension_dir(self):
+        folder = self.main_window.verx_api.user_extension_dir()
+        os.makedirs(folder, exist_ok=True)
+        opened = False
+        try:
+            opened = bool(QDesktopServices.openUrl(QUrl.fromLocalFile(folder)))
+        except Exception:
+            opened = False
+        if opened:
+            self.main_window.status_bar.showMessage(f"ユーザー拡張フォルダを開きました: {folder}", 3500)
+        else:
+            self.main_window.status_bar.showMessage(f"ユーザー拡張フォルダ: {folder}", 3500)
+
+    def reload_extensions(self):
+        self.main_window.reload_verx_extensions(show_status=True)
+        self.refresh()
 
 # ============================================================
 # タブマネージャーダイアログ
@@ -6035,6 +6256,158 @@ class HistorySidePanel(QWidget):
         self.main_window.add_new_tab(QUrl.fromUserInput(url), "履歴")
 
 
+class SiteRuleSidePanel(QWidget):
+    def __init__(self, main_window=None, parent=None):
+        super().__init__(parent)
+        self.main_window = main_window
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
+
+        top_row = QHBoxLayout()
+        self.host_input = QLineEdit()
+        self.host_input.setPlaceholderText("example.com")
+        top_row.addWidget(self.host_input, 1)
+        current_btn = QPushButton("現在")
+        current_btn.setObjectName("secondary_btn")
+        current_btn.clicked.connect(self.load_current_site)
+        top_row.addWidget(current_btn)
+        refresh_btn = QPushButton("読込")
+        refresh_btn.setObjectName("secondary_btn")
+        refresh_btn.clicked.connect(lambda: self.refresh(self.host_input.text()))
+        top_row.addWidget(refresh_btn)
+        layout.addLayout(top_row)
+
+        form = QFormLayout()
+        self.js_checkbox = QCheckBox("JavaScriptを許可")
+        self.mute_checkbox = QCheckBox("このサイトをミュート")
+        self.notifications_checkbox = QCheckBox("通知を許可")
+        self.zoom_spin = QSpinBox()
+        self.zoom_spin.setRange(25, 500)
+        self.zoom_spin.setSuffix("%")
+        form.addRow("", self.js_checkbox)
+        form.addRow("", self.mute_checkbox)
+        form.addRow("", self.notifications_checkbox)
+        form.addRow("ズーム:", self.zoom_spin)
+        layout.addLayout(form)
+
+        perm_group = QGroupBox("権限")
+        perm_layout = QVBoxLayout(perm_group)
+        self.permission_checks = {}
+        for permission_key, (_feature, label) in SITE_PERMISSION_FEATURES.items():
+            cb = QCheckBox(label)
+            self.permission_checks[permission_key] = cb
+            perm_layout.addWidget(cb)
+        layout.addWidget(perm_group)
+
+        auto_group = QGroupBox("自動化")
+        auto_layout = QVBoxLayout(auto_group)
+        self.auto_mute_checkbox = QCheckBox("自動ミュート")
+        self.auto_reader_checkbox = QCheckBox("自動Reader")
+        self.auto_split_checkbox = QCheckBox("自動Split")
+        auto_layout.addWidget(self.auto_mute_checkbox)
+        auto_layout.addWidget(self.auto_reader_checkbox)
+        auto_layout.addWidget(self.auto_split_checkbox)
+        layout.addWidget(auto_group)
+
+        self.summary_view = QTextEdit()
+        self.summary_view.setReadOnly(True)
+        layout.addWidget(self.summary_view, 1)
+
+        row = QHBoxLayout()
+        save_btn = QPushButton("保存")
+        save_btn.clicked.connect(self.save_current_host)
+        row.addWidget(save_btn)
+        delete_btn = QPushButton("削除")
+        delete_btn.setObjectName("danger_btn")
+        delete_btn.clicked.connect(self.delete_current_host)
+        row.addWidget(delete_btn)
+        dialog_btn = QPushButton("ダイアログ")
+        dialog_btn.setObjectName("secondary_btn")
+        dialog_btn.clicked.connect(self.open_dialog)
+        row.addWidget(dialog_btn)
+        row.addStretch(1)
+        layout.addLayout(row)
+
+    def load_current_site(self):
+        if not self.main_window:
+            return
+        browser = self.main_window.tabs.currentWidget()
+        host = self.main_window._normalize_host_key(self.main_window._site_key_from_qurl(browser.url())) if browser else ""
+        self.refresh(host)
+
+    def refresh(self, host_text=None):
+        if not self.main_window:
+            return
+        host = self.main_window._normalize_host_key(host_text if host_text is not None else self.host_input.text())
+        state_host, state = self.main_window._site_rule_state(host)
+        self.host_input.setText(state_host)
+        self.js_checkbox.setChecked(bool(state.get("javascript_enabled", True)))
+        self.mute_checkbox.setChecked(bool(state.get("mute_audio", False)))
+        self.notifications_checkbox.setChecked(bool(state.get("notifications_enabled", True)))
+        self.zoom_spin.setValue(int(round(float(state.get("zoom_factor", 1.0)) * 100)))
+        for key, cb in self.permission_checks.items():
+            cb.setChecked(bool(state.get("permissions", {}).get(key, False)))
+        self.auto_mute_checkbox.setChecked(bool(state.get("automation", {}).get("mute", False)))
+        self.auto_reader_checkbox.setChecked(bool(state.get("automation", {}).get("reader", False)))
+        self.auto_split_checkbox.setChecked(bool(state.get("automation", {}).get("split", False)))
+        hosts = self.main_window._collect_site_rule_hosts()
+        lines = []
+        for item_host in hosts:
+            _host, item_state = self.main_window._site_rule_state(item_host)
+            tags = []
+            if item_state.get("mute_audio", False):
+                tags.append("mute")
+            if not item_state.get("javascript_enabled", True):
+                tags.append("no-js")
+            if not item_state.get("notifications_enabled", True):
+                tags.append("notify-block")
+            for key, enabled in item_state.get("automation", {}).items():
+                if enabled:
+                    tags.append(key)
+            lines.append(f"- {item_host}: {', '.join(tags) if tags else '(default)'}")
+        self.summary_view.setPlainText("\n".join(lines) if lines else "(ルールなし)")
+
+    def _current_state(self):
+        return {
+            "javascript_enabled": self.js_checkbox.isChecked(),
+            "mute_audio": self.mute_checkbox.isChecked(),
+            "notifications_enabled": self.notifications_checkbox.isChecked(),
+            "zoom_factor": self.zoom_spin.value() / 100.0,
+            "permissions": {key: cb.isChecked() for key, cb in self.permission_checks.items()},
+            "automation": {
+                "mute": self.auto_mute_checkbox.isChecked(),
+                "reader": self.auto_reader_checkbox.isChecked(),
+                "split": self.auto_split_checkbox.isChecked(),
+            },
+        }
+
+    def save_current_host(self):
+        if not self.main_window:
+            return
+        host = self.host_input.text().strip()
+        if not host:
+            self.main_window.status_bar.showMessage("ドメインを入力してください", 2500)
+            return
+        if self.main_window._save_site_rule_state(host, self._current_state()):
+            self.refresh(host)
+            self.main_window.status_bar.showMessage(f"サイトルールを保存しました: {self.host_input.text().strip()}", 2500)
+
+    def delete_current_host(self):
+        if not self.main_window:
+            return
+        host = self.host_input.text().strip()
+        if not host:
+            return
+        if self.main_window._delete_site_rule_state(host):
+            self.refresh("")
+            self.main_window.status_bar.showMessage(f"サイトルールを削除しました: {host}", 2500)
+
+    def open_dialog(self):
+        if self.main_window:
+            self.main_window.open_site_rule_center_dialog()
+
+
 class SidePanel(QWidget):
     def __init__(self, main_window=None, parent=None):
         super().__init__(parent)
@@ -6058,6 +6431,7 @@ class SidePanel(QWidget):
         self.download_panel = DownloadManagerPanel()
         self.bookmark_panel = BookmarkSidePanel(main_window=self.main_window)
         self.history_panel = HistorySidePanel(main_window=self.main_window)
+        self.site_rule_panel = SiteRuleSidePanel(main_window=self.main_window)
         self.tools_panel = None
         self.tools_placeholder = QWidget()
 
@@ -6065,6 +6439,7 @@ class SidePanel(QWidget):
         self.panel_tabs.addTab(self.download_panel, qta.icon('fa5s.download'), "ダウンロード")
         self.panel_tabs.addTab(self.bookmark_panel, qta.icon('fa5s.star'), "ブックマーク")
         self.panel_tabs.addTab(self.history_panel, qta.icon('fa5s.history'), "履歴")
+        self.panel_tabs.addTab(self.site_rule_panel, qta.icon('fa5s.user-cog'), "サイトルール")
         self.panel_tabs.addTab(self.tools_placeholder, qta.icon('fa5s.toolbox'), "Tools Hub")
         self.tools_tab_index = self.panel_tabs.indexOf(self.tools_placeholder)
         self.panel_tabs.currentChanged.connect(self._on_tab_changed)
@@ -6076,6 +6451,8 @@ class SidePanel(QWidget):
             self.bookmark_panel.refresh()
         if index == self.panel_tabs.indexOf(self.history_panel):
             self.history_panel.refresh()
+        if index == self.panel_tabs.indexOf(self.site_rule_panel):
+            self.site_rule_panel.load_current_site()
         if index != self.tools_tab_index or self.tools_panel is not None:
             return
         if self.main_window and not self.main_window.is_tool_feature_enabled('tools_hub'):
@@ -6157,6 +6534,472 @@ class UpdateCheckWorker(QThread):
                 self.up_to_date.emit(latest_tag)
         except Exception as e:
             self.failed.emit(str(e))
+
+
+def sanitize_extension_key(value, fallback="extension"):
+    key = re.sub(r"[^a-z0-9_-]+", "-", str(value or "").strip().lower())
+    key = key.strip("-_")
+    return key or fallback
+
+
+class VerxExtensionAPI:
+    def __init__(self, manager, extension_id, manifest=None):
+        self.manager = manager
+        self.main_window = manager.main_window
+        self.extension_id = sanitize_extension_key(extension_id)
+        self.manifest = manifest if isinstance(manifest, dict) else {}
+
+    def register_command(self, name, handler, description="", usage="", aliases=None):
+        return self.manager.register_command(
+            self.extension_id,
+            name,
+            handler,
+            description=description,
+            usage=usage,
+            aliases=aliases,
+        )
+
+    def register_page(self, slug, title, renderer, description=""):
+        return self.manager.register_page(
+            self.extension_id,
+            slug,
+            title,
+            renderer,
+            description=description,
+        )
+
+    def show_message(self, text, timeout=3500):
+        if hasattr(self.main_window, "status_bar") and self.main_window.status_bar:
+            self.main_window.status_bar.showMessage(str(text), int(timeout))
+
+    def open_url(self, url, new_tab=True, label="Extension"):
+        qurl = url if isinstance(url, QUrl) else QUrl.fromUserInput(str(url or ""))
+        if not qurl.isValid() or not qurl.toString().strip():
+            return False
+        if new_tab:
+            self.main_window.add_new_tab(qurl, label)
+        else:
+            browser = self.main_window.tabs.currentWidget()
+            if browser:
+                browser.setUrl(qurl)
+        return True
+
+    def open_extension_page(self, slug, new_tab=True):
+        page_id = self.manager.make_page_id(self.extension_id, slug)
+        return self.manager.open_extension_page(page_id, new_tab=new_tab)
+
+    def get_current_tab_info(self):
+        browser = self.main_window.tabs.currentWidget()
+        if not browser:
+            return {"title": "", "url": "", "is_private": False}
+        try:
+            title = browser.page().title() or self.main_window.tabs.tabText(self.main_window.tabs.currentIndex()) or ""
+        except Exception:
+            title = ""
+        try:
+            url = browser.url().toString()
+        except Exception:
+            url = ""
+        return {
+            "title": title,
+            "url": url,
+            "is_private": bool(getattr(browser, "is_private", False)),
+        }
+
+    def get_app_info(self):
+        return {
+            "app_name": "VERX",
+            "app_version": APP_VERSION,
+            "extension_id": self.extension_id,
+            "profile": getattr(self.main_window, "active_profile_name", DEFAULT_PROFILE_NAME),
+        }
+
+
+class VerxApiManager:
+    def __init__(self, main_window):
+        self.main_window = main_window
+        self.commands = {}
+        self.command_aliases = {}
+        self.pages = {}
+        self.extensions = {}
+        self.load_errors = []
+
+    def make_page_id(self, extension_id, slug):
+        return f"{sanitize_extension_key(extension_id)}/{sanitize_extension_key(slug, 'page')}"
+
+    def extension_directories(self):
+        return [PROJECT_EXTENSIONS_DIR, USER_EXTENSIONS_DIR]
+
+    def user_extension_dir(self):
+        return USER_EXTENSIONS_DIR
+
+    def ensure_extension_directories(self):
+        for folder in self.extension_directories():
+            try:
+                os.makedirs(folder, exist_ok=True)
+            except Exception:
+                pass
+
+    def iter_extension_files(self):
+        seen = set()
+        for folder in self.extension_directories():
+            if not os.path.isdir(folder):
+                continue
+            try:
+                names = sorted(os.listdir(folder))
+            except Exception:
+                continue
+            for name in names:
+                if not name.lower().endswith(".py"):
+                    continue
+                if name.startswith("_"):
+                    continue
+                path = os.path.abspath(os.path.join(folder, name))
+                if path in seen:
+                    continue
+                seen.add(path)
+                yield path
+
+    def register_extension(self, extension_id, manifest, api, source_path):
+        ext_id = sanitize_extension_key(extension_id)
+        meta = {
+            "id": ext_id,
+            "name": str((manifest or {}).get("name") or ext_id),
+            "version": str((manifest or {}).get("version") or "0.1.0"),
+            "description": str((manifest or {}).get("description") or "").strip(),
+            "author": str((manifest or {}).get("author") or "").strip(),
+            "source_path": source_path,
+            "api": api,
+            "commands": [],
+            "pages": [],
+        }
+        self.extensions[ext_id] = meta
+        return meta
+
+    def list_extensions(self):
+        items = []
+        for ext_id in sorted(self.extensions.keys()):
+            meta = self.extensions.get(ext_id, {})
+            source_path = os.path.abspath(str(meta.get("source_path") or ""))
+            items.append({
+                "id": ext_id,
+                "name": str(meta.get("name") or ext_id),
+                "version": str(meta.get("version") or "0.1.0"),
+                "description": str(meta.get("description") or "").strip(),
+                "author": str(meta.get("author") or "").strip(),
+                "source_path": source_path,
+                "commands": list(meta.get("commands", [])),
+                "pages": list(meta.get("pages", [])),
+                "is_builtin": source_path.startswith(os.path.abspath(PROJECT_EXTENSIONS_DIR)),
+                "is_user": source_path.startswith(os.path.abspath(USER_EXTENSIONS_DIR)),
+            })
+        return items
+
+    def _safe_extension_filename(self, path):
+        base = os.path.basename(str(path or "").strip()) or "extension.py"
+        name, ext = os.path.splitext(base)
+        if ext.lower() != ".py":
+            ext = ".py"
+        safe = sanitize_extension_key(name, "extension")
+        return f"{safe}{ext}"
+
+    def _unique_user_extension_path(self, filename):
+        self.ensure_extension_directories()
+        target = os.path.join(USER_EXTENSIONS_DIR, filename)
+        if not os.path.exists(target):
+            return target
+        stem, ext = os.path.splitext(filename)
+        counter = 2
+        while True:
+            candidate = os.path.join(USER_EXTENSIONS_DIR, f"{stem}-{counter}{ext}")
+            if not os.path.exists(candidate):
+                return candidate
+            counter += 1
+
+    def import_extension_file(self, source_path):
+        src = os.path.abspath(str(source_path or "").strip())
+        if not src or not os.path.isfile(src):
+            raise FileNotFoundError("拡張ファイルが見つかりません")
+        if not src.lower().endswith(".py"):
+            raise ValueError("Python の拡張ファイル (.py) を選択してください")
+        filename = self._safe_extension_filename(src)
+        target = self._unique_user_extension_path(filename)
+        shutil.copy2(src, target)
+        return target
+
+    def export_extension(self, extension_id, destination_path):
+        ext = self.extensions.get(sanitize_extension_key(extension_id))
+        if ext is None:
+            raise KeyError("拡張機能が見つかりません")
+        src = os.path.abspath(str(ext.get("source_path") or ""))
+        if not src or not os.path.isfile(src):
+            raise FileNotFoundError("拡張機能の元ファイルが見つかりません")
+        dst = os.path.abspath(str(destination_path or "").strip())
+        if not dst:
+            raise ValueError("保存先が無効です")
+        if os.path.isdir(dst):
+            dst = os.path.join(dst, os.path.basename(src))
+        if not dst.lower().endswith(".py"):
+            dst += ".py"
+        shutil.copy2(src, dst)
+        return dst
+
+    def register_command(self, extension_id, name, handler, description="", usage="", aliases=None):
+        if not callable(handler):
+            raise TypeError("handler must be callable")
+        command_name = sanitize_extension_key(name)
+        command_info = {
+            "extension_id": sanitize_extension_key(extension_id),
+            "name": command_name,
+            "handler": handler,
+            "description": str(description or "").strip(),
+            "usage": str(usage or "").strip(),
+            "aliases": [],
+        }
+        self.commands[command_name] = command_info
+        for alias in aliases or []:
+            alias_key = sanitize_extension_key(alias)
+            if alias_key and alias_key != command_name:
+                self.command_aliases[alias_key] = command_name
+                command_info["aliases"].append(alias_key)
+        ext = self.extensions.get(command_info["extension_id"])
+        if ext is not None:
+            ext["commands"].append(command_name)
+        return command_name
+
+    def register_page(self, extension_id, slug, title, renderer, description=""):
+        if not callable(renderer):
+            raise TypeError("renderer must be callable")
+        page_id = self.make_page_id(extension_id, slug)
+        page_info = {
+            "extension_id": sanitize_extension_key(extension_id),
+            "slug": sanitize_extension_key(slug, "page"),
+            "page_id": page_id,
+            "title": str(title or page_id),
+            "renderer": renderer,
+            "description": str(description or "").strip(),
+        }
+        self.pages[page_id] = page_info
+        ext = self.extensions.get(page_info["extension_id"])
+        if ext is not None:
+            ext["pages"].append(page_id)
+        return page_id
+
+    def _load_extension_from_path(self, path):
+        module_name = f"verx_extension_{sanitize_extension_key(os.path.splitext(os.path.basename(path))[0])}_{abs(hash(path))}"
+        spec = importlib.util.spec_from_file_location(module_name, path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError("module spec could not be created")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        manifest = getattr(module, "EXTENSION_INFO", {})
+        if not isinstance(manifest, dict):
+            manifest = {}
+        extension_id = sanitize_extension_key(manifest.get("id") or os.path.splitext(os.path.basename(path))[0])
+        api = VerxExtensionAPI(self, extension_id, manifest)
+        self.register_extension(extension_id, manifest, api, path)
+        register = getattr(module, "register", None)
+        if not callable(register):
+            raise RuntimeError("register(api) が定義されていません")
+        register(api)
+
+    def reload_extensions(self):
+        self.commands = {}
+        self.command_aliases = {}
+        self.pages = {}
+        self.extensions = {}
+        self.load_errors = []
+        self.ensure_extension_directories()
+        for path in self.iter_extension_files():
+            try:
+                self._load_extension_from_path(path)
+            except Exception as e:
+                self.load_errors.append({"path": path, "error": str(e)})
+        return {
+            "extensions": len(self.extensions),
+            "commands": len(self.commands),
+            "pages": len(self.pages),
+            "errors": len(self.load_errors),
+        }
+
+    def execute_command(self, cmd, arg=""):
+        key = sanitize_extension_key(cmd)
+        key = self.command_aliases.get(key, key)
+        info = self.commands.get(key)
+        if not info:
+            return False
+        ext = self.extensions.get(info["extension_id"])
+        api = ext.get("api") if ext else None
+        try:
+            result = info["handler"](api, str(arg or "").strip())
+            if isinstance(result, str) and result.strip():
+                api.show_message(result)
+            return True
+        except Exception as e:
+            self.load_errors.append({
+                "path": ext.get("source_path", "") if ext else "",
+                "error": f"command:{key}: {e}",
+            })
+            if api:
+                api.show_message(f"拡張コマンドエラー: {key} / {e}", 5000)
+            return True
+
+    def resolve_page(self, qurl):
+        if not isinstance(qurl, QUrl):
+            return None
+        if qurl.scheme().lower() != "verx":
+            return None
+        host = qurl.host().strip().lower()
+        if host not in ("extension", "ext"):
+            return None
+        path = str(qurl.path() or "").strip("/")
+        if not path:
+            return None
+        parts = [sanitize_extension_key(x) for x in path.split("/") if str(x).strip()]
+        if len(parts) < 2:
+            return None
+        page_id = self.make_page_id(parts[0], parts[1])
+        return self.pages.get(page_id)
+
+    def open_extension_page(self, page_id, new_tab=True):
+        page = self.pages.get(str(page_id or "").strip().lower())
+        if page is None:
+            return False
+        qurl = QUrl(f"verx://extension/{page['page_id']}")
+        tab_index = None
+        if new_tab:
+            browser = self.main_window._make_browser(is_private=False)
+            tab_index = self.main_window.tabs.addTab(browser, page["title"])
+            self.main_window.tabs.setCurrentIndex(tab_index)
+            browser.setProperty("verx_base_title", page["title"])
+            self.main_window._connect_browser_signals(browser, track_history=False)
+            self.main_window._touch_tab_activity(browser)
+        else:
+            browser = self.main_window.tabs.currentWidget()
+            if not browser:
+                return False
+        self.render_extension_page(browser, qurl, page)
+        self.main_window.save_session(dirty=True)
+        return tab_index if new_tab else True
+
+    def render_extension_page(self, browser, qurl, page_info=None):
+        page = page_info or self.resolve_page(qurl)
+        if page is None:
+            return False
+        ext = self.extensions.get(page["extension_id"])
+        api = ext.get("api") if ext else None
+        query_items = {}
+        try:
+            for item in qurl.query().split("&"):
+                if "=" not in item:
+                    continue
+                key, value = item.split("=", 1)
+                query_items[unquote_plus(key)] = unquote_plus(value)
+        except Exception:
+            query_items = {}
+        html_body = page["renderer"](api, query_items)
+        html_text = str(html_body or "").strip()
+        if "<html" not in html_text.lower():
+            html_text = f"""<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <title>{html.escape(page['title'])}</title>
+</head>
+<body>{html_text}</body>
+</html>"""
+        browser.setHtml(html_text, qurl)
+        return True
+
+    def build_api_home_html(self):
+        def esc(value):
+            return html.escape(str(value or ""))
+
+        extension_rows = []
+        for ext_id in sorted(self.extensions.keys()):
+            item = self.extensions[ext_id]
+            page_links = "".join(
+                f'<li><a href="verx://extension/{esc(page_id)}">{esc(self.pages[page_id]["title"])}</a></li>'
+                for page_id in item.get("pages", [])
+                if page_id in self.pages
+            ) or "<li>なし</li>"
+            command_rows = "".join(
+                f"<li><code>:{esc(name)}</code> {esc(self.commands[name].get('description', ''))}</li>"
+                for name in item.get("commands", [])
+                if name in self.commands
+            ) or "<li>なし</li>"
+            extension_rows.append(
+                f"""
+                <section class="ext-card">
+                  <h2>{esc(item['name'])}</h2>
+                  <p class="meta">ID: <code>{esc(ext_id)}</code> / Version: {esc(item['version'])}</p>
+                  <p>{esc(item['description']) or '説明なし'}</p>
+                  <div class="grid">
+                    <div><h3>Commands</h3><ul>{command_rows}</ul></div>
+                    <div><h3>Pages</h3><ul>{page_links}</ul></div>
+                  </div>
+                </section>
+                """
+            )
+        if not extension_rows:
+            extension_rows.append(
+                """
+                <section class="ext-card">
+                  <h2>拡張なし</h2>
+                  <p><code>VERX/extensions</code> またはユーザーデータ配下の <code>extensions</code> に Python ファイルを置くと読み込まれます。</p>
+                </section>
+                """
+            )
+
+        error_rows = "".join(
+            f"<li><code>{esc(os.path.basename(item.get('path', '')))}</code> - {esc(item.get('error', ''))}</li>"
+            for item in self.load_errors
+        ) or "<li>なし</li>"
+
+        return f"""<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <title>VerX-API</title>
+  <style>
+    :root {{ color-scheme: dark; }}
+    body {{ margin: 0; font-family: 'Segoe UI', sans-serif; background: linear-gradient(135deg, #101826, #17263d); color: #eef4ff; }}
+    main {{ max-width: 1080px; margin: 0 auto; padding: 32px 20px 48px; }}
+    .hero {{ padding: 24px; border-radius: 18px; background: rgba(10, 17, 29, 0.75); border: 1px solid rgba(120, 170, 255, 0.18); }}
+    .hero h1 {{ margin: 0 0 8px; font-size: 32px; }}
+    .hero p {{ margin: 0; color: #c8d7ef; line-height: 1.7; }}
+    .hero code {{ color: #8ed0ff; }}
+    .stats {{ display: flex; gap: 12px; flex-wrap: wrap; margin-top: 18px; }}
+    .pill {{ padding: 8px 12px; border-radius: 999px; background: rgba(142, 208, 255, 0.1); border: 1px solid rgba(142, 208, 255, 0.2); }}
+    .ext-card {{ margin-top: 18px; padding: 20px; border-radius: 16px; background: rgba(7, 12, 22, 0.82); border: 1px solid rgba(255, 255, 255, 0.08); }}
+    .meta {{ color: #9fb6d7; }}
+    .grid {{ display: grid; gap: 20px; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }}
+    h2, h3 {{ margin-bottom: 8px; }}
+    ul {{ margin-top: 10px; padding-left: 18px; }}
+    a {{ color: #8ed0ff; }}
+    code {{ background: rgba(255,255,255,0.08); padding: 2px 6px; border-radius: 6px; }}
+  </style>
+</head>
+<body>
+  <main>
+    <section class="hero">
+      <h1>VerX-API</h1>
+      <p>VerX の拡張機能 API です。URLバーで <code>:api</code> または <code>verx://api</code> を開くと、読み込み済みの拡張と拡張ページを確認できます。</p>
+      <div class="stats">
+        <div class="pill">Extensions: {len(self.extensions)}</div>
+        <div class="pill">Commands: {len(self.commands)}</div>
+        <div class="pill">Pages: {len(self.pages)}</div>
+        <div class="pill">Errors: {len(self.load_errors)}</div>
+      </div>
+    </section>
+    {''.join(extension_rows)}
+    <section class="ext-card">
+      <h2>Load Errors</h2>
+      <ul>{error_rows}</ul>
+    </section>
+  </main>
+</body>
+</html>"""
 
 # ============================================================
 # メインウィンドウ
@@ -6394,6 +7237,7 @@ class MainWindow(QMainWindow):
         self.page_load_progress.hide()
         self.status_bar.addPermanentWidget(self.page_load_progress)
         self._browser_load_state = {}
+        self.verx_api = VerxApiManager(self)
         self._notify_json_db_migration_result()
 
         if not self.show_status_bar_setting:
@@ -6404,6 +7248,9 @@ class MainWindow(QMainWindow):
 
         # --- Developer Tools ---
         self.dev_tools_view = None
+
+        self._report_startup_progress(88, "VerX-API を読み込み中...")
+        self.reload_verx_extensions(show_status=False)
 
         # セッション復元 or 新規タブ
         self._report_startup_progress(90, "タブを復元中...")
@@ -6644,7 +7491,7 @@ class MainWindow(QMainWindow):
         tools_menu.addAction(translate_action)
 
         site_rule_center_action = QAction(qta.icon('fa5s.user-cog'), "サイトルールセンター", self)
-        site_rule_center_action.triggered.connect(self.open_site_rule_center_dialog)
+        site_rule_center_action.triggered.connect(self.open_site_rule_panel)
         tools_menu.addAction(site_rule_center_action)
 
         site_perm_action = QAction(qta.icon('fa5s.user-shield'), "サイト権限マネージャ", self)
@@ -6761,6 +7608,10 @@ class MainWindow(QMainWindow):
         verx_home_action.triggered.connect(self.open_verx_home)
         tools_menu.addAction(verx_home_action)
 
+        extension_manager_action = QAction(qta.icon('fa5s.puzzle-piece'), "拡張機能マネージャー", self)
+        extension_manager_action.triggered.connect(self.open_extension_manager_dialog)
+        tools_menu.addAction(extension_manager_action)
+
         reading_list_action = QAction(qta.icon('fa5s.book-reader'), "リーディングリストを開く (Ctrl+Alt+L)", self)
         reading_list_action.triggered.connect(self.show_reading_list_dialog)
         tools_menu.addAction(reading_list_action)
@@ -6848,6 +7699,10 @@ class MainWindow(QMainWindow):
         help_action = QAction(qta.icon('fa5s.question-circle'), "ヘルプ", self)
         help_action.triggered.connect(self.open_verx_help)
         self.main_menu.addAction(help_action)
+
+        extension_manager_action = QAction(qta.icon('fa5s.puzzle-piece'), "拡張機能マネージャー", self)
+        extension_manager_action.triggered.connect(self.open_extension_manager_dialog)
+        self.main_menu.addAction(extension_manager_action)
 
         about_action = QAction(qta.icon('fa5s.info-circle'), "VERXについて", self)
         about_action.triggered.connect(lambda: self.open_settings_dialog(open_to_tab="about"))
@@ -8288,7 +9143,7 @@ class MainWindow(QMainWindow):
         site_clear_action.triggered.connect(lambda: run_on_tab(self.clear_current_site_preferences))
 
         site_rule_center_action = context_menu.addAction(qta.icon('fa5s.user-cog'), "サイトルールセンター")
-        site_rule_center_action.triggered.connect(lambda: run_on_tab(self.open_site_rule_center_dialog))
+        site_rule_center_action.triggered.connect(lambda: run_on_tab(self.open_site_rule_panel))
 
         host = self._site_key_from_qurl(browser.url())
         notif_enabled = bool(self.site_preferences.get(host, {}).get("notifications_enabled", True))
@@ -8488,7 +9343,7 @@ class MainWindow(QMainWindow):
         elif action == "open_workspaces":
             self.show_workspace_manager_dialog()
         elif action == "open_site_rule_center":
-            self.open_site_rule_center_dialog()
+            self.open_site_rule_panel()
         elif action == "open_reading_list":
             self.show_reading_list_dialog()
         elif action == "add_reading":
@@ -11039,6 +11894,7 @@ class MainWindow(QMainWindow):
         help_text = help_header + (
             ":help\n"
             ":guide\n"
+            ":api / :ext / :ext-reload / :ext-list / :ext-manage\n"
             ":tools / :notes / :downloads / :downloads-clear / :downloads-clear-completed / :downloads-clear-failed / :downloads-retry-failed\n"
             ":downloads-filter <all|active|completed|failed|cancelled> / :downloads-search <query> / :downloads-filter-reset / :downloads-summary\n"
             ":dashboard / :home / :home-customize / :palette\n"
@@ -11255,6 +12111,21 @@ class MainWindow(QMainWindow):
         if cmd in ("guide", "manual", "help-center"):
             self.open_verx_help()
             return True
+        if cmd in ("api", "ext", "extensions"):
+            self.open_verx_api_home()
+            return True
+        if cmd in ("ext-reload", "api-reload", "reload-ext"):
+            self.reload_verx_extensions(show_status=True)
+            return True
+        if cmd in ("ext-list", "api-list"):
+            if not self.verx_api.extensions:
+                self.status_bar.showMessage("VerX-API: 読み込み済み拡張はありません", 3500)
+            else:
+                self.status_bar.showMessage("VerX-API: " + ", ".join(sorted(self.verx_api.extensions.keys())), 5000)
+            return True
+        if cmd in ("ext-manage", "api-manage", "extmgr"):
+            self.open_extension_manager_dialog()
+            return True
         if cmd == "tools":
             self.open_tools_panel()
             return True
@@ -11321,7 +12192,7 @@ class MainWindow(QMainWindow):
             self.open_site_permissions_dialog()
             return True
         if cmd in ("site-rules", "siterules", "rule-center", "site-center"):
-            self.open_site_rule_center_dialog()
+            self.open_site_rule_panel()
             return True
         if cmd in ("tabsleep", "sleep-tabs"):
             v = arg.strip().lower()
@@ -11681,6 +12552,8 @@ class MainWindow(QMainWindow):
             else:
                 self.status_bar.showMessage(f"エクスポートフォルダ: {export_dir}", 3500)
             return True
+        if self.verx_api.execute_command(cmd, arg):
+            return True
         if cmd == "today":
             now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             QApplication.clipboard().setText(now)
@@ -11797,6 +12670,39 @@ class MainWindow(QMainWindow):
         self.splitter.setSizes([850, 350])
         tools_panel = self.side_panel.ensure_tools_panel()
         self.side_panel.panel_tabs.setCurrentWidget(tools_panel)
+
+    def reload_verx_extensions(self, show_status=True):
+        summary = self.verx_api.reload_extensions()
+        if show_status and hasattr(self, "status_bar") and self.status_bar:
+            self.status_bar.showMessage(
+                f"VerX-API: ext={summary['extensions']} cmd={summary['commands']} page={summary['pages']} err={summary['errors']}",
+                5000,
+            )
+        if hasattr(self, "side_panel") and getattr(self.side_panel, "tools_panel", None):
+            try:
+                self.side_panel.tools_panel.refresh_extension_summary()
+            except Exception:
+                pass
+        return summary
+
+    def open_verx_api_home(self):
+        browser = self.tabs.currentWidget()
+        if not browser:
+            return
+        browser.setHtml(self.verx_api.build_api_home_html(), QUrl("verx://api"))
+        self.save_session(dirty=True)
+
+    def open_extension_manager_dialog(self):
+        dialog = ExtensionManagerDialog(self, self)
+        dialog.exec()
+
+    def open_site_rule_panel(self):
+        self.side_panel_visible = True
+        self.side_panel.show()
+        self.splitter.setSizes([820, 380])
+        if hasattr(self.side_panel, "site_rule_panel") and self.side_panel.site_rule_panel:
+            self.side_panel.site_rule_panel.load_current_site()
+            self.side_panel.panel_tabs.setCurrentWidget(self.side_panel.site_rule_panel)
 
     def toggle_reader_mode(self):
         if not self.require_tool_feature('reader_mode', "リーダーモード"):
@@ -12338,6 +13244,19 @@ class MainWindow(QMainWindow):
             self.status_bar.showMessage("ローカルPDFを外部アプリで開きました", 2600)
         return opened
 
+    def _handle_verx_api_route(self, browser, qurl):
+        if not browser or not isinstance(qurl, QUrl):
+            return False
+        if qurl.scheme().lower() != "verx":
+            return False
+        host = qurl.host().strip().lower()
+        if host == "api":
+            browser.setHtml(self.verx_api.build_api_home_html(), QUrl("verx://api"))
+            return True
+        if host in ("extension", "ext") and self.verx_api.resolve_page(qurl):
+            return self.verx_api.render_extension_page(browser, qurl)
+        return False
+
     # ============================================================
     # タブとナビゲーション
     # ============================================================
@@ -12378,6 +13297,7 @@ class MainWindow(QMainWindow):
         browser.urlChanged.connect(lambda url, b=browser: self.update_url_bar(url, b))
         browser.urlChanged.connect(lambda url, b=browser: self.update_status_url(url, b))
         browser.urlChanged.connect(lambda url, b=browser: self.apply_site_preferences(b, url))
+        browser.urlChanged.connect(lambda url, b=browser: self._handle_verx_api_route(b, url))
         browser.urlChanged.connect(lambda url, b=browser: self.apply_automation_rules(b, url, only_if_current=True))
         browser.urlChanged.connect(lambda _url, b=browser: self._touch_tab_activity(b))
         browser.urlChanged.connect(lambda _url: self.save_session(dirty=True))
@@ -12396,6 +13316,18 @@ class MainWindow(QMainWindow):
             qurl = QUrl.fromUserInput(qurl)
         elif not isinstance(qurl, QUrl):
             qurl = QUrl(self.new_tab_url)
+        if qurl.scheme().lower() == "verx" and qurl.host().strip().lower() == "api":
+            browser = self._make_browser(is_private=False)
+            i = self.tabs.addTab(browser, "VerX-API")
+            self.tabs.setCurrentIndex(i)
+            browser.setProperty("verx_base_title", "VerX-API")
+            self._connect_browser_signals(browser, track_history=False)
+            self._touch_tab_activity(browser)
+            browser.setHtml(self.verx_api.build_api_home_html(), QUrl("verx://api"))
+            self.save_session(dirty=True)
+            return i
+        if self.verx_api.resolve_page(qurl):
+            return self.verx_api.open_extension_page(self.verx_api.resolve_page(qurl)["page_id"], new_tab=True)
         if self._is_verx_home_url(qurl):
             self.open_verx_home()
             return
@@ -12433,6 +13365,7 @@ class MainWindow(QMainWindow):
         browser.page().titleChanged.connect(lambda title, b=browser: self.handle_private_title_change(title, b))
         browser.urlChanged.connect(lambda url, b=browser: self.update_url_bar(url, b))
         browser.urlChanged.connect(lambda url, b=browser: self.update_status_url(url, b))
+        browser.urlChanged.connect(lambda url, b=browser: self._handle_verx_api_route(b, url))
         browser.loadStarted.connect(lambda b=browser: self._on_browser_load_started(b))
         browser.loadProgress.connect(lambda value, b=browser: self._on_browser_load_progress(value, b))
         browser.loadFinished.connect(lambda ok, b=browser: self._on_browser_load_finished(ok, b))
@@ -12476,6 +13409,11 @@ class MainWindow(QMainWindow):
                         if tab_index != i:
                             self.tabs.widget(tab_index).findText("")
                     self.find_text(self.find_widget.find_input.text())
+                if hasattr(self, "side_panel") and hasattr(self.side_panel, "site_rule_panel"):
+                    try:
+                        self.side_panel.site_rule_panel.load_current_site()
+                    except Exception:
+                        pass
                 self._refresh_load_ui_for_current_tab()
 
     def close_current_tab(self, i):
@@ -12775,6 +13713,13 @@ class MainWindow(QMainWindow):
                 return
             if host == "help":
                 self.open_verx_help()
+                return
+            if host == "api":
+                self.open_verx_api_home()
+                return
+            if host in ("extension", "ext") and self.verx_api.resolve_page(custom_qurl):
+                self.verx_api.render_extension_page(browser, custom_qurl)
+                self.save_session(dirty=True)
                 return
 
         if self.execute_url_command(url_text):
