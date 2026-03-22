@@ -31,7 +31,7 @@ from urllib.request import Request, urlopen
 
 import qtawesome as qta
 from PySide6 import __version__ as PySide6Version
-from PySide6.QtCore import QUrl, QSize, Qt, QStandardPaths, Signal, QTimer, QPropertyAnimation, QRect, QEvent, QThread
+from PySide6.QtCore import QUrl, QSize, Qt, QStandardPaths, Signal, QTimer, QPropertyAnimation, QRect, QEvent, QThread, QPoint
 from PySide6.QtWidgets import (QApplication, QMainWindow, QToolBar,
                                QLineEdit, QTabWidget, QVBoxLayout, QWidget,
                                QDialog, QDialogButtonBox, QFormLayout, QMenu, QFileDialog,
@@ -1055,7 +1055,7 @@ UI_TEXT_PAIRS = [
     ("🌐 <b>i18n強化</b> - 日本語/英語の表示を広範囲で統一<br>", "🌐 <b>Improved i18n</b> - More consistent Japanese/English localization<br>"),
     ("🧭 <b>初回セットアップウィザード</b> - Next/Back形式で初期設定を案内<br>", "🧭 <b>First-run Setup Wizard</b> - Guided initial setup with Next/Back flow<br>"),
     ("技術情報", "Technical Information"),
-    ("v0.9.2の新機能", "New in v0.9.2"),
+    ("v0.9.3の新機能", "New in v0.9.3"),
     ("最新の新機能", "Latest Features"),
     ("クレジットとライセンス", "Credits and License"),
     ("キーボードショートカット", "Keyboard Shortcuts"),
@@ -4980,6 +4980,10 @@ class SettingsDialog(QDialog):
         self.javascript_enabled_checkbox.setChecked(self.settings.get('javascript_enabled', True))
         privacy_layout.addWidget(self.javascript_enabled_checkbox)
 
+        self.mouse_gestures_enabled_checkbox = QCheckBox("右クリックドラッグのマウスジェスチャーを有効化")
+        self.mouse_gestures_enabled_checkbox.setChecked(self.settings.get('mouse_gestures_enabled', True))
+        privacy_layout.addWidget(self.mouse_gestures_enabled_checkbox)
+
         self.user_agent_mode_combo = QComboBox()
         for mode_key, pair in USER_AGENT_PRESETS.items():
             self.user_agent_mode_combo.addItem(pair[0], mode_key)
@@ -5213,6 +5217,7 @@ class SettingsDialog(QDialog):
             'startup_splash_custom': sanitize_startup_splash_custom(self.startup_splash_custom),
             'do_not_track': self.do_not_track_checkbox.isChecked(),
             'javascript_enabled': self.javascript_enabled_checkbox.isChecked(),
+            'mouse_gestures_enabled': self.mouse_gestures_enabled_checkbox.isChecked(),
             'user_agent_mode': normalize_user_agent_mode(self.user_agent_mode_combo.currentData()),
             'user_agent_custom': sanitize_custom_user_agent(self.user_agent_custom_input.text()),
             'tool_feature_flags': {
@@ -5707,12 +5712,17 @@ class WebEngineView(QWebEngineView):
     loadFinishedSignal = Signal(dict)
     download_item_created = Signal(object, str)
     _handled_download_items = set()
+    GESTURE_TRIGGER_DISTANCE = 80
 
     def __init__(self, is_private=False, download_panel=None, main_window=None, parent=None):
         super().__init__(parent)
         self.is_private = is_private
         self.download_panel = download_panel
         self.main_window = main_window
+        self._gesture_origin = QPoint()
+        self._gesture_path = []
+        self._gesture_active = False
+        self._suppress_context_menu_once = False
         self.auto_refresh_timer = QTimer(self)
         self.auto_refresh_timer.timeout.connect(self.reload)
 
@@ -5739,6 +5749,110 @@ class WebEngineView(QWebEngineView):
                 "url": self.url().toString(),
                 "title": self.page().title()
             })
+
+    def _mouse_gestures_enabled(self):
+        return bool(getattr(self.main_window, "mouse_gestures_enabled", True))
+
+    def _owns_widget(self, widget):
+        if widget is None or not isinstance(widget, QWidget):
+            return False
+        return widget is self or self.isAncestorOf(widget)
+
+    def _append_gesture_direction(self, pos):
+        delta = pos - self._gesture_origin
+        if delta.manhattanLength() < self.GESTURE_TRIGGER_DISTANCE:
+            return
+        if abs(delta.x()) >= abs(delta.y()):
+            direction = "R" if delta.x() > 0 else "L"
+        else:
+            direction = "D" if delta.y() > 0 else "U"
+        if not self._gesture_path or self._gesture_path[-1] != direction:
+            self._gesture_path.append(direction)
+            self._gesture_origin = QPoint(pos)
+
+    def _trigger_mouse_gesture(self):
+        if not self.main_window or not self._gesture_path:
+            return False
+        sequence = "".join(self._gesture_path)
+        action = sequence[:1]
+        if action == "L":
+            if self.history().canGoBack():
+                self.back()
+                self.main_window.status_bar.showMessage("マウスジェスチャー: 戻る", 1800)
+            else:
+                self.main_window.status_bar.showMessage("戻れるページがありません", 1800)
+            return True
+        if action == "R":
+            if self.history().canGoForward():
+                self.forward()
+                self.main_window.status_bar.showMessage("マウスジェスチャー: 進む", 1800)
+            else:
+                self.main_window.status_bar.showMessage("進めるページがありません", 1800)
+            return True
+        return False
+
+    def _handle_gesture_press(self, pos):
+        self._gesture_origin = QPoint(pos)
+        self._gesture_path = []
+        self._gesture_active = True
+        self._suppress_context_menu_once = False
+
+    def _handle_gesture_move(self, pos, buttons):
+        if self._gesture_active and (buttons & Qt.MouseButton.RightButton):
+            self._append_gesture_direction(QPoint(pos))
+
+    def _handle_gesture_release(self):
+        gesture_triggered = False
+        if self._gesture_active:
+            gesture_triggered = self._trigger_mouse_gesture()
+            self._suppress_context_menu_once = gesture_triggered
+        self._gesture_active = False
+        self._gesture_path = []
+        return gesture_triggered
+
+    def route_mouse_gesture_event(self, watched, event):
+        if not self._mouse_gestures_enabled() or not self._owns_widget(watched):
+            return False
+        event_type = event.type()
+        if event_type == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.RightButton:
+            self._handle_gesture_press(event.position().toPoint())
+            return False
+        if event_type == QEvent.Type.MouseMove:
+            self._handle_gesture_move(event.position().toPoint(), event.buttons())
+            return False
+        if event_type == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.RightButton:
+            return self._handle_gesture_release()
+        if event_type == QEvent.Type.ContextMenu and self._suppress_context_menu_once:
+            self._suppress_context_menu_once = False
+            return True
+        return False
+
+    def mousePressEvent(self, event):
+        if (
+            self._mouse_gestures_enabled()
+            and event.button() == Qt.MouseButton.RightButton
+        ):
+            self._handle_gesture_press(event.position().toPoint())
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        self._handle_gesture_move(event.position().toPoint(), event.buttons())
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        gesture_triggered = False
+        if self._gesture_active and event.button() == Qt.MouseButton.RightButton:
+            gesture_triggered = self._handle_gesture_release()
+        super().mouseReleaseEvent(event)
+        if gesture_triggered:
+            event.accept()
+
+    def contextMenuEvent(self, event):
+        if self._suppress_context_menu_once:
+            self._suppress_context_menu_once = False
+            event.accept()
+            return
+        super().contextMenuEvent(event)
 
     def _download_is_finished(self, download_item):
         try:
@@ -8346,6 +8460,7 @@ class MainWindow(QMainWindow):
         self.startup_splash_custom = default_startup_splash_custom()
         self.do_not_track = False
         self.javascript_enabled = True
+        self.mouse_gestures_enabled = True
         self.user_agent_mode = "default"
         self.user_agent_custom = ""
         self.default_user_agent = ""
@@ -8778,213 +8893,223 @@ class MainWindow(QMainWindow):
         # Tools Menu
         tools_menu = self.main_menu.addMenu("ツール")
         tools_menu.setIcon(qta.icon('fa5s.tools'))
+        page_tools_menu = tools_menu.addMenu("ページ操作")
+        page_tools_menu.setIcon(qta.icon('fa5s.globe'))
+        save_share_menu = tools_menu.addMenu("保存・共有")
+        save_share_menu.setIcon(qta.icon('fa5s.share-alt'))
+        tab_view_menu = tools_menu.addMenu("タブ・表示")
+        tab_view_menu.setIcon(qta.icon('fa5s.window-maximize'))
+        library_menu = tools_menu.addMenu("ライブラリ")
+        library_menu.setIcon(qta.icon('fa5s.book'))
+        workspace_tools_menu = tools_menu.addMenu("ワークスペース")
+        workspace_tools_menu.setIcon(qta.icon('fa5s.layer-group'))
+        manage_tools_menu = tools_menu.addMenu("管理・分析")
+        manage_tools_menu.setIcon(qta.icon('fa5s.cogs'))
 
         find_action = QAction(qta.icon('fa5s.search'), "ページ内検索...", self)
         find_action.triggered.connect(self.show_find_widget)
-        tools_menu.addAction(find_action)
+        page_tools_menu.addAction(find_action)
 
         dev_tools_action = QAction(qta.icon('fa5s.code'), "開発者ツール", self)
         dev_tools_action.triggered.connect(self.open_dev_tools)
-        tools_menu.addAction(dev_tools_action)
+        page_tools_menu.addAction(dev_tools_action)
 
-        tools_menu.addSeparator()
+        page_tools_menu.addSeparator()
 
         screenshot_action = QAction(qta.icon('fa5s.camera'), "スクリーンショット", self)
         screenshot_action.triggered.connect(self.take_screenshot)
-        tools_menu.addAction(screenshot_action)
+        page_tools_menu.addAction(screenshot_action)
 
         view_source_action = QAction(qta.icon('fa5s.file-code'), "ページソース表示", self)
         view_source_action.triggered.connect(self.view_page_source)
-        tools_menu.addAction(view_source_action)
+        page_tools_menu.addAction(view_source_action)
 
         translate_action = QAction(qta.icon('fa5s.language'), "ページ翻訳", self)
         translate_action.triggered.connect(self.translate_page)
-        tools_menu.addAction(translate_action)
+        page_tools_menu.addAction(translate_action)
 
         site_rule_center_action = QAction(qta.icon('fa5s.user-cog'), "サイトルールセンター", self)
         site_rule_center_action.triggered.connect(self.open_site_rule_panel)
-        tools_menu.addAction(site_rule_center_action)
+        manage_tools_menu.addAction(site_rule_center_action)
 
         site_perm_action = QAction(qta.icon('fa5s.user-shield'), "サイト権限マネージャ", self)
         site_perm_action.triggered.connect(self.open_site_permissions_dialog)
-        tools_menu.addAction(site_perm_action)
+        manage_tools_menu.addAction(site_perm_action)
 
         automation_action = QAction(qta.icon('fa5s.cogs'), "ルール自動化", self)
         automation_action.triggered.connect(self.open_automation_rules_dialog)
-        tools_menu.addAction(automation_action)
+        manage_tools_menu.addAction(automation_action)
 
         copy_url_action = QAction(qta.icon('fa5s.copy'), "ページURLをコピー", self)
         copy_url_action.triggered.connect(self.copy_page_url)
-        tools_menu.addAction(copy_url_action)
+        save_share_menu.addAction(copy_url_action)
 
         copy_title_url_action = QAction(qta.icon('fa5s.share-alt'), "タイトル + URLをコピー", self)
         copy_title_url_action.triggered.connect(self.copy_page_title_and_url)
-        tools_menu.addAction(copy_title_url_action)
+        save_share_menu.addAction(copy_title_url_action)
 
         save_html_action = QAction(qta.icon('fa5s.file-alt'), "HTMLとして保存", self)
         save_html_action.triggered.connect(self.save_current_page_html)
-        tools_menu.addAction(save_html_action)
+        save_share_menu.addAction(save_html_action)
 
         save_pdf_action = QAction(qta.icon('fa5s.file-pdf'), "PDFとして保存", self)
         save_pdf_action.triggered.connect(self.save_current_page_pdf)
-        tools_menu.addAction(save_pdf_action)
+        save_share_menu.addAction(save_pdf_action)
 
-        tools_menu.addSeparator()
+        save_share_menu.addSeparator()
 
         reader_mode_action = QAction(qta.icon('fa5s.book-open'), "リーダーモード切替", self)
         reader_mode_action.triggered.connect(self.toggle_reader_mode)
-        tools_menu.addAction(reader_mode_action)
+        page_tools_menu.addAction(reader_mode_action)
 
         md_link_action = QAction(qta.icon('fa5s.link'), "Markdownリンクをコピー", self)
         md_link_action.triggered.connect(self.copy_page_markdown_link)
-        tools_menu.addAction(md_link_action)
+        save_share_menu.addAction(md_link_action)
 
         snapshot_action = QAction(qta.icon('fa5s.camera-retro'), "ページスナップショット保存", self)
         snapshot_action.triggered.connect(self.capture_page_snapshot)
-        tools_menu.addAction(snapshot_action)
+        save_share_menu.addAction(snapshot_action)
 
         snapshots_list_action = QAction(qta.icon('fa5s.images'), "スナップショット管理を開く", self)
         snapshots_list_action.triggered.connect(self.show_snapshot_dialog)
-        tools_menu.addAction(snapshots_list_action)
+        library_menu.addAction(snapshots_list_action)
 
         zoom_in_action = QAction(qta.icon('fa5s.search-plus'), "拡大", self)
         zoom_in_action.triggered.connect(self.zoom_in)
-        tools_menu.addAction(zoom_in_action)
+        tab_view_menu.addAction(zoom_in_action)
 
         zoom_out_action = QAction(qta.icon('fa5s.search-minus'), "縮小", self)
         zoom_out_action.triggered.connect(self.zoom_out)
-        tools_menu.addAction(zoom_out_action)
+        tab_view_menu.addAction(zoom_out_action)
 
         reset_zoom_action = QAction("ズームをリセット", self)
         reset_zoom_action.triggered.connect(self.reset_zoom)
-        tools_menu.addAction(reset_zoom_action)
-
-        tools_menu.addSeparator()
+        tab_view_menu.addAction(reset_zoom_action)
 
         auto_refresh_action = QAction(qta.icon('fa5s.sync-alt'), "自動更新タイマー...", self)
         auto_refresh_action.triggered.connect(self.show_auto_refresh_dialog)
-        tools_menu.addAction(auto_refresh_action)
+        tab_view_menu.addAction(auto_refresh_action)
 
         pin_action = QAction(qta.icon('fa5s.thumbtack'), "タブをピン留め/解除", self)
         pin_action.triggered.connect(self.pin_current_tab)
-        tools_menu.addAction(pin_action)
+        tab_view_menu.addAction(pin_action)
 
         duplicate_tab_action = QAction(qta.icon('fa5s.clone'), "現在タブを複製 (Ctrl+Shift+D)", self)
         duplicate_tab_action.triggered.connect(self.duplicate_current_tab)
-        tools_menu.addAction(duplicate_tab_action)
+        tab_view_menu.addAction(duplicate_tab_action)
 
         reload_all_action = QAction(qta.icon('fa5s.sync'), "全タブを再読み込み", self)
         reload_all_action.triggered.connect(self.reload_all_tabs)
-        tools_menu.addAction(reload_all_action)
+        tab_view_menu.addAction(reload_all_action)
 
         mute_all_action = QAction(qta.icon('fa5s.volume-mute'), "全タブをミュート", self)
         mute_all_action.triggered.connect(self.mute_all_tabs)
-        tools_menu.addAction(mute_all_action)
+        tab_view_menu.addAction(mute_all_action)
 
         unmute_all_action = QAction(qta.icon('fa5s.volume-up'), "全タブのミュート解除", self)
         unmute_all_action.triggered.connect(self.unmute_all_tabs)
-        tools_menu.addAction(unmute_all_action)
+        tab_view_menu.addAction(unmute_all_action)
 
         command_help_action = QAction(qta.icon('fa5s.terminal'), "URLコマンドヘルプ", self)
         command_help_action.triggered.connect(self.show_url_command_help)
-        tools_menu.addAction(command_help_action)
+        manage_tools_menu.addAction(command_help_action)
 
         profile_manage_action = QAction(qta.icon('fa5s.user-circle'), "プロファイル管理", self)
         profile_manage_action.triggered.connect(self.open_profile_manager_dialog)
-        tools_menu.addAction(profile_manage_action)
+        manage_tools_menu.addAction(profile_manage_action)
 
-        tools_menu.addSeparator()
+        tab_view_menu.addSeparator()
 
         fullscreen_action = QAction("全画面表示", self)
         fullscreen_action.triggered.connect(self.toggle_fullscreen)
-        tools_menu.addAction(fullscreen_action)
+        tab_view_menu.addAction(fullscreen_action)
 
         shortcuts_action = QAction(qta.icon('fa5s.keyboard'), "キーボードショートカット", self)
         shortcuts_action.triggered.connect(self.show_shortcuts_dialog)
-        tools_menu.addAction(shortcuts_action)
+        tab_view_menu.addAction(shortcuts_action)
 
         tab_manager_action = QAction(qta.icon('fa5s.window-restore'), "タブマネージャー", self)
         tab_manager_action.triggered.connect(self.show_tab_manager_dialog)
-        tools_menu.addAction(tab_manager_action)
+        tab_view_menu.addAction(tab_manager_action)
 
         split_view_action = QAction(qta.icon('fa5s.columns'), "分割ビュー切替 (Ctrl+\\)", self)
         split_view_action.triggered.connect(self.toggle_split_view)
-        tools_menu.addAction(split_view_action)
+        tab_view_menu.addAction(split_view_action)
 
         tools_hub_action = QAction(qta.icon('fa5s.toolbox'), "Tools Hubを開く", self)
         tools_hub_action.triggered.connect(self.open_tools_panel)
-        tools_menu.addAction(tools_hub_action)
+        manage_tools_menu.addAction(tools_hub_action)
 
         verx_home_action = QAction(qta.icon('fa5s.home'), "VerX Homeを開く", self)
         verx_home_action.triggered.connect(self.open_verx_home)
-        tools_menu.addAction(verx_home_action)
+        workspace_tools_menu.addAction(verx_home_action)
 
         extension_manager_action = QAction(qta.icon('fa5s.puzzle-piece'), "拡張機能マネージャー", self)
         extension_manager_action.triggered.connect(self.open_extension_manager_dialog)
-        tools_menu.addAction(extension_manager_action)
+        manage_tools_menu.addAction(extension_manager_action)
 
         reading_list_action = QAction(qta.icon('fa5s.book-reader'), "リーディングリストを開く (Ctrl+Alt+L)", self)
         reading_list_action.triggered.connect(self.show_reading_list_dialog)
-        tools_menu.addAction(reading_list_action)
+        library_menu.addAction(reading_list_action)
 
         add_reading_action = QAction(qta.icon('fa5s.bookmark'), "現在ページをリーディングリストへ追加", self)
         add_reading_action.triggered.connect(self.add_current_to_reading_list)
-        tools_menu.addAction(add_reading_action)
+        library_menu.addAction(add_reading_action)
 
         palette_action = QAction(qta.icon('fa5s.search'), "コマンドパレット (Ctrl+K)", self)
         palette_action.triggered.connect(self.open_command_palette)
-        tools_menu.addAction(palette_action)
+        manage_tools_menu.addAction(palette_action)
 
         download_sort_action = QAction(qta.icon('fa5s.sort-amount-down'), "ダウンロード自動仕分け設定", self)
         download_sort_action.triggered.connect(self.configure_download_auto_sort)
-        tools_menu.addAction(download_sort_action)
+        manage_tools_menu.addAction(download_sort_action)
 
         benchmark_action = QAction(qta.icon('fa5s.tachometer-alt'), "PCベンチマーク (Ctrl+Alt+B)", self)
         benchmark_action.triggered.connect(self.open_benchmark_dialog)
-        tools_menu.addAction(benchmark_action)
+        manage_tools_menu.addAction(benchmark_action)
         stock_action = QAction(qta.icon('fa5s.chart-line'), "株価表示ツール", self)
         stock_action.triggered.connect(self.open_stock_quotes_tool)
-        tools_menu.addAction(stock_action)
+        manage_tools_menu.addAction(stock_action)
         update_action = QAction(qta.icon('fa5s.cloud-download-alt'), "アップデートを確認", self)
         update_action.triggered.connect(lambda: self.check_for_updates(manual=True))
-        tools_menu.addAction(update_action)
+        manage_tools_menu.addAction(update_action)
         bulk_open_action = QAction(qta.icon('fa5s.stream'), "バルクURLオープナー", self)
         bulk_open_action.triggered.connect(self.open_bulk_url_dialog)
-        tools_menu.addAction(bulk_open_action)
+        save_share_menu.addAction(bulk_open_action)
         tab_health_action = QAction(qta.icon('fa5s.heartbeat'), "タブ健全性レポート", self)
         tab_health_action.triggered.connect(self.show_tab_health_report)
-        tools_menu.addAction(tab_health_action)
+        tab_view_menu.addAction(tab_health_action)
         reading_time_action = QAction(qta.icon('fa5s.hourglass-half'), "読了時間インサイト", self)
         reading_time_action.triggered.connect(self.analyze_current_page_read_time)
-        tools_menu.addAction(reading_time_action)
+        page_tools_menu.addAction(reading_time_action)
 
         random_bookmark_action = QAction(qta.icon('fa5s.star'), "ランダムなブックマークを開く", self)
         random_bookmark_action.triggered.connect(self.open_random_bookmark)
-        tools_menu.addAction(random_bookmark_action)
+        library_menu.addAction(random_bookmark_action)
 
         cleanup_tabs_action = QAction(qta.icon('fa5s.broom'), "重複タブを整理", self)
         cleanup_tabs_action.triggered.connect(self.cleanup_duplicate_tabs)
-        tools_menu.addAction(cleanup_tabs_action)
+        tab_view_menu.addAction(cleanup_tabs_action)
 
         tab_roulette_action = QAction(qta.icon('fa5s.dice'), "タブルーレット", self)
         tab_roulette_action.triggered.connect(self.tab_roulette)
-        tools_menu.addAction(tab_roulette_action)
+        tab_view_menu.addAction(tab_roulette_action)
 
         focus_mode_action = QAction(qta.icon('fa5s.bullseye'), "フォーカスモード開始", self)
         focus_mode_action.triggered.connect(self.enter_focus_mode)
-        tools_menu.addAction(focus_mode_action)
+        workspace_tools_menu.addAction(focus_mode_action)
 
         session_report_action = QAction(qta.icon('fa5s.chart-pie'), "セッション分析レポートを作成", self)
         session_report_action.triggered.connect(self.show_session_insight_report)
-        tools_menu.addAction(session_report_action)
+        manage_tools_menu.addAction(session_report_action)
 
         customize_home_action = QAction(qta.icon('fa5s.sliders-h'), "ホームをカスタマイズ", self)
         customize_home_action.triggered.connect(self.customize_verx_home)
-        tools_menu.addAction(customize_home_action)
+        workspace_tools_menu.addAction(customize_home_action)
 
         workspace_manager_action = QAction(qta.icon('fa5s.layer-group'), "ワークスペース管理", self)
         workspace_manager_action.triggered.connect(self.show_workspace_manager_dialog)
-        tools_menu.addAction(workspace_manager_action)
+        workspace_tools_menu.addAction(workspace_manager_action)
 
         # Side Panel
         side_panel_action = QAction(qta.icon('fa5s.columns'), "サイドパネル切替", self)
@@ -9208,6 +9333,7 @@ class MainWindow(QMainWindow):
             )
             self.do_not_track = settings.get('do_not_track', False)
             self.javascript_enabled = settings.get('javascript_enabled', True)
+            self.mouse_gestures_enabled = bool(settings.get('mouse_gestures_enabled', True))
             self.user_agent_mode = normalize_user_agent_mode(settings.get('user_agent_mode', 'default'))
             self.user_agent_custom = sanitize_custom_user_agent(settings.get('user_agent_custom', ''))
             self.onboarding_completed = settings.get('onboarding_completed', False)
@@ -9321,6 +9447,7 @@ class MainWindow(QMainWindow):
             self.download_auto_sort_enabled = False
             self.startup_splash_style = "studio_nosa"
             self.startup_splash_custom = default_startup_splash_custom()
+            self.mouse_gestures_enabled = True
             self.user_agent_mode = "default"
             self.user_agent_custom = ""
             self.tab_sleep_enabled = True
@@ -9355,6 +9482,7 @@ class MainWindow(QMainWindow):
             'startup_splash_custom': sanitize_startup_splash_custom(self.startup_splash_custom),
             'do_not_track': self.do_not_track,
             'javascript_enabled': self.javascript_enabled,
+            'mouse_gestures_enabled': self.mouse_gestures_enabled,
             'user_agent_mode': normalize_user_agent_mode(self.user_agent_mode),
             'user_agent_custom': sanitize_custom_user_agent(self.user_agent_custom),
             'onboarding_completed': self.onboarding_completed,
@@ -10060,6 +10188,7 @@ class MainWindow(QMainWindow):
             'startup_splash_custom': self.startup_splash_custom,
             'do_not_track': self.do_not_track,
             'javascript_enabled': self.javascript_enabled,
+            'mouse_gestures_enabled': self.mouse_gestures_enabled,
             'user_agent_mode': self.user_agent_mode,
             'user_agent_custom': self.user_agent_custom,
             'tool_feature_flags': self.tool_feature_flags,
@@ -10097,6 +10226,7 @@ class MainWindow(QMainWindow):
             )
             self.do_not_track = new_settings['do_not_track']
             self.javascript_enabled = new_settings['javascript_enabled']
+            self.mouse_gestures_enabled = bool(new_settings.get('mouse_gestures_enabled', self.mouse_gestures_enabled))
             self.user_agent_mode = normalize_user_agent_mode(new_settings.get('user_agent_mode', self.user_agent_mode))
             self.user_agent_custom = sanitize_custom_user_agent(new_settings.get('user_agent_custom', self.user_agent_custom))
             self.tool_feature_flags = new_settings.get('tool_feature_flags', DEFAULT_TOOL_FEATURE_FLAGS.copy())
@@ -10197,6 +10327,13 @@ class MainWindow(QMainWindow):
 
     def eventFilter(self, obj, event):
         try:
+            browser = self.tabs.currentWidget() if hasattr(self, "tabs") else None
+            if (
+                browser
+                and isinstance(browser, WebEngineView)
+                and browser.route_mouse_gesture_event(obj, event)
+            ):
+                return True
             if event and event.type() in (QEvent.Type.Show, QEvent.Type.LanguageChange):
                 if isinstance(obj, QWidget):
                     localize_widget_tree(obj, self.language)
