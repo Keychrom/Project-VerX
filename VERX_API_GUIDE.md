@@ -29,6 +29,10 @@ EXTENSION_INFO = {
     "name": "My Extension",
     "version": "1.0.0",
     "description": "説明",
+    "permissions": ["ui.dialog", "ui.menu", "tabs.control", "storage.settings"],
+    "settings": [
+        {"key": "username", "label": "User Name", "type": "text", "default": "VerX"},
+    ],
 }
 
 def register(api):
@@ -40,10 +44,90 @@ def register(api):
 - `api.register_command(name, handler, description="", usage="", aliases=None)`
 - `api.register_page(slug, title, renderer, description="")`
 - `api.show_message(text, timeout=3500)`
+- `api.show_info(title, text)` / `api.show_warning(title, text)` / `api.show_error(title, text)`
+- `api.ask_confirm(title, text, default=False)`
+- `api.ask_text(title, label, default_text="")`
 - `api.open_url(url, new_tab=True, label="Extension")`
-- `api.open_extension_page(slug, new_tab=True)`
+- `api.open_extension_page(slug, new_tab=True, query=None)`
+- `api.make_extension_url(slug="", query=None)`
+- `api.render_html_page(title="", body="", head="", lang="ja")`
 - `api.get_current_tab_info()`
+- `api.list_tabs()` / `api.get_tab_info(index=None)` / `api.switch_tab(index)`
+- `api.close_tab(index=None)` / `api.reload_tab(index=None, hard=False)`
+- `api.navigate_tab(url, index=None)` / `api.set_tab_html(html_text, base_url="about:blank", index=None)`
+- `api.go_back(index=None)` / `api.go_forward(index=None)`
 - `api.get_app_info()`
+- `api.get_manifest()`
+- `api.get_permissions()` / `api.has_permission(name)`
+- `api.get_extension_dir()`
+- `api.get_asset_path(relative_path="")`
+- `api.read_asset_text(relative_path, encoding="utf-8")`
+- `api.get_storage(default=None)` / `api.save_storage(payload)`
+- `api.get_settings_schema()` / `api.get_settings()`
+- `api.get_setting(key, default=None)` / `api.set_setting(key, value)`
+- `api.open_settings_dialog()`
+- `api.select_open_file(title="ファイルを選択", directory="", file_filter="All Files (*.*)")`
+- `api.select_save_file(title="保存先を選択", directory="", file_filter="All Files (*.*)")`
+- `api.select_directory(title="フォルダを選択", directory="")`
+- `api.notify(title, text="", level="info", timeout=5000)`
+- `api.log(message, level="info")`
+- `api.get_logs(limit=50)` / `api.clear_logs()` / `api.open_log_dialog()`
+- `api.get_value(key, default=None)` / `api.set_value(key, value)` / `api.delete_value(key)`
+- `api.list_extensions()` / `api.list_commands()` / `api.list_pages()`
+- `api.execute_command(name, arg="", show_message=False)`
+- `api.on_event(name, handler)` / `api.emit_event(name, payload=None)`
+- `api.add_menu_action(title, handler, menu_path="拡張機能", tooltip="", shortcut="")`
+- `api.add_toolbar_action(title, handler, tooltip="", shortcut="", toolbar_name="拡張")`
+- `api.reload_extensions()` / `api.refresh_api_home()`
+
+## タブ操作
+
+現在の V1 では、拡張から既存タブの状態取得や簡易操作もできます。
+
+```python
+def register(api):
+    def next_tab(ctx, arg):
+        tabs = ctx.list_tabs()
+        if not tabs:
+            return "No tabs"
+        current = ctx.get_current_tab_info()
+        target = (current["index"] + 1) % len(tabs)
+        ctx.switch_tab(target)
+        return f"Switched to tab {target}"
+
+    api.register_command("next-tab-demo", next_tab)
+```
+
+HTML を現在タブへ直接描画する例:
+
+```python
+api.set_tab_html(
+    api.render_html_page("Demo", "<h1>Hello from VerX-API</h1>")
+)
+```
+
+## メニューとツールバー
+
+拡張独自の GUI アクションを追加できます。
+
+```python
+def register(api):
+    def open_dashboard(ctx):
+        ctx.open_extension_page("dashboard")
+
+    api.add_menu_action(
+        "My Dashboard",
+        open_dashboard,
+        menu_path="拡張機能/My Extension",
+        tooltip="サンプルダッシュボードを開きます",
+    )
+
+    api.add_toolbar_action(
+        "Quick Demo",
+        lambda ctx: ctx.open_url("https://example.com"),
+        tooltip="デモページを開きます",
+    )
+```
 
 ## コマンドの作り方
 
@@ -89,6 +173,21 @@ def register(api):
 
 ```text
 verx://extension/my-extension/dashboard
+```
+
+クエリ付き URL を作る場合:
+
+```python
+url = api.make_extension_url("dashboard", {"name": "VerX", "mode": "demo"})
+api.open_extension_page("dashboard", query={"name": "VerX"})
+```
+
+`api.render_html_page(...)` を使うと、HTML 全体のテンプレートを簡単に返せます。
+
+```python
+def page(ctx, params):
+    body = f"<h1>Hello</h1><p>{params.get('name', 'Guest')}</p>"
+    return ctx.render_html_page("My Page", body)
 ```
 
 ## VerX 側の操作
@@ -141,6 +240,120 @@ def renderer(ctx, params):
 
 - `ctx`: VerX-API オブジェクト
 - `params`: URL クエリ文字列を辞書化したもの
+
+## ストレージ
+
+拡張ごとに保存領域を持てます。
+
+```python
+def register(api):
+    api.set_value("count", int(api.get_value("count", 0)) + 1)
+```
+
+辞書ごと保存したい場合:
+
+```python
+state = api.get_storage(default={})
+state["enabled"] = True
+api.save_storage(state)
+```
+
+## manifest の permissions / settings
+
+`permissions` を書いた拡張は、その一覧に含まれる機能だけを使う想定になります。
+省略した場合は V1 互換のため従来どおり動作します。
+
+代表例:
+
+- `ui.dialog`
+- `ui.menu`
+- `ui.toolbar`
+- `tabs.control`
+- `network.open_url`
+- `storage.settings`
+- `files.dialog`
+- `notifications.send`
+
+`settings` は簡易設定画面を自動生成するための定義です。
+
+対応型:
+
+- `text`
+- `bool`
+- `int`
+- `select`
+
+例:
+
+```python
+EXTENSION_INFO = {
+    "id": "demo",
+    "name": "Demo",
+    "permissions": ["storage.settings"],
+    "settings": [
+        {"key": "enabled", "label": "Enabled", "type": "bool", "default": True},
+        {"key": "display_name", "label": "Display Name", "type": "text", "default": "VerX"},
+    ],
+}
+```
+
+## イベント
+
+拡張同士や VerX 本体イベントに反応できます。
+
+```python
+def register(api):
+    def on_ready(ctx, event):
+        ctx.show_message(f"extensions={event['payload'].get('extensions', 0)}")
+
+    api.on_event("extensions-ready", on_ready)
+```
+
+主なイベント:
+
+- `extensions-ready`
+- `command-executed`
+- `page-rendered`
+- `tab-changed`
+- `url-changed`
+- `title-changed`
+- `load-finished`
+- `settings-saved`
+
+任意イベントを送る例:
+
+```python
+api.emit_event("sample-changed", {"value": 123})
+```
+
+## ダイアログ
+
+拡張から簡単な対話 UI を呼べます。
+
+```python
+def register(api):
+    def ask_name(ctx):
+        result = ctx.ask_text("Name", "名前を入力してください", "VerX")
+        if result["accepted"]:
+            ctx.show_info("Hello", f"こんにちは {result['value']}")
+
+    api.add_menu_action("Ask Name", ask_name, menu_path="拡張機能/My Extension")
+```
+
+## ファイル選択とログ
+
+```python
+def register(api):
+    def pick_file(ctx):
+        path = ctx.select_open_file("Open", "", "Text Files (*.txt);;All Files (*.*)")
+        if path:
+            ctx.notify("File Selected", path)
+            ctx.log(f"selected file: {path}")
+
+    api.add_menu_action("Pick File", pick_file, menu_path="拡張機能/My Extension")
+```
+
+ログは `api.open_log_dialog()` で確認できます。
 
 ## すぐ試す方法
 

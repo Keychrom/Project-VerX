@@ -10,7 +10,7 @@ from cx_Freeze import Executable, setup
 MSI_UPGRADE_CODE = "{5D11E2A9-6638-4E53-88E0-51A1F24AE8AB}"
 
 APP_NAME = "VERX"
-APP_VERSION = os.environ.get("VERX_VERSION", "0.9.1")
+APP_VERSION = os.environ.get("VERX_VERSION", "0.9.2")
 APP_DESCRIPTION = "VERX Application"
 APP_PUBLISHER = "Studio Nosa"
 
