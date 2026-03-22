@@ -41,7 +41,7 @@ def register(api):
 
 `register(api)` で利用できる主な API:
 
-- `api.register_command(name, handler, description="", usage="", aliases=None)`
+- `api.register_command(name, handler, description="", usage="", aliases=None, arg_schema=None, completion_provider=None)`
 - `api.register_page(slug, title, renderer, description="")`
 - `api.show_message(text, timeout=3500)`
 - `api.show_info(title, text)` / `api.show_warning(title, text)` / `api.show_error(title, text)`
@@ -61,7 +61,10 @@ def register(api):
 - `api.get_permissions()` / `api.has_permission(name)`
 - `api.get_extension_dir()`
 - `api.get_asset_path(relative_path="")`
+- `api.make_asset_url(relative_path="")`
 - `api.read_asset_text(relative_path, encoding="utf-8")`
+- `api.http_get_text(url, headers=None, timeout=8.0, encoding="utf-8")`
+- `api.http_get_json(url, headers=None, timeout=8.0)`
 - `api.get_storage(default=None)` / `api.save_storage(payload)`
 - `api.get_settings_schema()` / `api.get_settings()`
 - `api.get_setting(key, default=None)` / `api.set_setting(key, value)`
@@ -72,9 +75,12 @@ def register(api):
 - `api.notify(title, text="", level="info", timeout=5000)`
 - `api.log(message, level="info")`
 - `api.get_logs(limit=50)` / `api.clear_logs()` / `api.open_log_dialog()`
+- `api.run_in_background(name, handler, payload=None, notify=True)`
 - `api.get_value(key, default=None)` / `api.set_value(key, value)` / `api.delete_value(key)`
 - `api.list_extensions()` / `api.list_commands()` / `api.list_pages()`
 - `api.execute_command(name, arg="", show_message=False)`
+- `api.get_command_suggestions(prefix="")`
+- `api.parse_command_args(arg, schema)`
 - `api.on_event(name, handler)` / `api.emit_event(name, payload=None)`
 - `api.add_menu_action(title, handler, menu_path="拡張機能", tooltip="", shortcut="")`
 - `api.add_toolbar_action(title, handler, tooltip="", shortcut="", toolbar_name="拡張")`
@@ -133,8 +139,8 @@ def register(api):
 
 ```python
 def register(api):
-    def hello(ctx, arg):
-        text = arg.strip() or "hello"
+    def hello(ctx, params):
+        text = str(params.get("name") or "hello")
         ctx.show_message(text, 3000)
         return f"Executed: {text}"
 
@@ -142,7 +148,10 @@ def register(api):
         "hello",
         hello,
         description="メッセージを表示します",
-        usage=":hello [message]",
+        usage=":hello [name]",
+        arg_schema=[
+            {"name": "name", "type": "str", "default": "VerX", "rest": True}
+        ],
     )
 ```
 
@@ -150,8 +159,55 @@ def register(api):
 
 ```text
 :hello
-:hello VerX-API ready
+:hello VerX Team
 ```
+
+`arg_schema` を指定しない場合、従来どおり `handler(ctx, arg_string)` のまま動きます。
+
+## コマンド補完と structured args
+
+V1 の仕上げとして、拡張コマンドは補完候補と構造化引数を持てます。
+
+```python
+def register(api):
+    def greet(ctx, params):
+        name = str(params.get("name") or "VerX")
+        level = str(params.get("level") or "info")
+        ctx.notify("Greeting", f"{name} さん、ようこそ", level=level)
+        return f"greeted: {name}"
+
+    def greet_completion(ctx, current_arg):
+        current = str(current_arg or "").strip().lower()
+        options = ["VerX", "Developer", "Power User"]
+        return [
+            {"value": item, "description": "name 候補"}
+            for item in options
+            if not current or current in item.lower()
+        ]
+
+    api.register_command(
+        "greet",
+        greet,
+        description="補完付きコマンドの例",
+        usage=":greet [name]",
+        arg_schema=[
+            {"name": "name", "type": "str", "default": "VerX", "rest": True}
+        ],
+        completion_provider=greet_completion,
+    )
+```
+
+`arg_schema` で使える主なキー:
+
+- `name`
+- `type`: `str` / `int` / `float` / `bool`
+- `required`
+- `default`
+- `choices`
+- `rest`
+- `description`
+
+補完候補は URL バーの `:command` 実行とコマンドパレットの両方で利用されます。
 
 ## 内部ページの作り方
 
@@ -231,6 +287,15 @@ def handler(ctx, arg):
 - `ctx`: VerX-API オブジェクト
 - `arg`: コマンドの引数文字列
 
+structured args を使う場合:
+
+```python
+def handler(ctx, params):
+    ...
+```
+
+- `params`: `arg_schema` に従って変換された辞書
+
 ページレンダラ:
 
 ```python
@@ -270,6 +335,7 @@ api.save_storage(state)
 - `ui.toolbar`
 - `tabs.control`
 - `network.open_url`
+- `network.http`
 - `storage.settings`
 - `files.dialog`
 - `notifications.send`
@@ -282,6 +348,31 @@ api.save_storage(state)
 - `bool`
 - `int`
 - `select`
+
+## アセット
+
+拡張と同じフォルダに置いた CSS / 画像などへアクセスできます。
+
+```python
+def page(ctx, params):
+    css_url = ctx.make_asset_url("style.css")
+    body = "<main class='demo'><h1>Hello</h1></main>"
+    head = f"<link rel='stylesheet' href='{css_url}'>"
+    return ctx.render_html_page("Demo", body, head=head)
+```
+
+## HTTP ヘルパー
+
+簡単な GET リクエストを行えます。
+
+```python
+def register(api):
+    def fetch_demo(ctx):
+        data = ctx.http_get_json("https://httpbin.org/json", timeout=5.0)
+        ctx.log(str(data))
+
+    api.add_menu_action("Fetch Demo", fetch_demo, menu_path="拡張機能/My Extension")
+```
 
 例:
 
@@ -319,6 +410,9 @@ def register(api):
 - `title-changed`
 - `load-finished`
 - `settings-saved`
+- `task-started`
+- `task-completed`
+- `task-failed`
 
 任意イベントを送る例:
 
@@ -355,12 +449,28 @@ def register(api):
 
 ログは `api.open_log_dialog()` で確認できます。
 
+## バックグラウンドタスク
+
+重い処理や待機を UI を止めずに実行できます。
+
+```python
+import time
+
+def register(api):
+    def worker(ctx, payload):
+        time.sleep(1.0)
+        ctx.log(f"payload={payload}")
+        return {"ok": True}
+
+    api.run_in_background("demo-job", worker, payload={"source": "menu"})
+```
+
 ## すぐ試す方法
 
 1. VerX を起動する
 2. URLバーで `:ext-reload` を実行する
 3. `:api` を実行する
-4. `:hello test` を実行する
+4. `:sample-hello VerX` を実行する
 5. `verx://extension/sample-tools/dashboard` を開く
 
 ## 注意

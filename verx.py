@@ -22,6 +22,7 @@ import math
 import difflib
 import subprocess
 import shutil
+import shlex
 from collections import Counter
 from functools import partial
 from datetime import datetime
@@ -6588,7 +6589,7 @@ class VerxExtensionAPI:
         self.extension_id = sanitize_extension_key(extension_id)
         self.manifest = manifest if isinstance(manifest, dict) else {}
 
-    def register_command(self, name, handler, description="", usage="", aliases=None):
+    def register_command(self, name, handler, description="", usage="", aliases=None, arg_schema=None, completion_provider=None):
         return self.manager.register_command(
             self.extension_id,
             name,
@@ -6596,6 +6597,8 @@ class VerxExtensionAPI:
             description=description,
             usage=usage,
             aliases=aliases,
+            arg_schema=arg_schema,
+            completion_provider=completion_provider,
         )
 
     def register_page(self, slug, title, renderer, description=""):
@@ -6871,6 +6874,15 @@ class VerxExtensionAPI:
     def open_log_dialog(self):
         return self.manager.open_extension_log_dialog(self.extension_id)
 
+    def run_in_background(self, name, handler, payload=None, notify=True):
+        return self.manager.run_extension_background_task(
+            self.extension_id,
+            name,
+            handler,
+            payload=payload,
+            notify=notify,
+        )
+
     def get_app_info(self):
         return {
             "app_name": "VERX",
@@ -6884,6 +6896,21 @@ class VerxExtensionAPI:
 
     def get_asset_path(self, relative_path=""):
         return self.manager.get_extension_asset_path(self.extension_id, relative_path)
+
+    def make_asset_url(self, relative_path=""):
+        return self.manager.build_extension_asset_url(self.extension_id, relative_path)
+
+    def http_get_text(self, url, headers=None, timeout=8.0, encoding="utf-8"):
+        if not self.manager.check_extension_permission(self.extension_id, "network.http"):
+            self.show_message("この拡張には network.http 権限がありません", 4500)
+            return ""
+        return self.manager.http_get_text(url, headers=headers, timeout=timeout, encoding=encoding)
+
+    def http_get_json(self, url, headers=None, timeout=8.0):
+        if not self.manager.check_extension_permission(self.extension_id, "network.http"):
+            self.show_message("この拡張には network.http 権限がありません", 4500)
+            return {}
+        return self.manager.http_get_json(url, headers=headers, timeout=timeout)
 
     def read_asset_text(self, relative_path, encoding="utf-8"):
         return self.manager.read_extension_asset_text(self.extension_id, relative_path, encoding=encoding)
@@ -6923,6 +6950,12 @@ class VerxExtensionAPI:
 
     def list_commands(self):
         return self.manager.list_commands()
+
+    def get_command_suggestions(self, prefix=""):
+        return self.manager.get_command_suggestions(prefix=prefix)
+
+    def parse_command_args(self, arg, schema):
+        return self.manager.parse_command_args(arg, schema)
 
     def list_pages(self):
         return self.manager.list_pages()
@@ -6966,6 +6999,7 @@ class VerxApiManager:
         self._live_ui_actions = []
         self._extension_menu_cache = {}
         self._extension_toolbars = {}
+        self.background_tasks = {}
 
     def make_page_id(self, extension_id, slug):
         return f"{sanitize_extension_key(extension_id)}/{sanitize_extension_key(slug, 'page')}"
@@ -7321,6 +7355,10 @@ class VerxApiManager:
         query_text = self._normalize_extension_query(query)
         return f"{base}?{query_text}" if query_text else base
 
+    def build_extension_asset_url(self, extension_id, relative_path=""):
+        asset_path = self.get_extension_asset_path(extension_id, relative_path)
+        return QUrl.fromLocalFile(asset_path).toString()
+
     def ensure_extension_directories(self):
         for folder in self.extension_directories():
             try:
@@ -7451,6 +7489,162 @@ class VerxApiManager:
                 "description": str(info.get("description") or "").strip(),
                 "usage": str(info.get("usage") or "").strip(),
                 "aliases": list(info.get("aliases", [])),
+                "command_line": ":" + str(name or ""),
+                "arg_schema": copy.deepcopy(info.get("arg_schema", [])),
+                "has_completion_provider": bool(info.get("completion_provider")),
+            })
+        return items
+
+    def _normalize_command_schema(self, schema):
+        normalized = []
+        if not isinstance(schema, (list, tuple)):
+            return normalized
+        for item in schema:
+            if not isinstance(item, dict):
+                continue
+            field_name = sanitize_extension_key(item.get("name"))
+            if not field_name:
+                continue
+            field_type = str(item.get("type") or "str").strip().lower()
+            if field_type not in ("str", "int", "float", "bool"):
+                field_type = "str"
+            choices = []
+            raw_choices = item.get("choices", [])
+            if isinstance(raw_choices, (list, tuple)):
+                choices = [str(choice) for choice in raw_choices if str(choice).strip()]
+            normalized.append({
+                "name": field_name,
+                "type": field_type,
+                "required": bool(item.get("required", False)),
+                "default": item.get("default"),
+                "rest": bool(item.get("rest", False)),
+                "choices": choices,
+                "description": str(item.get("description") or "").strip(),
+            })
+        return normalized
+
+    def _convert_command_arg_value(self, field, raw_value):
+        value = raw_value
+        field_type = str(field.get("type") or "str").strip().lower()
+        if field_type == "int":
+            return int(str(value).strip())
+        if field_type == "float":
+            return float(str(value).strip())
+        if field_type == "bool":
+            text = str(value).strip().lower()
+            if text in ("1", "true", "yes", "y", "on"):
+                return True
+            if text in ("0", "false", "no", "n", "off"):
+                return False
+            raise ValueError(f"invalid bool: {value}")
+        return str(value)
+
+    def format_command_schema(self, schema):
+        parts = []
+        for field in self._normalize_command_schema(schema):
+            label = f"{field['name']}:{field['type']}"
+            if field.get("choices"):
+                label += "[" + "|".join(field.get("choices", [])) + "]"
+            if field.get("rest"):
+                label += "..."
+            if not field.get("required") and field.get("default") is not None:
+                label += f"={field.get('default')}"
+            parts.append(label)
+        return ", ".join(parts)
+
+    def parse_command_args(self, arg, schema):
+        fields = self._normalize_command_schema(schema)
+        if not fields:
+            return {}
+        text = str(arg or "").strip()
+        tokens = shlex.split(text) if text else []
+        parsed = {}
+        index = 0
+        for field in fields:
+            raw_value = None
+            if field.get("rest"):
+                raw_value = " ".join(tokens[index:]).strip()
+                index = len(tokens)
+            elif index < len(tokens):
+                raw_value = tokens[index]
+                index += 1
+            if raw_value in (None, ""):
+                if field.get("default") is not None:
+                    parsed[field["name"]] = field.get("default")
+                    continue
+                if field.get("required"):
+                    raise ValueError(f"missing argument: {field['name']}")
+                parsed[field["name"]] = None
+                continue
+            value = self._convert_command_arg_value(field, raw_value)
+            choices = field.get("choices", [])
+            if choices and str(value) not in choices:
+                raise ValueError(f"invalid value for {field['name']}: {value}")
+            parsed[field["name"]] = value
+        if index < len(tokens):
+            raise ValueError("too many arguments")
+        return parsed
+
+    def get_command_suggestions(self, prefix=""):
+        text = str(prefix or "").strip()
+        if text.startswith("!") or text.startswith(":"):
+            text = text[1:].strip()
+        cmd_part, sep, arg_part = text.partition(" ")
+        cmd_key = sanitize_extension_key(cmd_part)
+        items = []
+        if sep and cmd_key:
+            resolved = self.command_aliases.get(cmd_key, cmd_key)
+            info = self.commands.get(resolved)
+            if info:
+                provider = info.get("completion_provider")
+                ext = self.extensions.get(info.get("extension_id", ""))
+                api = ext.get("api") if ext else None
+                if callable(provider):
+                    try:
+                        for raw_item in provider(api, arg_part):
+                            if isinstance(raw_item, dict):
+                                value = str(raw_item.get("value") or "").strip()
+                                if not value:
+                                    continue
+                                desc = str(raw_item.get("description") or "").strip()
+                            else:
+                                value = str(raw_item or "").strip()
+                                if not value:
+                                    continue
+                                desc = ""
+                            command_text = ":" + resolved
+                            if value:
+                                command_text += " " + value
+                            items.append({
+                                "name": resolved,
+                                "command": command_text,
+                                "description": desc or str(info.get("description") or "").strip(),
+                                "usage": str(info.get("usage") or "").strip(),
+                                "aliases": list(info.get("aliases", [])),
+                                "kind": "argument",
+                            })
+                    except Exception as e:
+                        self.log_extension_message(
+                            info.get("extension_id", ""),
+                            f"completion provider error for {resolved}: {e}",
+                            level="error",
+                        )
+            return items
+        for name in sorted(self.commands.keys()):
+            info = self.commands.get(name, {})
+            aliases = list(info.get("aliases", []))
+            haystack = " ".join([name] + aliases + [str(info.get("description") or ""), str(info.get("usage") or "")]).lower()
+            if cmd_key and cmd_key not in haystack:
+                continue
+            items.append({
+                "name": name,
+                "command": ":" + name,
+                "description": str(info.get("description") or "").strip(),
+                "usage": str(info.get("usage") or "").strip(),
+                "aliases": aliases,
+                "arg_schema": copy.deepcopy(info.get("arg_schema", [])),
+                "has_completion_provider": bool(info.get("completion_provider")),
+                "kind": "command",
             })
         return items
 
@@ -7486,6 +7680,74 @@ class VerxApiManager:
             raise FileNotFoundError("拡張アセットが見つかりません")
         with open(asset_path, "r", encoding=encoding) as f:
             return f.read()
+
+    def http_get_text(self, url, headers=None, timeout=8.0, encoding="utf-8"):
+        req_headers = {"User-Agent": "VerX-API/1.0"}
+        if isinstance(headers, dict):
+            for key, value in headers.items():
+                key_text = str(key or "").strip()
+                if key_text:
+                    req_headers[key_text] = str(value or "")
+        req = Request(str(url or "").strip(), headers=req_headers)
+        with urlopen(req, timeout=max(0.5, float(timeout))) as response:
+            data = response.read()
+        return data.decode(str(encoding or "utf-8"), errors="replace")
+
+    def http_get_json(self, url, headers=None, timeout=8.0):
+        text = self.http_get_text(url, headers=headers, timeout=timeout, encoding="utf-8")
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, (dict, list)) else {"value": parsed}
+
+    def run_extension_background_task(self, extension_id, name, handler, payload=None, notify=True):
+        if not callable(handler):
+            raise TypeError("handler must be callable")
+        ext_id = sanitize_extension_key(extension_id)
+        ext = self.extensions.get(ext_id)
+        api = ext.get("api") if ext else None
+        task_name = str(name or "task").strip() or "task"
+        task_id = f"{ext_id}:{task_name}:{int(time.time() * 1000)}"
+        self.background_tasks[task_id] = {
+            "extension_id": ext_id,
+            "name": task_name,
+            "started_at": datetime.now().isoformat(timespec="seconds"),
+            "status": "running",
+        }
+        self.add_extension_log(ext_id, f"task started: {task_name}", level="info")
+        self.emit_event(
+            "task-started",
+            {"task_id": task_id, "extension_id": ext_id, "name": task_name, "payload": payload},
+            source_extension_id=ext_id,
+        )
+
+        def _runner():
+            try:
+                result = handler(api, payload)
+                self.background_tasks[task_id]["status"] = "completed"
+                self.background_tasks[task_id]["result"] = result if isinstance(result, (str, int, float, bool, type(None), dict, list)) else str(result)
+                self.add_extension_log(ext_id, f"task completed: {task_name}", level="info")
+                if notify:
+                    self.notify_extension(ext_id, f"Task completed", task_name, level="info", timeout=4000)
+                self.emit_event(
+                    "task-completed",
+                    {"task_id": task_id, "extension_id": ext_id, "name": task_name, "result": self.background_tasks[task_id]["result"]},
+                    source_extension_id=ext_id,
+                )
+            except Exception as e:
+                self.background_tasks[task_id]["status"] = "failed"
+                self.background_tasks[task_id]["error"] = str(e)
+                self.add_extension_log(ext_id, f"task failed: {task_name} / {e}", level="error")
+                if notify:
+                    self.notify_extension(ext_id, f"Task failed", f"{task_name}: {e}", level="error", timeout=5000)
+                self.emit_event(
+                    "task-failed",
+                    {"task_id": task_id, "extension_id": ext_id, "name": task_name, "error": str(e)},
+                    source_extension_id=ext_id,
+                )
+
+        worker = threading.Thread(target=_runner, daemon=True, name=f"verx-ext-{ext_id}-{task_name}")
+        self.background_tasks[task_id]["thread_name"] = worker.name
+        worker.start()
+        return task_id
 
     def load_extension_storage(self, extension_id, default=None):
         key = self.extension_storage_key(extension_id)
@@ -7726,7 +7988,7 @@ class VerxApiManager:
         shutil.copy2(src, dst)
         return dst
 
-    def register_command(self, extension_id, name, handler, description="", usage="", aliases=None):
+    def register_command(self, extension_id, name, handler, description="", usage="", aliases=None, arg_schema=None, completion_provider=None):
         if not callable(handler):
             raise TypeError("handler must be callable")
         command_name = sanitize_extension_key(name)
@@ -7737,6 +7999,8 @@ class VerxApiManager:
             "description": str(description or "").strip(),
             "usage": str(usage or "").strip(),
             "aliases": [],
+            "arg_schema": self._normalize_command_schema(arg_schema),
+            "completion_provider": completion_provider if callable(completion_provider) else None,
         }
         self.commands[command_name] = command_info
         for alias in aliases or []:
@@ -7833,12 +8097,15 @@ class VerxApiManager:
         ext = self.extensions.get(info["extension_id"])
         api = ext.get("api") if ext else None
         try:
-            result = info["handler"](api, str(arg or "").strip())
+            raw_arg = str(arg or "").strip()
+            parsed_arg = self.parse_command_args(raw_arg, info.get("arg_schema", [])) if info.get("arg_schema") else raw_arg
+            result = info["handler"](api, parsed_arg)
             self.emit_event(
                 "command-executed",
                 {
                     "command": key,
-                    "argument": str(arg or "").strip(),
+                    "argument": raw_arg,
+                    "parsed_argument": parsed_arg if isinstance(parsed_arg, (str, int, float, bool, type(None), dict, list)) else str(parsed_arg),
                     "extension_id": info["extension_id"],
                     "result": result if isinstance(result, (str, int, float, bool, type(None), dict, list)) else str(result),
                 },
@@ -7960,7 +8227,14 @@ class VerxApiManager:
                 if page_id in self.pages
             ) or "<li>なし</li>"
             command_rows = "".join(
-                f"<li><code>:{esc(name)}</code> {esc(self.commands[name].get('description', ''))}</li>"
+                (
+                    f"<li><code>:{esc(name)}</code> "
+                    f"{esc(self.commands[name].get('description', ''))}"
+                    f"{(' <span class=\"meta\">' + esc(self.commands[name].get('usage', '')) + '</span>') if self.commands[name].get('usage', '') else ''}"
+                    f"{(' <span class=\"meta\">args: ' + esc(self.format_command_schema(self.commands[name].get('arg_schema', []))) + '</span>') if self.commands[name].get('arg_schema', []) else ''}"
+                    f"{(' <span class=\"meta\">alias: ' + esc(', '.join(self.commands[name].get('aliases', []))) + '</span>') if self.commands[name].get('aliases', []) else ''}"
+                    f"</li>"
+                )
                 for name in item.get("commands", [])
                 if name in self.commands
             ) or "<li>なし</li>"
@@ -10331,6 +10605,29 @@ class MainWindow(QMainWindow):
                     "kind": "command",
                     "command": command,
                     "description": description,
+                })
+        if text.startswith(":") or text.startswith("!"):
+            for item in self.verx_api.get_command_suggestions(text):
+                command_text = str(item.get("command") or "").strip()
+                if not command_text:
+                    continue
+                usage = str(item.get("usage") or "").strip()
+                description = str(item.get("description") or "").strip()
+                aliases = list(item.get("aliases", []))
+                schema_text = self.verx_api.format_command_schema(item.get("arg_schema", [])) if hasattr(self.verx_api, "format_command_schema") else ""
+                meta = []
+                if usage:
+                    meta.append(usage)
+                if schema_text:
+                    meta.append("args: " + schema_text)
+                if aliases:
+                    meta.append("alias: " + ", ".join(aliases))
+                items.insert(0, {
+                    "label": f"拡張コマンド: {command_text}",
+                    "search": " ".join([command_text, usage, description, " ".join(aliases)]).lower(),
+                    "kind": "command",
+                    "command": command_text,
+                    "description": " / ".join([x for x in [description] + meta if x]).strip(),
                 })
         if text.startswith(":") or text.startswith("!"):
             items.insert(0, {
