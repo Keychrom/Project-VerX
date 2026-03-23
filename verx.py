@@ -533,6 +533,27 @@ DEFAULT_HOME_CARD_VISIBILITY = {
     "recent_closed_tabs": True,
 }
 
+MOUSE_GESTURE_ACTIONS = {
+    "back": {"label": "戻る", "description": "履歴を1つ戻る"},
+    "forward": {"label": "進む", "description": "履歴を1つ進む"},
+    "reload": {"label": "再読み込み", "description": "現在のページを再読み込み"},
+    "new_tab": {"label": "新しいタブ", "description": "ホームを新しいタブで開く"},
+    "close_tab": {"label": "タブを閉じる", "description": "現在のタブを閉じる"},
+    "reopen_closed_tab": {"label": "閉じたタブを復元", "description": "最後に閉じたタブを復元"},
+    "duplicate_tab": {"label": "タブを複製", "description": "現在のタブを複製する"},
+    "open_settings": {"label": "設定を開く", "description": "設定ダイアログを開く"},
+}
+
+DEFAULT_MOUSE_GESTURE_BINDINGS = [
+    {"action": "back", "gesture": "L"},
+    {"action": "forward", "gesture": "R"},
+    {"action": "reload", "gesture": "UD"},
+    {"action": "new_tab", "gesture": "D"},
+    {"action": "close_tab", "gesture": "DR"},
+    {"action": "reopen_closed_tab", "gesture": "DU"},
+    {"action": "duplicate_tab", "gesture": "RL"},
+]
+
 SUPPORTED_LANGUAGES = ("ja", "en")
 STARTUP_SPLASH_STYLES = (
     "studio_nosa",
@@ -642,6 +663,60 @@ def normalize_startup_splash_style(value):
     if key in STARTUP_SPLASH_STYLES:
         return key
     return "studio_nosa"
+
+
+def normalize_mouse_gesture_sequence(value):
+    text = str(value or "").upper()
+    replacements = {
+        "LEFT": "L",
+        "RIGHT": "R",
+        "UP": "U",
+        "DOWN": "D",
+        "HIDARI": "L",
+        "MIGI": "R",
+        "UE": "U",
+        "SHITA": "D",
+        "←": "L",
+        "→": "R",
+        "↑": "U",
+        "↓": "D",
+        "左": "L",
+        "右": "R",
+        "上": "U",
+        "下": "D",
+    }
+    for src, dst in replacements.items():
+        text = text.replace(src, dst)
+    text = text.replace(",", "").replace(" ", "").replace("-", "").replace(">", "")
+    return "".join(ch for ch in text if ch in "LRUD")[:12]
+
+
+def sanitize_mouse_gesture_action(value):
+    key = str(value or "").strip()
+    return key if key in MOUSE_GESTURE_ACTIONS else ""
+
+
+def sanitize_mouse_gesture_bindings(value):
+    if isinstance(value, list):
+        items = value
+        fallback_to_default = False
+    else:
+        items = DEFAULT_MOUSE_GESTURE_BINDINGS
+        fallback_to_default = True
+    cleaned = []
+    seen = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        action = sanitize_mouse_gesture_action(item.get("action"))
+        gesture = normalize_mouse_gesture_sequence(item.get("gesture"))
+        if not action or not gesture or gesture in seen:
+            continue
+        seen.add(gesture)
+        cleaned.append({"action": action, "gesture": gesture})
+    if cleaned or not fallback_to_default:
+        return cleaned
+    return [dict(item) for item in DEFAULT_MOUSE_GESTURE_BINDINGS]
 
 
 def load_startup_splash_style_from_file():
@@ -4793,6 +4868,7 @@ class SettingsDialog(QDialog):
         appearance_tab = QWidget()
         adblock_tab_page = QWidget()
         privacy_tab = QWidget()
+        mouse_gesture_tab = QWidget()
         tools_tab = QWidget()
         release_notes_tab = QWidget()
         about_tab_page = QWidget()
@@ -4801,6 +4877,7 @@ class SettingsDialog(QDialog):
         tab_widget.addTab(appearance_tab, i18n_text(self.language, "tab_appearance", "表示"))
         tab_widget.addTab(adblock_tab_page, i18n_text(self.language, "tab_adblock", "広告ブロック"))
         tab_widget.addTab(privacy_tab, i18n_text(self.language, "tab_privacy", "プライバシー"))
+        tab_widget.addTab(mouse_gesture_tab, "マウスジェスチャー")
         tab_widget.addTab(tools_tab, i18n_text(self.language, "tab_tools", "ツール"))
         tab_widget.addTab(release_notes_tab, i18n_text(self.language, "tab_new_features", "新機能一覧"))
         self.about_tab_index = tab_widget.addTab(about_tab_page, i18n_text(self.language, "tab_about", "VERXについて"))
@@ -4980,10 +5057,6 @@ class SettingsDialog(QDialog):
         self.javascript_enabled_checkbox.setChecked(self.settings.get('javascript_enabled', True))
         privacy_layout.addWidget(self.javascript_enabled_checkbox)
 
-        self.mouse_gestures_enabled_checkbox = QCheckBox("右クリックドラッグのマウスジェスチャーを有効化")
-        self.mouse_gestures_enabled_checkbox.setChecked(self.settings.get('mouse_gestures_enabled', True))
-        privacy_layout.addWidget(self.mouse_gestures_enabled_checkbox)
-
         self.user_agent_mode_combo = QComboBox()
         for mode_key, pair in USER_AGENT_PRESETS.items():
             self.user_agent_mode_combo.addItem(pair[0], mode_key)
@@ -5011,6 +5084,65 @@ class SettingsDialog(QDialog):
         clear_layout.addWidget(clear_cookies_btn)
         privacy_layout.addWidget(clear_group)
         privacy_layout.addStretch()
+
+        # --- Mouse Gestures Tab ---
+        mouse_gesture_layout = QVBoxLayout(mouse_gesture_tab)
+        mouse_gesture_layout.setContentsMargins(15, 15, 15, 15)
+        mouse_gesture_layout.setSpacing(12)
+
+        gesture_intro = QLabel(
+            "右クリックを押したまま方向へドラッグして実行するマウスジェスチャーを設定します。"
+        )
+        gesture_intro.setWordWrap(True)
+        mouse_gesture_layout.addWidget(gesture_intro)
+
+        self.mouse_gestures_enabled_checkbox = QCheckBox("右クリックドラッグのマウスジェスチャーを有効化")
+        self.mouse_gestures_enabled_checkbox.setChecked(self.settings.get('mouse_gestures_enabled', True))
+        mouse_gesture_layout.addWidget(self.mouse_gestures_enabled_checkbox)
+
+        gesture_hint = QLabel("使える方向: L=左 / R=右 / U=上 / D=下  例: `L`, `DR`, `UDL`")
+        gesture_hint.setStyleSheet("color: #a0a0a0; font-size: 9pt;")
+        mouse_gesture_layout.addWidget(gesture_hint)
+
+        bindings_group = QGroupBox("割り当て一覧")
+        bindings_layout = QFormLayout(bindings_group)
+        self.mouse_gesture_action_combos = []
+        self.mouse_gesture_inputs = []
+        slot_count = max(8, len(DEFAULT_MOUSE_GESTURE_BINDINGS))
+        for idx in range(slot_count):
+            action_combo = QComboBox()
+            action_combo.addItem("未使用", "")
+            for action_key, meta in MOUSE_GESTURE_ACTIONS.items():
+                action_combo.addItem(f"{meta['label']} - {meta['description']}", action_key)
+            gesture_input = QLineEdit()
+            gesture_input.setPlaceholderText("例: L / DR / UDL")
+            gesture_input.setMaxLength(12)
+            row = QWidget()
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.setSpacing(8)
+            row_layout.addWidget(action_combo, 3)
+            row_layout.addWidget(gesture_input, 2)
+            bindings_layout.addRow(f"スロット {idx + 1}:", row)
+            self.mouse_gesture_action_combos.append(action_combo)
+            self.mouse_gesture_inputs.append(gesture_input)
+        self.set_mouse_gesture_bindings_for_ui(
+            sanitize_mouse_gesture_bindings(self.settings.get('mouse_gesture_bindings', DEFAULT_MOUSE_GESTURE_BINDINGS))
+        )
+        mouse_gesture_layout.addWidget(bindings_group)
+
+        mouse_gesture_btn_row = QHBoxLayout()
+        default_gesture_btn = QPushButton("デフォルトに戻す")
+        default_gesture_btn.setObjectName("secondary_btn")
+        default_gesture_btn.clicked.connect(self.reset_mouse_gesture_bindings_to_default)
+        clear_gesture_btn = QPushButton("割り当てをクリア")
+        clear_gesture_btn.setObjectName("secondary_btn")
+        clear_gesture_btn.clicked.connect(self.clear_mouse_gesture_bindings)
+        mouse_gesture_btn_row.addWidget(default_gesture_btn)
+        mouse_gesture_btn_row.addWidget(clear_gesture_btn)
+        mouse_gesture_btn_row.addStretch()
+        mouse_gesture_layout.addLayout(mouse_gesture_btn_row)
+        mouse_gesture_layout.addStretch()
 
         # --- Tools Tab ---
         tools_layout = QVBoxLayout(tools_tab)
@@ -5194,6 +5326,35 @@ class SettingsDialog(QDialog):
         if dlg.exec():
             self.startup_splash_custom = dlg.get_custom()
 
+    def set_mouse_gesture_bindings_for_ui(self, bindings):
+        normalized = sanitize_mouse_gesture_bindings(bindings)
+        for combo, line_edit in zip(self.mouse_gesture_action_combos, self.mouse_gesture_inputs):
+            combo.setCurrentIndex(0)
+            line_edit.clear()
+        for idx, item in enumerate(normalized[:len(self.mouse_gesture_action_combos)]):
+            combo = self.mouse_gesture_action_combos[idx]
+            gesture_input = self.mouse_gesture_inputs[idx]
+            combo_index = combo.findData(item.get("action"))
+            combo.setCurrentIndex(combo_index if combo_index >= 0 else 0)
+            gesture_input.setText(item.get("gesture", ""))
+
+    def collect_mouse_gesture_bindings(self):
+        items = []
+        for combo, line_edit in zip(self.mouse_gesture_action_combos, self.mouse_gesture_inputs):
+            action = sanitize_mouse_gesture_action(combo.currentData())
+            gesture = normalize_mouse_gesture_sequence(line_edit.text())
+            if action and gesture:
+                items.append({"action": action, "gesture": gesture})
+        return sanitize_mouse_gesture_bindings(items)
+
+    def reset_mouse_gesture_bindings_to_default(self):
+        self.set_mouse_gesture_bindings_for_ui(DEFAULT_MOUSE_GESTURE_BINDINGS)
+
+    def clear_mouse_gesture_bindings(self):
+        for combo, line_edit in zip(self.mouse_gesture_action_combos, self.mouse_gesture_inputs):
+            combo.setCurrentIndex(0)
+            line_edit.clear()
+
     def get_settings(self):
         blocklists = [line.strip() for line in self.blocklist_editor.toPlainText().splitlines() if line.strip()]
         theme = 'dark' if self.dark_radio.isChecked() else 'light'
@@ -5218,6 +5379,7 @@ class SettingsDialog(QDialog):
             'do_not_track': self.do_not_track_checkbox.isChecked(),
             'javascript_enabled': self.javascript_enabled_checkbox.isChecked(),
             'mouse_gestures_enabled': self.mouse_gestures_enabled_checkbox.isChecked(),
+            'mouse_gesture_bindings': self.collect_mouse_gesture_bindings(),
             'user_agent_mode': normalize_user_agent_mode(self.user_agent_mode_combo.currentData()),
             'user_agent_custom': sanitize_custom_user_agent(self.user_agent_custom_input.text()),
             'tool_feature_flags': {
@@ -5774,21 +5936,14 @@ class WebEngineView(QWebEngineView):
         if not self.main_window or not self._gesture_path:
             return False
         sequence = "".join(self._gesture_path)
-        action = sequence[:1]
-        if action == "L":
-            if self.history().canGoBack():
-                self.back()
-                self.main_window.status_bar.showMessage("マウスジェスチャー: 戻る", 1800)
-            else:
-                self.main_window.status_bar.showMessage("戻れるページがありません", 1800)
-            return True
-        if action == "R":
-            if self.history().canGoForward():
-                self.forward()
-                self.main_window.status_bar.showMessage("マウスジェスチャー: 進む", 1800)
-            else:
-                self.main_window.status_bar.showMessage("進めるページがありません", 1800)
-            return True
+        bindings = getattr(self.main_window, "mouse_gesture_bindings", DEFAULT_MOUSE_GESTURE_BINDINGS)
+        for item in sanitize_mouse_gesture_bindings(bindings):
+            if item.get("gesture") != sequence:
+                continue
+            ok, message = self.main_window.execute_mouse_gesture_action(item.get("action"), browser=self)
+            if message:
+                self.main_window.status_bar.showMessage(message, 2200 if not ok else 1800)
+            return ok
         return False
 
     def _handle_gesture_press(self, pos):
@@ -8461,6 +8616,7 @@ class MainWindow(QMainWindow):
         self.do_not_track = False
         self.javascript_enabled = True
         self.mouse_gestures_enabled = True
+        self.mouse_gesture_bindings = [dict(item) for item in DEFAULT_MOUSE_GESTURE_BINDINGS]
         self.user_agent_mode = "default"
         self.user_agent_custom = ""
         self.default_user_agent = ""
@@ -9334,6 +9490,9 @@ class MainWindow(QMainWindow):
             self.do_not_track = settings.get('do_not_track', False)
             self.javascript_enabled = settings.get('javascript_enabled', True)
             self.mouse_gestures_enabled = bool(settings.get('mouse_gestures_enabled', True))
+            self.mouse_gesture_bindings = sanitize_mouse_gesture_bindings(
+                settings.get('mouse_gesture_bindings', DEFAULT_MOUSE_GESTURE_BINDINGS)
+            )
             self.user_agent_mode = normalize_user_agent_mode(settings.get('user_agent_mode', 'default'))
             self.user_agent_custom = sanitize_custom_user_agent(settings.get('user_agent_custom', ''))
             self.onboarding_completed = settings.get('onboarding_completed', False)
@@ -9448,6 +9607,7 @@ class MainWindow(QMainWindow):
             self.startup_splash_style = "studio_nosa"
             self.startup_splash_custom = default_startup_splash_custom()
             self.mouse_gestures_enabled = True
+            self.mouse_gesture_bindings = [dict(item) for item in DEFAULT_MOUSE_GESTURE_BINDINGS]
             self.user_agent_mode = "default"
             self.user_agent_custom = ""
             self.tab_sleep_enabled = True
@@ -9483,6 +9643,7 @@ class MainWindow(QMainWindow):
             'do_not_track': self.do_not_track,
             'javascript_enabled': self.javascript_enabled,
             'mouse_gestures_enabled': self.mouse_gestures_enabled,
+            'mouse_gesture_bindings': sanitize_mouse_gesture_bindings(self.mouse_gesture_bindings),
             'user_agent_mode': normalize_user_agent_mode(self.user_agent_mode),
             'user_agent_custom': sanitize_custom_user_agent(self.user_agent_custom),
             'onboarding_completed': self.onboarding_completed,
@@ -10189,6 +10350,7 @@ class MainWindow(QMainWindow):
             'do_not_track': self.do_not_track,
             'javascript_enabled': self.javascript_enabled,
             'mouse_gestures_enabled': self.mouse_gestures_enabled,
+            'mouse_gesture_bindings': sanitize_mouse_gesture_bindings(self.mouse_gesture_bindings),
             'user_agent_mode': self.user_agent_mode,
             'user_agent_custom': self.user_agent_custom,
             'tool_feature_flags': self.tool_feature_flags,
@@ -10227,6 +10389,9 @@ class MainWindow(QMainWindow):
             self.do_not_track = new_settings['do_not_track']
             self.javascript_enabled = new_settings['javascript_enabled']
             self.mouse_gestures_enabled = bool(new_settings.get('mouse_gestures_enabled', self.mouse_gestures_enabled))
+            self.mouse_gesture_bindings = sanitize_mouse_gesture_bindings(
+                new_settings.get('mouse_gesture_bindings', self.mouse_gesture_bindings)
+            )
             self.user_agent_mode = normalize_user_agent_mode(new_settings.get('user_agent_mode', self.user_agent_mode))
             self.user_agent_custom = sanitize_custom_user_agent(new_settings.get('user_agent_custom', self.user_agent_custom))
             self.tool_feature_flags = new_settings.get('tool_feature_flags', DEFAULT_TOOL_FEATURE_FLAGS.copy())
@@ -15162,6 +15327,57 @@ class MainWindow(QMainWindow):
     def reload_page(self):
         if self.tabs.currentWidget():
             self.tabs.currentWidget().reload()
+
+    def execute_mouse_gesture_action(self, action_key, browser=None):
+        action = sanitize_mouse_gesture_action(action_key)
+        if not action:
+            return False, "無効なマウスジェスチャー操作です"
+        target_browser = browser if browser is not None else self.tabs.currentWidget()
+        if target_browser is not None:
+            index = self.tabs.indexOf(target_browser)
+            if index >= 0 and self.tabs.currentIndex() != index:
+                self.tabs.setCurrentIndex(index)
+        if action == "back":
+            if target_browser and target_browser.history().canGoBack():
+                target_browser.back()
+                return True, "マウスジェスチャー: 戻る"
+            return False, "戻れるページがありません"
+        if action == "forward":
+            if target_browser and target_browser.history().canGoForward():
+                target_browser.forward()
+                return True, "マウスジェスチャー: 進む"
+            return False, "進めるページがありません"
+        if action == "reload":
+            if target_browser:
+                target_browser.reload()
+                return True, "マウスジェスチャー: 再読み込み"
+            return False, "再読み込みできるタブがありません"
+        if action == "new_tab":
+            self.add_new_tab(QUrl(self.new_tab_url), "ホーム")
+            return True, "マウスジェスチャー: 新しいタブを開きました"
+        if action == "close_tab":
+            if self.tabs.count() < 2 or target_browser is None:
+                return False, "閉じられるタブがありません"
+            index = self.tabs.indexOf(target_browser)
+            if index < 0:
+                index = self.tabs.currentIndex()
+            self.close_current_tab(index)
+            return True, "マウスジェスチャー: タブを閉じました"
+        if action == "reopen_closed_tab":
+            if not self.closed_tabs:
+                return False, "復元できる閉じたタブがありません"
+            self.reopen_closed_tab()
+            return True, ""
+        if action == "duplicate_tab":
+            before = self.tabs.count()
+            self.duplicate_current_tab()
+            if self.tabs.count() > before:
+                return True, "マウスジェスチャー: タブを複製しました"
+            return False, ""
+        if action == "open_settings":
+            self.open_settings_dialog()
+            return True, ""
+        return False, "未対応のマウスジェスチャー操作です"
 
     def _build_search_qurl(self, query, engine_name=None):
         search_engines = {
