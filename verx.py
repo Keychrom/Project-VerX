@@ -1130,7 +1130,7 @@ UI_TEXT_PAIRS = [
     ("🌐 <b>i18n強化</b> - 日本語/英語の表示を広範囲で統一<br>", "🌐 <b>Improved i18n</b> - More consistent Japanese/English localization<br>"),
     ("🧭 <b>初回セットアップウィザード</b> - Next/Back形式で初期設定を案内<br>", "🧭 <b>First-run Setup Wizard</b> - Guided initial setup with Next/Back flow<br>"),
     ("技術情報", "Technical Information"),
-    ("v0.9.3の新機能", "New in v0.9.3"),
+    ("v0.9.4の新機能", "New in v0.9.4"),
     ("最新の新機能", "Latest Features"),
     ("クレジットとライセンス", "Credits and License"),
     ("キーボードショートカット", "Keyboard Shortcuts"),
@@ -3860,6 +3860,92 @@ class WorkspaceManagerDialog(QDialog):
 # ============================================================
 # コマンドパレット
 # ============================================================
+class SleepingTabsDialog(QDialog):
+    def __init__(self, parent, main_window):
+        super().__init__(parent)
+        self.main_window = main_window
+        self.setWindowTitle("休止中のタブを管理")
+        self.resize(720, 420)
+
+        layout = QVBoxLayout(self)
+        info = QLabel("現在休止しているタブの確認と復帰ができます。")
+        info.setStyleSheet("color:#9aa4b2;")
+        layout.addWidget(info)
+
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["タブ", "タイトル", "URL", "休止から"])
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.verticalHeader().setVisible(False)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        layout.addWidget(self.table)
+
+        btn_row = QHBoxLayout()
+        refresh_btn = QPushButton("更新")
+        wake_btn = QPushButton("選択したタブを復帰")
+        wake_all_btn = QPushButton("すべて復帰")
+        close_btn = QPushButton("閉じる")
+        close_btn.setObjectName("secondary_btn")
+        btn_row.addWidget(refresh_btn)
+        btn_row.addStretch()
+        btn_row.addWidget(wake_btn)
+        btn_row.addWidget(wake_all_btn)
+        btn_row.addWidget(close_btn)
+        layout.addLayout(btn_row)
+
+        refresh_btn.clicked.connect(self.refresh_table)
+        wake_btn.clicked.connect(self._wake_selected)
+        wake_all_btn.clicked.connect(self._wake_all)
+        close_btn.clicked.connect(self.accept)
+        self.table.itemDoubleClicked.connect(lambda *_: self._wake_selected())
+
+        self.refresh_table()
+
+    def refresh_table(self):
+        rows = self.main_window._collect_sleeping_tabs()
+        self.table.setRowCount(len(rows))
+        for row_index, item in enumerate(rows):
+            idx_item = QTableWidgetItem(str(item.get("index", "")))
+            idx_item.setData(Qt.ItemDataRole.UserRole, int(item.get("index", -1)))
+            title_item = QTableWidgetItem(str(item.get("title", "")))
+            url_item = QTableWidgetItem(str(item.get("url", "")))
+            elapsed_item = QTableWidgetItem(str(item.get("elapsed_label", "")))
+            self.table.setItem(row_index, 0, idx_item)
+            self.table.setItem(row_index, 1, title_item)
+            self.table.setItem(row_index, 2, url_item)
+            self.table.setItem(row_index, 3, elapsed_item)
+        if rows:
+            self.table.selectRow(0)
+
+    def _selected_index(self):
+        row = self.table.currentRow()
+        if row < 0:
+            return -1
+        item = self.table.item(row, 0)
+        if not item:
+            return -1
+        try:
+            return int(item.data(Qt.ItemDataRole.UserRole))
+        except Exception:
+            return -1
+
+    def _wake_selected(self):
+        index = self._selected_index()
+        if index < 0:
+            return
+        self.main_window.wake_tab_at_index(index)
+        self.refresh_table()
+
+    def _wake_all(self):
+        self.main_window.wake_all_sleeping_tabs()
+        self.refresh_table()
+
+
 class CommandPaletteDialog(QDialog):
     def __init__(self, main_window, parent=None):
         super().__init__(parent)
@@ -4927,6 +5013,9 @@ class SettingsDialog(QDialog):
         self.tab_sleep_exclude_pinned_checkbox = QCheckBox("ピン留めタブは自動休止しない")
         self.tab_sleep_exclude_pinned_checkbox.setChecked(self.settings.get('tab_sleep_exclude_pinned', True))
         tab_sleep_layout.addRow("", self.tab_sleep_exclude_pinned_checkbox)
+        self.tab_sleep_show_thumbnail_checkbox = QCheckBox("休止中のタブにサムネイルを表示")
+        self.tab_sleep_show_thumbnail_checkbox.setChecked(self.settings.get('tab_sleep_show_thumbnail', True))
+        tab_sleep_layout.addRow("", self.tab_sleep_show_thumbnail_checkbox)
         general_layout.addRow(tab_sleep_group)
 
         self.startup_splash_style_combo = QComboBox()
@@ -5374,6 +5463,7 @@ class SettingsDialog(QDialog):
             'tab_sleep_enabled': self.tab_sleep_enabled_checkbox.isChecked(),
             'tab_sleep_minutes': self.tab_sleep_minutes_spin.value(),
             'tab_sleep_exclude_pinned': self.tab_sleep_exclude_pinned_checkbox.isChecked(),
+            'tab_sleep_show_thumbnail': self.tab_sleep_show_thumbnail_checkbox.isChecked(),
             'startup_splash_style': self.startup_splash_style_combo.currentData() or "studio_nosa",
             'startup_splash_custom': sanitize_startup_splash_custom(self.startup_splash_custom),
             'do_not_track': self.do_not_track_checkbox.isChecked(),
@@ -8628,6 +8718,8 @@ class MainWindow(QMainWindow):
         self.workspaces = {}
         self.tab_groups = {}
         self.tab_group_assignments = {}
+        self.tab_group_collapsed = {}  # グループの折りたたみ状態
+        self.last_workspace_name = ""
         self.reading_list = []
         self.stock_favorites = DEFAULT_STOCK_SYMBOLS[:6]
         self.tool_feature_flags = DEFAULT_TOOL_FEATURE_FLAGS.copy()
@@ -9208,6 +9300,10 @@ class MainWindow(QMainWindow):
         reading_list_action.triggered.connect(self.show_reading_list_dialog)
         library_menu.addAction(reading_list_action)
 
+        sleeping_tabs_action = QAction(qta.icon('fa5s.moon'), "休止中のタブを管理", self)
+        sleeping_tabs_action.triggered.connect(self.show_sleeping_tabs_dialog)
+        library_menu.addAction(sleeping_tabs_action)
+
         add_reading_action = QAction(qta.icon('fa5s.bookmark'), "現在ページをリーディングリストへ追加", self)
         add_reading_action.triggered.connect(self.add_current_to_reading_list)
         library_menu.addAction(add_reading_action)
@@ -9496,12 +9592,14 @@ class MainWindow(QMainWindow):
             self.user_agent_mode = normalize_user_agent_mode(settings.get('user_agent_mode', 'default'))
             self.user_agent_custom = sanitize_custom_user_agent(settings.get('user_agent_custom', ''))
             self.onboarding_completed = settings.get('onboarding_completed', False)
+            self.last_workspace_name = str(settings.get('last_workspace_name', '') or '').strip()
             self.tab_sleep_enabled = bool(settings.get('tab_sleep_enabled', True))
             try:
                 self.tab_sleep_minutes = max(2, min(240, int(settings.get('tab_sleep_minutes', 25))))
             except Exception:
                 self.tab_sleep_minutes = 25
             self.tab_sleep_exclude_pinned = bool(settings.get('tab_sleep_exclude_pinned', True))
+            self.tab_group_collapsed = dict(settings.get('tab_group_collapsed', {}))
             self.split_view_orientation = "horizontal" if str(settings.get('split_view_orientation', 'vertical')).lower() == "horizontal" else "vertical"
             self.download_auto_sort_enabled = bool(settings.get('download_auto_sort_enabled', False))
             loaded_flags = settings.get('tool_feature_flags', {})
@@ -9610,6 +9708,7 @@ class MainWindow(QMainWindow):
             self.mouse_gesture_bindings = [dict(item) for item in DEFAULT_MOUSE_GESTURE_BINDINGS]
             self.user_agent_mode = "default"
             self.user_agent_custom = ""
+            self.last_workspace_name = ""
             self.tab_sleep_enabled = True
             self.tab_sleep_minutes = 25
             self.tab_sleep_exclude_pinned = True
@@ -9647,9 +9746,11 @@ class MainWindow(QMainWindow):
             'user_agent_mode': normalize_user_agent_mode(self.user_agent_mode),
             'user_agent_custom': sanitize_custom_user_agent(self.user_agent_custom),
             'onboarding_completed': self.onboarding_completed,
+            'last_workspace_name': self.last_workspace_name,
             'tab_sleep_enabled': self.tab_sleep_enabled,
             'tab_sleep_minutes': self.tab_sleep_minutes,
             'tab_sleep_exclude_pinned': self.tab_sleep_exclude_pinned,
+            'tab_group_collapsed': self.tab_group_collapsed,
             'split_view_orientation': self.split_view_orientation,
             'tool_feature_flags': self.tool_feature_flags,
             'site_preferences': self.site_preferences,
@@ -10587,6 +10688,11 @@ class MainWindow(QMainWindow):
         save_ws_action.setIcon(qta.icon('fa5s.save'))
         save_ws_action.triggered.connect(self.save_current_as_workspace)
 
+        if self.last_workspace_name and self.last_workspace_name in self.workspaces:
+            resume_action = self.workspace_menu.addAction(f"前回のワークスペースを再開: {self.last_workspace_name}")
+            resume_action.setIcon(qta.icon('fa5s.history'))
+            resume_action.triggered.connect(self.resume_last_workspace)
+
         dashboard_action = self.workspace_menu.addAction("ダッシュボードを開く")
         dashboard_action.setIcon(qta.icon('fa5s.tachometer-alt'))
         dashboard_action.triggered.connect(self.open_dashboard_tab)
@@ -10597,6 +10703,14 @@ class MainWindow(QMainWindow):
 
         if self.workspaces:
             self.workspace_menu.addSeparator()
+            recent_names = self._recent_workspace_names(limit=4)
+            if recent_names:
+                recent_menu = self.workspace_menu.addMenu("最近使ったワークスペース")
+                recent_menu.setIcon(qta.icon('fa5s.history'))
+                for name in recent_names:
+                    recent_action = recent_menu.addAction(name)
+                    recent_action.triggered.connect(partial(self.open_workspace, name, False))
+                self.workspace_menu.addSeparator()
             for name in sorted(self.workspaces.keys(), key=lambda x: x.lower()):
                 open_action = self.workspace_menu.addAction(f"開く: {name}")
                 open_action.triggered.connect(partial(self.open_workspace, name, False))
@@ -10757,6 +10871,16 @@ class MainWindow(QMainWindow):
             self._set_tab_group_for_index(index, name, hex_color)
         add_group_action.triggered.connect(_assign_group_from_menu)
 
+        # グループの折りたたみ・展開オプション
+        if current_group:
+            context_menu.addSeparator()
+            if self._is_tab_group_collapsed(current_group):
+                expand_action = context_menu.addAction(qta.icon('fa5s.expand'), f"グループを展開 ({current_group})")
+                expand_action.triggered.connect(lambda: self._expand_tab_group(current_group))
+            else:
+                collapse_action = context_menu.addAction(qta.icon('fa5s.compress'), f"グループを折りたたむ ({current_group})")
+                collapse_action.triggered.connect(lambda: self._collapse_tab_group(current_group))
+
         context_menu.addSeparator()
 
         site_save_action = context_menu.addAction(qta.icon('fa5s.save'), "このサイト設定を保存")
@@ -10890,9 +11014,12 @@ class MainWindow(QMainWindow):
         items = []
         command_templates = [
             (":workspace-smart", "現在のタブ構成からスマート命名でワークスペース保存"),
+            (":workspace-last", "前回開いたワークスペースを再開"),
             (":snapshot-refresh", "現在ページを再取得して前回スナップショットと比較"),
             (":tabsleep-now", "現在タブを即時休止"),
+            (":tabsleep-list", "休止中タブの一覧を開く"),
             (":tabwake", "現在タブを復帰"),
+            (":tabwake-all", "休止中タブをすべて復帰"),
             (":group list", "定義済みタブグループ一覧"),
             (":rule list", "自動化ルール一覧"),
             (":downloads-summary", "ダウンロード状況サマリ"),
@@ -11339,6 +11466,10 @@ class MainWindow(QMainWindow):
         if not self.require_tool_feature('reading_list_tools', "リーディングリスト"):
             return
         dialog = ReadingListDialog(self, self)
+        dialog.exec()
+
+    def show_sleeping_tabs_dialog(self):
+        dialog = SleepingTabsDialog(self, self)
         dialog.exec()
 
     def open_benchmark_dialog(self):
@@ -11980,6 +12111,11 @@ class MainWindow(QMainWindow):
         meta["signature"] = self._workspace_signature(tabs)
         meta["suggested_name"] = self._suggest_workspace_name(tabs)
         meta["updated_at"] = str(meta.get("updated_at", "")).strip() or datetime.now().isoformat()
+        try:
+            meta["open_count"] = max(0, int(meta.get("open_count", 0) or 0))
+        except Exception:
+            meta["open_count"] = 0
+        meta["last_opened_at"] = str(meta.get("last_opened_at", "")).strip()
         return {"tabs": tabs, "meta": meta}
 
     def _workspace_tooltip(self, name):
@@ -11993,10 +12129,27 @@ class MainWindow(QMainWindow):
         updated_at = str(meta.get("updated_at", "")).strip()
         if updated_at:
             lines.append(f"更新: {updated_at}")
+        last_opened_at = str(meta.get("last_opened_at", "")).strip()
+        if last_opened_at:
+            lines.append(f"最近開いた日時: {last_opened_at}")
+        open_count = int(meta.get("open_count", 0) or 0)
+        if open_count:
+            lines.append(f"開いた回数: {open_count}")
         if urls:
             lines.append("")
             lines.extend(urls[:8])
         return "\n".join(lines)
+
+    def _recent_workspace_names(self, limit=5):
+        rows = []
+        for name, record in self.workspaces.items():
+            if not isinstance(record, dict):
+                continue
+            meta = record.get("meta", {}) if isinstance(record.get("meta", {}), dict) else {}
+            stamp = str(meta.get("last_opened_at", "")).strip() or str(meta.get("updated_at", "")).strip()
+            rows.append((stamp, name))
+        rows.sort(key=lambda item: (item[0], item[1].lower()), reverse=True)
+        return [name for _, name in rows[:max(1, int(limit or 1))] if name]
 
     def _tab_group_for_index(self, index):
         return self._normalize_tab_group_name(self.tab_group_assignments.get(int(index), ""))
@@ -12066,6 +12219,59 @@ class MainWindow(QMainWindow):
             if name not in used:
                 self.tab_groups.pop(name, None)
 
+    def _toggle_tab_group_collapsed(self, group_name):
+        """タブグループの折りたたみ状態を切り替える"""
+        group = self._normalize_tab_group_name(group_name)
+        if not group:
+            return False
+
+        if group in self.tab_group_collapsed:
+            self.tab_group_collapsed[group] = not self.tab_group_collapsed[group]
+        else:
+            self.tab_group_collapsed[group] = True
+
+        # 折りたたみ状態に応じてタブの表示を更新
+        self._update_tab_group_visibility()
+        return True
+
+    def _is_tab_group_collapsed(self, group_name):
+        """タブグループが折りたたまれているか確認"""
+        group = self._normalize_tab_group_name(group_name)
+        return self.tab_group_collapsed.get(group, False)
+
+    def _update_tab_group_visibility(self):
+        """折りたたまれたグループのタブを非表示にする"""
+        for i in range(self.tabs.count()):
+            group = self._tab_group_for_index(i)
+            if group and self._is_tab_group_collapsed(group):
+                # 折りたたまれたグループのタブを非表示にする
+                # 実際にはタブを削除するのではなく、表示を制御する
+                self.tabs.setTabVisible(i, False)
+            else:
+                self.tabs.setTabVisible(i, True)
+
+    def _expand_tab_group(self, group_name):
+        """タブグループを展開する"""
+        group = self._normalize_tab_group_name(group_name)
+        if group in self.tab_group_collapsed:
+            self.tab_group_collapsed[group] = False
+        self._update_tab_group_visibility()
+
+    def _collapse_tab_group(self, group_name):
+        """タブグループを折りたたむ"""
+        group = self._normalize_tab_group_name(group_name)
+        self.tab_group_collapsed[group] = True
+        self._update_tab_group_visibility()
+
+    def _get_tab_group_tabs(self, group_name):
+        """指定されたグループに属するタブのインデックスを取得"""
+        group = self._normalize_tab_group_name(group_name)
+        tabs = []
+        for i in range(self.tabs.count()):
+            if self._tab_group_for_index(i) == group:
+                tabs.append(i)
+        return tabs
+
     def _collect_workspace_tab_entries(self):
         entries = []
         for i in range(self.tabs.count()):
@@ -12120,17 +12326,75 @@ class MainWindow(QMainWindow):
         if bool(enabled):
             js = """
                 (function() {
-                    const id = '__verx_reader_mode_style__';
-                    if (!document.getElementById(id)) {
+                    const styleId = '__verx_reader_mode_style__';
+                    const shellId = '__verx_reader_mode_shell__';
+                    const progressId = '__verx_reader_mode_progress__';
+                    const tocId = '__verx_reader_mode_toc__';
+                    const cleanupKey = '__verxReaderCleanup__';
+                    if (!document.getElementById(styleId)) {
                         const style = document.createElement('style');
-                        style.id = id;
+                        style.id = styleId;
                         style.textContent = `
-                            img, video, iframe, aside, nav, footer, header { opacity: 0.15 !important; }
-                            body { max-width: 920px !important; margin: 0 auto !important; line-height: 1.8 !important; font-size: 18px !important; padding: 20px !important; }
-                            p, li, h1, h2, h3, h4 { letter-spacing: 0.01em !important; }
+                            html { scroll-behavior: smooth !important; }
+                            body { max-width: 860px !important; margin: 0 auto !important; padding: 36px 24px 96px !important; line-height: 1.9 !important; font-size: 18px !important; color: #e8edf4 !important; background: #11151b !important; }
+                            p, li, blockquote { font-size: 1em !important; letter-spacing: 0.01em !important; }
+                            h1, h2, h3, h4 { line-height: 1.25 !important; margin-top: 1.6em !important; }
+                            img, video, iframe { max-width: 100% !important; border-radius: 12px !important; }
+                            nav, aside, form, footer, header [role="banner"], .sidebar, .ads, .advertisement { display: none !important; }
                         `;
                         document.head.appendChild(style);
                     }
+                    const articleText = (document.body.innerText || '').trim();
+                    const words = articleText ? articleText.split(/\\s+/).filter(Boolean).length : 0;
+                    const minutes = Math.max(1, Math.round(words / 220));
+                    let shell = document.getElementById(shellId);
+                    if (!shell) {
+                        shell = document.createElement('div');
+                        shell.id = shellId;
+                        shell.style.cssText = 'position:fixed;top:18px;right:18px;z-index:2147483646;display:flex;flex-direction:column;gap:10px;align-items:flex-end;';
+                        document.body.appendChild(shell);
+                    }
+                    let progress = document.getElementById(progressId);
+                    if (!progress) {
+                        progress = document.createElement('div');
+                        progress.id = progressId;
+                        progress.style.cssText = 'position:fixed;top:0;left:0;height:3px;width:0;background:linear-gradient(90deg,#8bd3ff,#5ef0c7);z-index:2147483647;transition:width .12s ease;';
+                        document.body.appendChild(progress);
+                    }
+                    let meta = shell.querySelector('[data-verx-reader-meta]');
+                    if (!meta) {
+                        meta = document.createElement('div');
+                        meta.setAttribute('data-verx-reader-meta', '1');
+                        meta.style.cssText = 'padding:10px 14px;border-radius:14px;background:rgba(14,18,24,.78);backdrop-filter:blur(12px);color:#d9e3ee;font:12px/1.4 -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;border:1px solid rgba(255,255,255,.08);box-shadow:0 10px 30px rgba(0,0,0,.22);';
+                        shell.appendChild(meta);
+                    }
+                    meta.textContent = 'Reader Mode  ' + minutes + ' min read';
+                    const headings = Array.from(document.querySelectorAll('h1, h2, h3')).slice(0, 10);
+                    headings.forEach((el, idx) => {
+                        if (!el.id) el.id = 'verx-reader-heading-' + idx;
+                    });
+                    let toc = document.getElementById(tocId);
+                    if (!toc) {
+                        toc = document.createElement('div');
+                        toc.id = tocId;
+                        toc.style.cssText = 'max-width:260px;padding:10px 12px;border-radius:14px;background:rgba(14,18,24,.74);backdrop-filter:blur(12px);color:#c7d4e3;font:12px/1.45 -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;border:1px solid rgba(255,255,255,.08);box-shadow:0 10px 30px rgba(0,0,0,.22);';
+                        shell.appendChild(toc);
+                    }
+                    toc.innerHTML = headings.length ? '<div style="font-weight:600;margin-bottom:6px;color:#eef5ff;">On this page</div>' + headings.map((el) => '<div style="margin:4px 0;"><a href="#' + el.id + '" style="color:#9ed8ff;text-decoration:none;">' + (el.textContent || '').trim() + '</a></div>').join('') : '';
+                    const onScroll = function() {
+                        const doc = document.documentElement;
+                        const max = Math.max(1, doc.scrollHeight - window.innerHeight);
+                        const ratio = Math.max(0, Math.min(1, window.scrollY / max));
+                        progress.style.width = (ratio * 100).toFixed(1) + '%';
+                    };
+                    if (typeof window[cleanupKey] === 'function') {
+                        try { window[cleanupKey](); } catch (e) {}
+                    }
+                    window.addEventListener('scroll', onScroll, { passive: true });
+                    onScroll();
+                    window[cleanupKey] = function() {
+                        window.removeEventListener('scroll', onScroll);
+                    };
                     return 'on';
                 })();
             """
@@ -12139,9 +12403,15 @@ class MainWindow(QMainWindow):
             return
         js = """
             (function() {
-                const id = '__verx_reader_mode_style__';
-                const el = document.getElementById(id);
-                if (el) el.remove();
+                const ids = ['__verx_reader_mode_style__', '__verx_reader_mode_shell__', '__verx_reader_mode_progress__', '__verx_reader_mode_toc__'];
+                ids.forEach((id) => {
+                    const el = document.getElementById(id);
+                    if (el) el.remove();
+                });
+                if (typeof window.__verxReaderCleanup__ === 'function') {
+                    try { window.__verxReaderCleanup__(); } catch (e) {}
+                }
+                window.__verxReaderCleanup__ = null;
                 return 'off';
             })();
         """
@@ -12685,6 +12955,11 @@ class MainWindow(QMainWindow):
                 return
             if reply == QMessageBox.StandardButton.Yes:
                 name = existing_name
+        previous_meta = {}
+        if name in self.workspaces and isinstance(self.workspaces.get(name), dict):
+            current_meta = self.workspaces.get(name, {}).get("meta", {})
+            if isinstance(current_meta, dict):
+                previous_meta = dict(current_meta)
         self.workspaces[name] = self._normalize_workspace_record(name, {
             "tabs": entries,
             "meta": {
@@ -12692,6 +12967,8 @@ class MainWindow(QMainWindow):
                 "suggested_name": suggested_name,
                 "signature": signature,
                 "updated_at": datetime.now().isoformat(),
+                "open_count": previous_meta.get("open_count", 0),
+                "last_opened_at": previous_meta.get("last_opened_at", ""),
             },
         })
         self.save_workspaces()
@@ -12735,7 +13012,28 @@ class MainWindow(QMainWindow):
                 self.pinned_tabs.add(new_index)
                 self._refresh_tab_caption(new_index)
         self._cleanup_unused_tab_groups()
+        record = self.workspaces.get(name, {})
+        if isinstance(record, dict):
+            meta = record.setdefault("meta", {})
+            if isinstance(meta, dict):
+                meta["last_opened_at"] = datetime.now().isoformat()
+                try:
+                    meta["open_count"] = max(0, int(meta.get("open_count", 0) or 0)) + 1
+                except Exception:
+                    meta["open_count"] = 1
+        self.last_workspace_name = name
+        self.save_workspaces()
+        self.save_settings()
         self.status_bar.showMessage(f"ワークスペース読み込み: {name}", 3000)
+
+    def resume_last_workspace(self):
+        if not self.last_workspace_name:
+            self.status_bar.showMessage("前回のワークスペース履歴はありません", 2600)
+            return
+        if self.last_workspace_name not in self.workspaces:
+            self.status_bar.showMessage(f"前回のワークスペースが見つかりません: {self.last_workspace_name}", 2600)
+            return
+        self.open_workspace(self.last_workspace_name, append=False)
 
     def show_welcome_and_initial_settings(self):
         current_settings = {
@@ -13560,7 +13858,8 @@ class MainWindow(QMainWindow):
             ":dup / :closeleft / :closeright / :closeothers\n"
             ":site-save / :site-clear / :site-notify on|off / :site-permissions / :site-rules\n"
             ":rule list / :rule set <domain> <mute|reader|split> <on|off> / :rule delete <domain>\n"
-            ":tabsleep on|off / :tabsleep-min <2-240> / :tabsleep-pin on|off / :tabsleep-now / :tabwake\n"
+            ":workspace (管理) / :workspace-save / :workspace-smart / :workspace-last\n"
+            ":tabsleep on|off / :tabsleep-min <2-240> / :tabsleep-pin on|off / :tabsleep-now / :tabsleep-list / :tabwake / :tabwake-all\n"
             ":split / :split on|off / :split-open <url> / :split-orient <v|h>\n"
             ":profile / :profile list / :profile switch <name> / :profile add <name> / :profile delete <name>\n"
             ":ua / :ua list / :ua set <mode>|custom <ua> / :ua reset\n"
@@ -13866,8 +14165,14 @@ class MainWindow(QMainWindow):
         if cmd in ("tabsleep-now", "sleep-now"):
             self.sleep_tab_at_index(self.tabs.currentIndex())
             return True
+        if cmd in ("tabsleep-list", "sleep-list", "tabsleep-manage"):
+            self.show_sleeping_tabs_dialog()
+            return True
         if cmd in ("tabwake", "wake-tab", "tabsleep-wake"):
             self.wake_tab_at_index(self.tabs.currentIndex())
+            return True
+        if cmd in ("tabwake-all", "wake-all-tabs"):
+            self.wake_all_sleeping_tabs()
             return True
         if cmd == "split":
             v = arg.strip().lower()
@@ -14000,6 +14305,9 @@ class MainWindow(QMainWindow):
             return True
         if cmd in ("workspace-smart", "wssmart"):
             self.save_current_as_workspace(use_smart_name=True)
+            return True
+        if cmd in ("workspace-last", "ws-last", "workspace-resume"):
+            self.resume_last_workspace()
             return True
         if cmd == "workspace-open":
             if arg:
@@ -14583,9 +14891,57 @@ class MainWindow(QMainWindow):
     def _is_tab_sleeping(self, browser):
         return bool(getattr(browser, "_is_sleeping", False))
 
-    def _sleep_placeholder_html(self, title, url):
+    def _format_elapsed_brief(self, iso_value):
+        text = str(iso_value or "").strip()
+        if not text:
+            return "-"
+        try:
+            started_at = datetime.fromisoformat(text)
+        except Exception:
+            return "-"
+        elapsed = max(0, int((datetime.now() - started_at).total_seconds()))
+        if elapsed < 60:
+            return f"{elapsed}s"
+        if elapsed < 3600:
+            return f"{elapsed // 60}m"
+        if elapsed < 86400:
+            return f"{elapsed // 3600}h"
+        return f"{elapsed // 86400}d"
+
+    def _collect_sleeping_tabs(self):
+        rows = []
+        for index in range(self.tabs.count()):
+            browser = self.tabs.widget(index)
+            if not browser or not self._is_tab_sleeping(browser):
+                continue
+            snapshot = getattr(browser, "_sleep_snapshot", {}) or {}
+            title = str(snapshot.get("title", "")).strip() or self._tab_state_snapshot(browser, index).get("title", "Untitled")
+            url = str(snapshot.get("url", "")).strip() or self._tab_state_snapshot(browser, index).get("url", "")
+            sleep_at = str(snapshot.get("sleep_at", "")).strip()
+            rows.append({
+                "index": index,
+                "title": title,
+                "url": url,
+                "sleep_at": sleep_at,
+                "elapsed_label": self._format_elapsed_brief(sleep_at),
+            })
+        return rows
+
+    def _sleep_placeholder_html(self, title, url, thumbnail_base64=None):
         safe_title = html.escape(str(title or "Sleeping Tab"))
         safe_url = html.escape(str(url or ""))
+
+        # サムネイル表示部分
+        thumbnail_html = ""
+        if thumbnail_base64:
+            thumbnail_html = f"""
+              <div style="margin:16px 0; border:1px solid #2c3645; border-radius:8px; overflow:hidden;">
+                <img src="data:image/png;base64,{thumbnail_base64}"
+                     style="width:100%; height:auto; display:block;"
+                     alt="Thumbnail" />
+              </div>
+            """
+
         return f"""
         <html><head><meta charset='utf-8'></head>
         <body style="margin:0; background:#10131a; color:#dce5ef; font-family:'Segoe UI','Meiryo',sans-serif;">
@@ -14594,11 +14950,46 @@ class MainWindow(QMainWindow):
               <h2 style="margin:0 0 10px 0;">💤 タブを休止しました</h2>
               <div style="font-size:14px; opacity:.9; margin-bottom:8px;">{safe_title}</div>
               <div style="font-size:12px; color:#8fa2b8; word-break:break-all;">{safe_url}</div>
+              {thumbnail_html}
               <div style="margin-top:16px; font-size:12px; color:#95a5ba;">このタブを選択すると自動で復帰します。</div>
             </div>
           </div>
         </body></html>
         """
+
+    def _capture_tab_thumbnail(self, browser):
+        """タブのサムネイルをキャプチャしてbase64エンコードされた画像を返す"""
+        try:
+            # ページのサイズを取得
+            size = browser.page().contentsSize()
+            if size.width() <= 0 or size.height() <= 0:
+                return None
+
+            # サムネイル用のサイズ（最大幅800px、高さ600px）
+            thumbnail_size = QSize(min(800, size.width()), min(600, size.height()))
+
+            # 画像をキャプチャ
+            image = browser.grabFramebuffer()
+            if image.isNull():
+                return None
+
+            # サムネイルサイズにリサイズ
+            image = image.scaled(thumbnail_size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+
+            # PNGとしてバイト配列に変換
+            import io
+            buffer = io.BytesIO()
+            image.save(buffer, "PNG")
+            buffer.seek(0)
+
+            # Base64エンコード
+            import base64
+            thumbnail_base64 = base64.b64encode(buffer.read()).decode('utf-8')
+            return thumbnail_base64
+
+        except Exception as e:
+            print(f"サムネイルキャプチャエラー: {e}")
+            return None
 
     def _put_tab_to_sleep(self, browser, index=None):
         if not browser or self._is_tab_sleeping(browser):
@@ -14616,9 +15007,15 @@ class MainWindow(QMainWindow):
             "title": self._tab_state_snapshot(browser, index).get("title", "Untitled"),
             "sleep_at": datetime.now().isoformat(),
         }
+
+        # サムネイルをキャプチャ
+        thumbnail_base64 = self._capture_tab_thumbnail(browser)
+        if thumbnail_base64:
+            snapshot["thumbnail"] = thumbnail_base64
+
         browser._sleep_snapshot = snapshot
         browser._is_sleeping = True
-        browser.setHtml(self._sleep_placeholder_html(snapshot["title"], snapshot["url"]), QUrl("verx://sleep"))
+        browser.setHtml(self._sleep_placeholder_html(snapshot["title"], snapshot["url"], snapshot.get("thumbnail")), QUrl("verx://sleep"))
         idx = self.tabs.indexOf(browser) if index is None else index
         if idx >= 0:
             browser.setProperty("verx_base_title", snapshot["title"])
@@ -14735,6 +15132,17 @@ class MainWindow(QMainWindow):
             self.status_bar.showMessage("タブを復帰しました", 2200)
             return True
         return False
+
+    def wake_all_sleeping_tabs(self):
+        woke = 0
+        for index in range(self.tabs.count()):
+            if self.wake_tab_at_index(index):
+                woke += 1
+        if woke:
+            self.status_bar.showMessage(f"休止中タブを{woke}件復帰しました", 2400)
+        else:
+            self.status_bar.showMessage("休止中のタブはありません", 2200)
+        return woke
 
     def _apply_split_orientation(self):
         orient = Qt.Orientation.Horizontal if self.split_view_orientation == "vertical" else Qt.Orientation.Vertical
@@ -15167,6 +15575,8 @@ class MainWindow(QMainWindow):
         state = self._browser_load_state.get(id(browser), {})
         elapsed = max(0.0, time.perf_counter() - float(state.get("started_at", time.perf_counter())))
         fallback_opened = False
+        if ok and browser in self.reader_mode_tabs:
+            QTimer.singleShot(80, lambda b=browser: self._set_reader_mode_for_browser(b, True))
         if not ok and self._looks_like_pdf_url(browser.url()):
             fallback_opened = self._open_local_pdf_externally(browser.url())
             if fallback_opened:

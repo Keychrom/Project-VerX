@@ -10,7 +10,7 @@ from cx_Freeze import Executable, setup
 MSI_UPGRADE_CODE = "{5D11E2A9-6638-4E53-88E0-51A1F24AE8AB}"
 
 APP_NAME = "VERX"
-APP_VERSION = os.environ.get("VERX_VERSION", "0.9.3")
+APP_VERSION = os.environ.get("VERX_VERSION", "0.9.4")
 APP_DESCRIPTION = "VERX Application"
 APP_PUBLISHER = "Studio Nosa"
 
@@ -23,6 +23,12 @@ def existing_include_files():
         abs_path = ROOT_DIR / rel_path
         if abs_path.exists():
             files.append(rel_path)
+    asset_dirs = (
+    )
+    for rel_dir in asset_dirs:
+        abs_dir = ROOT_DIR / rel_dir
+        if abs_dir.exists() and abs_dir.is_dir():
+            files.append((str(abs_dir), rel_dir))
     return files
 
 
