@@ -53,7 +53,7 @@ from datastore import *  # noqa: F401,F403
 
 DEFAULT_URL = "https://www.google.com"
 DEFAULT_STOCK_SYMBOLS = ["AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "TSLA", "BRK-B"]
-APP_VERSION = "5.0.0"
+APP_VERSION = "0.9.6"
 DEFAULT_UPDATE_REPO = "Keychrom/Project-VerX"
 DEFAULT_UPDATE_CHECK_INTERVAL_HOURS = 12
 DEFAULT_UPDATER_CANDIDATES = (
