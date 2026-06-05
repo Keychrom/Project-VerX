@@ -42,6 +42,17 @@ build_exe_options = {
         "PySide6.QtWebEngineWidgets",
     ],
     "excludes": ["tkinter", "unittest", "pydoc_data"],
+    # verx.py was split into these sibling modules; make sure cx_Freeze bundles them.
+    "includes": [
+        "paths",
+        "datastore",
+        "config",
+        "i18n",
+        "theme",
+        "widgets",
+        "extensions",
+        "main_window",
+    ],
     "include_files": existing_include_files(),
     "include_msvcr": True,
     "optimize": 1,
