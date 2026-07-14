@@ -271,6 +271,29 @@ class MainWindow(QMainWindow):
         self.zoom_label.setStyleSheet("color: #a0a0a0; font-size: 9pt;")
         self.status_bar.addPermanentWidget(self.zoom_label)
 
+        # --- プライバシー・シールド（ブロック数バッジ + ETPトグル） ---
+        self.privacy_shield_button = QToolButton()
+        self.privacy_shield_button.setObjectName("privacy_shield_button")
+        self.privacy_shield_button.setAutoRaise(True)
+        self.privacy_shield_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.privacy_shield_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.privacy_shield_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.privacy_shield_button.setText("0")
+        self.privacy_shield_button.setStyleSheet(
+            "QToolButton { color: #a0a0a0; font-size: 9pt; border: none; padding: 0 4px; }"
+            "QToolButton::menu-indicator { image: none; }"
+        )
+        self._update_privacy_shield_icon()
+        self._privacy_shield_menu = QMenu(self)
+        self.privacy_shield_button.setMenu(self._privacy_shield_menu)
+        self._privacy_shield_menu.aboutToShow.connect(self._rebuild_privacy_shield_menu)
+        self.status_bar.addPermanentWidget(self.privacy_shield_button)
+        # AdBlocker からのブロック通知でバッジを更新
+        try:
+            self.ad_blocker.blocked.connect(self._on_request_blocked)
+        except Exception:
+            pass
+
         self.load_indicator = QLabel("")
         self.load_indicator.setStyleSheet(f"color: {self.accent_color}; font-size: 9pt;")
         self.status_bar.addPermanentWidget(self.load_indicator)
@@ -944,55 +967,70 @@ class MainWindow(QMainWindow):
         return True, f"User-Agentを変更しました: {mode_label}"
 
     def load_settings(self):
+        # 生データを読み、スキーマで「単純キー」を部分復旧する。
+        # 1 つのキーが壊れても他に波及させない(=全部デフォルトに落ちない)。
+        raw = _data_load(DATA_KEY_SETTINGS, default={}, legacy_path=SETTINGS_FILE)
+        if not isinstance(raw, dict):
+            raw = {}
+        validated, broken = apply_settings_schema(raw)
+        if broken:
+            print(f"Settings: recovered defaults for broken keys: {sorted(broken)}")
+
+        # --- スキーマで検証済みの単純キーを属性に流し込む ---
+        self.new_tab_url = validated['new_tab_url']
+        self.adblock_enabled = validated['adblock_enabled']
+        self.adblock_lists = validated['adblock_lists']
+        self.enhanced_tracking_protection = validated['enhanced_tracking_protection']
+        self.theme = validated['theme']
+        self.accent_color = validated['accent_color']
+        self.language = validated['language']
+        self.font_size = validated['font_size']
+        self.max_tab_width = validated['max_tab_width']
+        self.tab_bar_position = validated['tab_bar_position']
+        self.search_engine = validated['search_engine']
+        self.restore_session_on_start = validated['restore_session']
+        self.show_status_bar_setting = validated['show_status_bar']
+        self.startup_splash_style = validated['startup_splash_style']
+        self.startup_splash_custom = validated['startup_splash_custom']
+        self.do_not_track = validated['do_not_track']
+        self.javascript_enabled = validated['javascript_enabled']
+        self.mouse_gestures_enabled = validated['mouse_gestures_enabled']
+        self.mouse_gesture_bindings = validated['mouse_gesture_bindings']
+        self.user_agent_mode = validated['user_agent_mode']
+        self.user_agent_custom = validated['user_agent_custom']
+        self.onboarding_completed = validated['onboarding_completed']
+        self.last_workspace_name = validated['last_workspace_name']
+        self.tab_sleep_enabled = validated['tab_sleep_enabled']
+        self.tab_sleep_minutes = validated['tab_sleep_minutes']
+        self.tab_sleep_exclude_pinned = validated['tab_sleep_exclude_pinned']
+        self.split_view_orientation = validated['split_view_orientation']
+        self.download_auto_sort_enabled = validated['download_auto_sort_enabled']
+        self.auto_check_updates = validated['auto_check_updates']
+        self.update_repo = validated['update_repo'] or DEFAULT_UPDATE_REPO
+        self.update_check_interval_hours = validated['update_check_interval_hours']
+        self.last_update_check_ts = validated['last_update_check_ts']
+        self.updater_path = validated['updater_path']
+
+        # tab_group_collapsed は単純な dict だが従来 dict() コピーしていたので踏襲
         try:
-            settings = _data_load(DATA_KEY_SETTINGS, default={}, legacy_path=SETTINGS_FILE)
-            if not isinstance(settings, dict):
-                settings = {}
-            self.new_tab_url = settings.get('new_tab_url', DEFAULT_URL)
-            self.adblock_enabled = settings.get('adblock_enabled', True)
-            self.adblock_lists = settings.get('adblock_lists', ["https://easylist.to/easylist/easylist.txt"])
-            self.theme = settings.get('theme', 'dark')
-            self.accent_color = _normalize_hex_color(settings.get('accent_color', '#af52de'))
-            loaded_language = settings.get('language', 'ja')
-            self.language = loaded_language if loaded_language in SUPPORTED_LANGUAGES else 'ja'
-            self.font_size = settings.get('font_size', 10)
-            self.max_tab_width = settings.get('max_tab_width', 200)
-            self.tab_bar_position = settings.get('tab_bar_position', 'top')
-            self.search_engine = settings.get('search_engine', 'Google')
-            self.restore_session_on_start = settings.get('restore_session', True)
-            self.show_status_bar_setting = settings.get('show_status_bar', True)
-            self.startup_splash_style = normalize_startup_splash_style(
-                settings.get('startup_splash_style', 'studio_nosa')
-            )
-            self.startup_splash_custom = sanitize_startup_splash_custom(
-                settings.get('startup_splash_custom', {})
-            )
-            self.do_not_track = settings.get('do_not_track', False)
-            self.javascript_enabled = settings.get('javascript_enabled', True)
-            self.mouse_gestures_enabled = bool(settings.get('mouse_gestures_enabled', True))
-            self.mouse_gesture_bindings = sanitize_mouse_gesture_bindings(
-                settings.get('mouse_gesture_bindings', DEFAULT_MOUSE_GESTURE_BINDINGS)
-            )
-            self.user_agent_mode = normalize_user_agent_mode(settings.get('user_agent_mode', 'default'))
-            self.user_agent_custom = sanitize_custom_user_agent(settings.get('user_agent_custom', ''))
-            self.onboarding_completed = settings.get('onboarding_completed', False)
-            self.last_workspace_name = str(settings.get('last_workspace_name', '') or '').strip()
-            self.tab_sleep_enabled = bool(settings.get('tab_sleep_enabled', True))
-            try:
-                self.tab_sleep_minutes = max(2, min(240, int(settings.get('tab_sleep_minutes', 25))))
-            except Exception:
-                self.tab_sleep_minutes = 25
-            self.tab_sleep_exclude_pinned = bool(settings.get('tab_sleep_exclude_pinned', True))
-            self.tab_group_collapsed = dict(settings.get('tab_group_collapsed', {}))
-            self.split_view_orientation = "horizontal" if str(settings.get('split_view_orientation', 'vertical')).lower() == "horizontal" else "vertical"
-            self.download_auto_sort_enabled = bool(settings.get('download_auto_sort_enabled', False))
-            loaded_flags = settings.get('tool_feature_flags', {})
-            self.tool_feature_flags = DEFAULT_TOOL_FEATURE_FLAGS.copy()
+            self.tab_group_collapsed = dict(validated.get('tab_group_collapsed', {}) or {})
+        except Exception:
+            self.tab_group_collapsed = {}
+
+        # --- 複雑な構造のキーは個別に try で囲み、壊れても単体で握りつぶす ---
+        self.tool_feature_flags = DEFAULT_TOOL_FEATURE_FLAGS.copy()
+        try:
+            loaded_flags = validated.get('tool_feature_flags', {})
             if isinstance(loaded_flags, dict):
                 for key in self.tool_feature_flags.keys():
                     if key in loaded_flags:
                         self.tool_feature_flags[key] = bool(loaded_flags.get(key))
-            loaded_rules = settings.get('download_auto_sort_rules', {})
+        except Exception as e:
+            print(f"Settings: tool_feature_flags reset ({e})")
+
+        self.download_auto_sort_rules = getattr(self, 'download_auto_sort_rules', {})
+        try:
+            loaded_rules = validated.get('download_auto_sort_rules', {})
             if isinstance(loaded_rules, dict):
                 clean_rules = {}
                 for folder, ext_list in loaded_rules.items():
@@ -1008,8 +1046,12 @@ class MainWindow(QMainWindow):
                             clean_rules[folder.strip()] = clean_ext
                 if clean_rules:
                     self.download_auto_sort_rules = clean_rules
-            loaded_site_prefs = settings.get('site_preferences', {})
-            self.site_preferences = {}
+        except Exception as e:
+            print(f"Settings: download_auto_sort_rules reset ({e})")
+
+        self.site_preferences = {}
+        try:
+            loaded_site_prefs = validated.get('site_preferences', {})
             if isinstance(loaded_site_prefs, dict):
                 for host, pref in loaded_site_prefs.items():
                     if isinstance(host, str) and isinstance(pref, dict):
@@ -1028,8 +1070,12 @@ class MainWindow(QMainWindow):
                             if permission_key in pref:
                                 clean_pref[permission_key] = bool(pref.get(permission_key))
                         self.site_preferences[host.lower()] = clean_pref
-            loaded_automation_rules = settings.get('site_automation_rules', {})
-            self.site_automation_rules = {}
+        except Exception as e:
+            print(f"Settings: site_preferences reset ({e})")
+
+        self.site_automation_rules = {}
+        try:
+            loaded_automation_rules = validated.get('site_automation_rules', {})
             if isinstance(loaded_automation_rules, dict):
                 for host, rule in loaded_automation_rules.items():
                     if not isinstance(host, str) or not isinstance(rule, dict):
@@ -1042,14 +1088,22 @@ class MainWindow(QMainWindow):
                         "reader": bool(rule.get("reader", False)),
                         "split": bool(rule.get("split", False)),
                     }
-            loaded_home_visibility = settings.get('home_card_visibility', {})
-            self.home_card_visibility = DEFAULT_HOME_CARD_VISIBILITY.copy()
+        except Exception as e:
+            print(f"Settings: site_automation_rules reset ({e})")
+
+        self.home_card_visibility = DEFAULT_HOME_CARD_VISIBILITY.copy()
+        try:
+            loaded_home_visibility = validated.get('home_card_visibility', {})
             if isinstance(loaded_home_visibility, dict):
                 for key in self.home_card_visibility.keys():
                     if key in loaded_home_visibility:
                         self.home_card_visibility[key] = bool(loaded_home_visibility.get(key))
-            loaded_home_pins = settings.get('home_pinned_links', [])
-            self.home_pinned_links = []
+        except Exception as e:
+            print(f"Settings: home_card_visibility reset ({e})")
+
+        self.home_pinned_links = []
+        try:
+            loaded_home_pins = validated.get('home_pinned_links', [])
             if isinstance(loaded_home_pins, list):
                 for item in loaded_home_pins:
                     if isinstance(item, dict):
@@ -1057,61 +1111,28 @@ class MainWindow(QMainWindow):
                         u = str(item.get('url', '')).strip()
                         if n and u:
                             self.home_pinned_links.append({'name': n, 'url': u})
-            self.stock_favorites = self._sanitize_stock_favorites(
-                settings.get('stock_favorites', DEFAULT_STOCK_SYMBOLS[:6])
-            )
-            self.auto_check_updates = bool(settings.get('auto_check_updates', True))
-            self.update_repo = str(settings.get('update_repo', DEFAULT_UPDATE_REPO) or DEFAULT_UPDATE_REPO).strip()
-            if not self.update_repo:
-                self.update_repo = DEFAULT_UPDATE_REPO
-            try:
-                self.update_check_interval_hours = max(
-                    1, int(settings.get('update_check_interval_hours', DEFAULT_UPDATE_CHECK_INTERVAL_HOURS))
-                )
-            except Exception:
-                self.update_check_interval_hours = DEFAULT_UPDATE_CHECK_INTERVAL_HOURS
-            try:
-                self.last_update_check_ts = float(settings.get('last_update_check_ts', 0.0) or 0.0)
-            except Exception:
-                self.last_update_check_ts = 0.0
-            self.updater_path = str(settings.get('updater_path', '') or '').strip()
         except Exception as e:
-            print(f"Settings load failed: {e}, using defaults")
-            self.adblock_enabled = True
-            self.adblock_lists = ["https://easylist.to/easylist/easylist.txt"]
-            self.tool_feature_flags = DEFAULT_TOOL_FEATURE_FLAGS.copy()
-            self.site_preferences = {}
-            self.site_automation_rules = {}
-            self.home_card_visibility = DEFAULT_HOME_CARD_VISIBILITY.copy()
-            self.home_pinned_links = []
-            self.stock_favorites = DEFAULT_STOCK_SYMBOLS[:6]
-            self.download_auto_sort_enabled = False
-            self.startup_splash_style = "studio_nosa"
-            self.startup_splash_custom = default_startup_splash_custom()
-            self.mouse_gestures_enabled = True
-            self.mouse_gesture_bindings = [dict(item) for item in DEFAULT_MOUSE_GESTURE_BINDINGS]
-            self.user_agent_mode = "default"
-            self.user_agent_custom = ""
-            self.last_workspace_name = ""
-            self.tab_sleep_enabled = True
-            self.tab_sleep_minutes = 25
-            self.tab_sleep_exclude_pinned = True
-            self.split_view_orientation = "vertical"
-            self.auto_check_updates = True
-            self.update_repo = DEFAULT_UPDATE_REPO
-            self.update_check_interval_hours = DEFAULT_UPDATE_CHECK_INTERVAL_HOURS
-            self.last_update_check_ts = 0.0
-            self.updater_path = ""
+            print(f"Settings: home_pinned_links reset ({e})")
+
+        try:
+            self.stock_favorites = self._sanitize_stock_favorites(
+                validated.get('stock_favorites', DEFAULT_STOCK_SYMBOLS[:6])
+            )
+        except Exception as e:
+            print(f"Settings: stock_favorites reset ({e})")
+            self.stock_favorites = list(DEFAULT_STOCK_SYMBOLS[:6])
 
         self.ad_blocker.set_enabled(self.adblock_enabled)
         self.ad_blocker.set_blocklists(self.adblock_lists)
         self.ad_blocker.set_do_not_track(self.do_not_track)
+        self.ad_blocker.set_enhanced_tracking(self.enhanced_tracking_protection)
 
     def _settings_snapshot(self):
         return {
             'new_tab_url': self.new_tab_url,
             'adblock_enabled': self.adblock_enabled,
             'adblock_lists': self.adblock_lists,
+            'enhanced_tracking_protection': getattr(self, 'enhanced_tracking_protection', True),
             'theme': self.theme,
             'accent_color': self.accent_color,
             'language': self.language,
@@ -1163,14 +1184,21 @@ class MainWindow(QMainWindow):
             raw = _data_load(DATA_KEY_BOOKMARKS, default=[], legacy_path=BOOKMARKS_FILE)
             if isinstance(raw, list):
                 clean = []
+                skipped = 0
                 for item in raw:
                     if not isinstance(item, dict):
+                        skipped += 1
                         continue
                     normalized = self._normalize_bookmark_entry(item)
                     if normalized:
                         clean.append(normalized)
+                    else:
+                        skipped += 1
+                if skipped:
+                    print(f"ブックマーク: 壊れたエントリ {skipped} 件をスキップしました")
                 self.bookmarks = clean
             else:
+                print("ブックマーク: データ形式が不正なため空で開始します")
                 self.bookmarks = []
         except Exception as e:
             print(f"ブックマーク読込失敗: {e}")
@@ -1196,14 +1224,42 @@ class MainWindow(QMainWindow):
         key = str(location or "menu").strip().lower()
         return [b for b in self.bookmarks if str(b.get("location", "menu")).lower() == key]
 
+    def _normalize_history_entry(self, item):
+        """履歴1件を検証して正規化する。壊れていれば None を返す(=スキップ)。"""
+        if not isinstance(item, dict):
+            return None
+        url = str(item.get("url", "")).strip()
+        if not url:
+            return None
+        title = str(item.get("title", "")).strip() or url
+        timestamp = item.get("timestamp", "")
+        if not isinstance(timestamp, str):
+            timestamp = str(timestamp) if timestamp is not None else ""
+        return {"title": title, "url": url, "timestamp": timestamp}
+
     def load_history(self):
         try:
-            self.history = _data_load(DATA_KEY_HISTORY, default=[], legacy_path=HISTORY_FILE)
-            if isinstance(self.history, list) and len(self.history) > MAX_HISTORY_ENTRIES:
-                self.history = self.history[-MAX_HISTORY_ENTRIES:]
+            raw = _data_load(DATA_KEY_HISTORY, default=[], legacy_path=HISTORY_FILE)
         except Exception as e:
             print(f"履歴読込失敗: {e}")
             self.history = []
+            return
+        clean = []
+        if isinstance(raw, list):
+            skipped = 0
+            for item in raw:
+                normalized = self._normalize_history_entry(item)
+                if normalized:
+                    clean.append(normalized)
+                else:
+                    skipped += 1
+            if skipped:
+                print(f"履歴: 壊れたエントリ {skipped} 件をスキップしました")
+        else:
+            print("履歴: データ形式が不正なため空で開始します")
+        if len(clean) > MAX_HISTORY_ENTRIES:
+            clean = clean[-MAX_HISTORY_ENTRIES:]
+        self.history = clean
 
     def save_history(self):
         try:
@@ -1214,17 +1270,27 @@ class MainWindow(QMainWindow):
     def load_snapshots(self):
         try:
             data = _data_load(DATA_KEY_SNAPSHOTS, default=[], legacy_path=SNAPSHOTS_FILE)
-            if isinstance(data, list):
-                clean = []
-                for item in data:
-                    normalized = self._normalize_snapshot_entry(item)
-                    if normalized:
-                        clean.append(normalized)
-                self.page_snapshots = clean
-            else:
-                self.page_snapshots = []
-        except Exception:
+        except Exception as e:
+            print(f"スナップショット読込失敗: {e}")
             self.page_snapshots = []
+            return
+        clean = []
+        if isinstance(data, list):
+            skipped = 0
+            for item in data:
+                try:
+                    normalized = self._normalize_snapshot_entry(item)
+                except Exception:
+                    normalized = None
+                if normalized:
+                    clean.append(normalized)
+                else:
+                    skipped += 1
+            if skipped:
+                print(f"スナップショット: 壊れたエントリ {skipped} 件をスキップしました")
+        else:
+            print("スナップショット: データ形式が不正なため空で開始します")
+        self.page_snapshots = clean
 
     def save_snapshots(self):
         try:
@@ -1384,19 +1450,31 @@ class MainWindow(QMainWindow):
     def load_workspaces(self):
         try:
             data = _data_load(DATA_KEY_WORKSPACES, default={}, legacy_path=WORKSPACES_FILE)
-            if isinstance(data, dict):
-                clean = {}
-                for name, items in data.items():
-                    if not isinstance(name, str):
-                        continue
+        except Exception as e:
+            print(f"ワークスペース読込失敗: {e}")
+            self.workspaces = {}
+            return
+        clean = {}
+        if isinstance(data, dict):
+            skipped = 0
+            for name, items in data.items():
+                if not isinstance(name, str):
+                    skipped += 1
+                    continue
+                try:
                     record = self._normalize_workspace_record(name, items)
                     if record.get("tabs"):
                         clean[name] = record
-                self.workspaces = clean
-            else:
-                self.workspaces = {}
-        except Exception:
-            self.workspaces = {}
+                    else:
+                        skipped += 1
+                except Exception:
+                    skipped += 1
+                    continue
+            if skipped:
+                print(f"ワークスペース: 壊れたエントリ {skipped} 件をスキップしました")
+        else:
+            print("ワークスペース: データ形式が不正なため空で開始します")
+        self.workspaces = clean
 
     def save_workspaces(self):
         try:
@@ -1416,27 +1494,43 @@ class MainWindow(QMainWindow):
     def load_reading_list(self):
         try:
             data = _data_load(DATA_KEY_READING_LIST, default=[], legacy_path=READING_LIST_FILE)
-            if isinstance(data, list):
-                clean = []
-                for item in data:
+        except Exception as e:
+            print(f"リーディングリスト読込失敗: {e}")
+            self.reading_list = []
+            return
+        clean = []
+        if isinstance(data, list):
+            skipped = 0
+            for item in data:
+                # 1 件の破損(例: priority に文字列)で全体を失わないよう個別保護
+                try:
                     if not isinstance(item, dict):
+                        skipped += 1
                         continue
                     url = str(item.get("url", "")).strip()
-                    title = str(item.get("title", "")).strip() or "Untitled"
                     if not url:
+                        skipped += 1
                         continue
+                    title = str(item.get("title", "")).strip() or "Untitled"
+                    try:
+                        priority = int(item.get("priority", 0))
+                    except Exception:
+                        priority = 0
                     clean.append({
                         "url": url,
                         "title": title,
                         "added_at": str(item.get("added_at", "")),
                         "is_read": bool(item.get("is_read", False)),
-                        "priority": int(item.get("priority", 0)),
+                        "priority": priority,
                     })
-                self.reading_list = clean
-            else:
-                self.reading_list = []
-        except Exception:
-            self.reading_list = []
+                except Exception:
+                    skipped += 1
+                    continue
+            if skipped:
+                print(f"リーディングリスト: 壊れたエントリ {skipped} 件をスキップしました")
+        else:
+            print("リーディングリスト: データ形式が不正なため空で開始します")
+        self.reading_list = clean
 
     def save_reading_list(self):
         try:
@@ -1742,14 +1836,21 @@ class MainWindow(QMainWindow):
     def restore_session(self):
         restored = False
         restored_index = 0
-        state = _data_load(DATA_KEY_SESSION_STATE, default=None, legacy_path=SESSION_STATE_FILE)
+        try:
+            state = _data_load(DATA_KEY_SESSION_STATE, default=None, legacy_path=SESSION_STATE_FILE)
+        except Exception as e:
+            print(f"セッション状態の読込失敗: {e}")
+            state = None
         seen_keys = set()
         restored_count = 0
         if isinstance(state, dict):
             tab_items = state.get("tabs", [])
             if isinstance(tab_items, list) and tab_items:
                 for item in tab_items:
-                    if isinstance(item, dict):
+                    if not isinstance(item, dict):
+                        continue
+                    # 1 タブの復元失敗が以降のタブを巻き込まないよう個別に保護
+                    try:
                         url = str(item.get("url", "")).strip()
                         title = str(item.get("title", "")).strip() or "新しいタブ"
                         qurl, key = self._normalize_session_restore_url(url)
@@ -1761,8 +1862,14 @@ class MainWindow(QMainWindow):
                         restored_count += 1
                         if restored_count >= MAX_SESSION_RESTORE_TABS:
                             break
+                    except Exception as e:
+                        print(f"タブ復元をスキップ: {e}")
+                        continue
                 if restored:
-                    restored_index = int(state.get("current_index", 0) or 0)
+                    try:
+                        restored_index = int(state.get("current_index", 0) or 0)
+                    except Exception:
+                        restored_index = 0
                     if state.get("dirty", False):
                         self._crash_recovered = True
         if not restored:
@@ -1770,15 +1877,19 @@ class MainWindow(QMainWindow):
                 urls = _data_load(DATA_KEY_SESSION_URLS, default=[], legacy_path=SESSION_FILE)
                 if urls and isinstance(urls, list):
                     for url in urls:
-                        qurl, key = self._normalize_session_restore_url(url)
-                        if not qurl or not key or key in seen_keys:
+                        try:
+                            qurl, key = self._normalize_session_restore_url(url)
+                            if not qurl or not key or key in seen_keys:
+                                continue
+                            seen_keys.add(key)
+                            self.add_new_tab(qurl)
+                            restored = True
+                            restored_count += 1
+                            if restored_count >= MAX_SESSION_RESTORE_TABS:
+                                break
+                        except Exception as e:
+                            print(f"タブ復元をスキップ: {e}")
                             continue
-                        seen_keys.add(key)
-                        self.add_new_tab(qurl)
-                        restored = True
-                        restored_count += 1
-                        if restored_count >= MAX_SESSION_RESTORE_TABS:
-                            break
             except Exception as e:
                 print(f"セッション復元失敗: {e}")
         if restored:
@@ -2160,6 +2271,9 @@ class MainWindow(QMainWindow):
             clear_action = self.history_menu.addAction("履歴を削除")
             clear_action.setIcon(qta.icon('fa5s.trash-alt'))
             clear_action.triggered.connect(self.clear_history)
+            clear_all_action = self.history_menu.addAction("すべての閲覧データを削除...")
+            clear_all_action.setIcon(qta.icon('fa5s.eraser'))
+            clear_all_action.triggered.connect(self.clear_all_browsing_data)
 
     def show_bookmark_context_menu(self, pos):
         action = self.bookmarks_menu.actionAt(pos)
@@ -2902,11 +3016,10 @@ class MainWindow(QMainWindow):
             clean.append(s)
         if not clean:
             return {}
-        query = ",".join(clean[:30])
-        endpoints = [
-            f"https://query1.finance.yahoo.com/v7/finance/quote?symbols={quote(query)}",
-            f"https://query2.finance.yahoo.com/v7/finance/quote?symbols={quote(query)}",
-        ]
+
+        # Yahoo Finance の v7/finance/quote は crumb/Cookie 認証が必須になり
+        # 401 を返すようになった。認証不要の v8/finance/chart を銘柄ごとに叩き、
+        # 表示側が期待する v7 互換の dict に整形して返す(表示コードは無変更)。
         headers = {
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -2914,10 +3027,32 @@ class MainWindow(QMainWindow):
             ),
             "Accept": "application/json,text/plain,*/*",
             "Accept-Language": "ja,en-US;q=0.9,en;q=0.8",
-            "Referer": "https://finance.yahoo.com/",
         }
+        out = {}
         last_error = ""
-        for url in endpoints:
+        for symbol in clean[:30]:
+            item = self._fetch_single_quote_via_chart(symbol, headers)
+            if item is not None:
+                out[symbol] = item
+            else:
+                last_error = getattr(self, "_last_stock_fetch_error", "") or "no quote data"
+
+        if out:
+            self._last_stock_fetch_error = "" if len(out) == len(clean[:30]) else last_error
+            return out
+
+        self._last_stock_fetch_error = last_error or "no quote data"
+        return {}
+
+    def _fetch_single_quote_via_chart(self, symbol, headers):
+        """1 銘柄を v8/finance/chart で取得し、v7/quote 互換 dict に整形する。"""
+        hosts = ("query1.finance.yahoo.com", "query2.finance.yahoo.com")
+        last_error = ""
+        for host in hosts:
+            url = (
+                f"https://{host}/v8/finance/chart/{quote(symbol)}"
+                "?interval=1d&range=1d"
+            )
             req = Request(url, headers=headers)
             try:
                 with urlopen(req, timeout=10) as resp:
@@ -2926,29 +3061,48 @@ class MainWindow(QMainWindow):
                 last_error = str(e)
                 continue
 
-            results = payload.get("quoteResponse", {}).get("result", [])
-            if not isinstance(results, list):
-                last_error = "invalid response format"
+            try:
+                chart = payload.get("chart", {})
+                err = chart.get("error")
+                if err:
+                    last_error = str(err.get("description") or err)
+                    continue
+                results = chart.get("result") or []
+                if not results:
+                    last_error = "no quote data"
+                    continue
+                meta = results[0].get("meta", {}) or {}
+                price = meta.get("regularMarketPrice")
+                prev_close = (
+                    meta.get("previousClose")
+                    if meta.get("previousClose") is not None
+                    else meta.get("chartPreviousClose")
+                )
+                change = None
+                change_pct = None
+                if isinstance(price, (int, float)) and isinstance(prev_close, (int, float)) and prev_close:
+                    change = price - prev_close
+                    change_pct = (change / prev_close) * 100.0
+                # v7 互換のキー名に詰め替える(表示側がそのまま読める)
+                item = {
+                    "symbol": self._normalize_stock_symbol(meta.get("symbol", symbol)) or symbol,
+                    "shortName": meta.get("shortName") or meta.get("longName") or symbol,
+                    "longName": meta.get("longName"),
+                    "regularMarketPrice": price,
+                    "regularMarketChange": change,
+                    "regularMarketChangePercent": change_pct,
+                    "marketState": meta.get("marketState") or "-",
+                    "regularMarketTime": meta.get("regularMarketTime"),
+                    "currency": meta.get("currency"),
+                }
+                self._last_stock_fetch_error = ""
+                return item
+            except Exception as e:
+                last_error = str(e)
                 continue
 
-            out = {}
-            for item in results:
-                if not isinstance(item, dict):
-                    continue
-                symbol = self._normalize_stock_symbol(item.get("symbol", ""))
-                if not symbol:
-                    continue
-                out[symbol] = item
-            if out:
-                self._last_stock_fetch_error = ""
-                return out
-
-            quote_error = payload.get("quoteResponse", {}).get("error")
-            if quote_error:
-                last_error = str(quote_error)
-
         self._last_stock_fetch_error = last_error or "no quote data"
-        return {}
+        return None
 
     def open_stock_quotes_tool(self, prefill_symbol=""):
         if not self.require_tool_feature('stock_tools', "株価表示ツール"):
@@ -3249,6 +3403,88 @@ class MainWindow(QMainWindow):
         if reply == QMessageBox.StandardButton.Yes:
             self.history = []
             self.save_history()
+
+    def clear_all_browsing_data(self):
+        """履歴 / Cookie / キャッシュ / サイト設定を選択して一括削除する。"""
+        dialog = QDialog(self)
+        dialog.setWindowTitle("閲覧データを削除")
+        dialog.setMinimumWidth(360)
+        layout = QVBoxLayout(dialog)
+
+        intro = QLabel("削除する項目を選択してください。この操作は元に戻せません。")
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        cb_history = QCheckBox("閲覧履歴")
+        cb_cookies = QCheckBox("Cookie とサイトデータ")
+        cb_cache = QCheckBox("キャッシュされた画像とファイル")
+        cb_visited = QCheckBox("訪問済みリンク（リンクの色）")
+        cb_site_prefs = QCheckBox("サイトごとの設定（許可・ズーム等）")
+        for cb in (cb_history, cb_cookies, cb_cache):
+            cb.setChecked(True)
+        for cb in (cb_history, cb_cookies, cb_cache, cb_visited, cb_site_prefs):
+            layout.addWidget(cb)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        ok_btn.setText("削除")
+        cancel_btn = buttons.button(QDialogButtonBox.StandardButton.Cancel)
+        cancel_btn.setText("キャンセル")
+        layout.addWidget(buttons)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        cleared = []
+        profile = QWebEngineProfile.defaultProfile()
+
+        if cb_history.isChecked():
+            try:
+                self.history = []
+                self.save_history()
+                cleared.append("履歴")
+            except Exception as e:
+                print(f"clear history failed: {e}")
+
+        if cb_cookies.isChecked():
+            try:
+                store = profile.cookieStore()
+                if store is not None:
+                    store.deleteAllCookies()
+                cleared.append("Cookie")
+            except Exception as e:
+                print(f"clear cookies failed: {e}")
+
+        if cb_cache.isChecked():
+            try:
+                profile.clearHttpCache()
+                cleared.append("キャッシュ")
+            except Exception as e:
+                print(f"clear cache failed: {e}")
+
+        if cb_visited.isChecked():
+            try:
+                profile.clearAllVisitedLinks()
+                cleared.append("訪問済みリンク")
+            except Exception as e:
+                print(f"clear visited links failed: {e}")
+
+        if cb_site_prefs.isChecked():
+            try:
+                self.site_preferences = {}
+                self.save_settings()
+                cleared.append("サイト設定")
+            except Exception as e:
+                print(f"clear site preferences failed: {e}")
+
+        if cleared:
+            self.status_bar.showMessage("削除しました: " + " / ".join(cleared), 3000)
+        else:
+            self.status_bar.showMessage("削除する項目が選択されていません", 2500)
 
     def dedupe_history_entries(self):
         if not self.history:
@@ -6883,6 +7119,7 @@ class MainWindow(QMainWindow):
                     except Exception:
                         pass
                 self._refresh_load_ui_for_current_tab()
+                self._refresh_privacy_shield_badge()
 
     def close_current_tab(self, i):
         if self.tabs.count() < 2:
@@ -7284,6 +7521,105 @@ class MainWindow(QMainWindow):
         width = max(self.status_url_label.width() - 12, 80)
         elided = metrics.elidedText(full_url, Qt.TextElideMode.ElideMiddle, width)
         self.status_url_label.setText(elided)
+        if hasattr(self, "privacy_shield_button"):
+            self._refresh_privacy_shield_badge()
+
+    def _current_page_host(self):
+        try:
+            browser = self.tabs.currentWidget()
+            if browser is not None:
+                return (browser.url().host() or "").lower()
+        except Exception:
+            pass
+        return ""
+
+    def _update_privacy_shield_icon(self):
+        # 有効状態に応じて色を変える（緑=保護中、グレー=オフ）
+        try:
+            etp = bool(getattr(self, "enhanced_tracking_protection", False))
+            adblock = bool(getattr(self, "adblock_enabled", False))
+            active = etp or adblock
+            color = "#34c759" if active else "#888888"
+            self.privacy_shield_button.setIcon(qta.icon("fa5s.shield-alt", color=color))
+        except Exception:
+            pass
+
+    def _refresh_privacy_shield_badge(self):
+        """現在表示中ページのブロック数をバッジに反映する。"""
+        if not hasattr(self, "privacy_shield_button"):
+            return
+        host = self._current_page_host()
+        count = self.ad_blocker.blocked_count_for_host(host) if host else 0
+        self.privacy_shield_button.setText(str(count))
+        etp = bool(getattr(self, "enhanced_tracking_protection", False))
+        adblock = bool(getattr(self, "adblock_enabled", False))
+        state = "保護中" if (etp or adblock) else "オフ"
+        self.privacy_shield_button.setToolTip(
+            f"プライバシー保護: {state}\nこのページで {count} 件ブロック\n"
+            f"クリックで詳細・切替"
+        )
+        self._update_privacy_shield_icon()
+
+    def _on_request_blocked(self, host):
+        # ブロックが起きたのが現在表示中ページなら即バッジ更新
+        if host and host == self._current_page_host():
+            self._refresh_privacy_shield_badge()
+
+    def _rebuild_privacy_shield_menu(self):
+        menu = self._privacy_shield_menu
+        menu.clear()
+        host = self._current_page_host()
+        page_count = self.ad_blocker.blocked_count_for_host(host) if host else 0
+        total = getattr(self.ad_blocker, "total_blocked", 0)
+
+        header = menu.addAction(f"このページ: {page_count} 件ブロック")
+        header.setEnabled(False)
+        total_action = menu.addAction(f"累計: {total} 件ブロック")
+        total_action.setEnabled(False)
+        menu.addSeparator()
+
+        etp_action = menu.addAction("強化トラッキング防止")
+        etp_action.setCheckable(True)
+        etp_action.setChecked(bool(getattr(self, "enhanced_tracking_protection", False)))
+        etp_action.toggled.connect(self._toggle_enhanced_tracking)
+
+        adblock_action = menu.addAction("広告ブロック")
+        adblock_action.setCheckable(True)
+        adblock_action.setChecked(bool(getattr(self, "adblock_enabled", False)))
+        adblock_action.toggled.connect(self._toggle_adblock)
+
+        dnt_action = menu.addAction("Do Not Track 送信")
+        dnt_action.setCheckable(True)
+        dnt_action.setChecked(bool(getattr(self, "do_not_track", False)))
+        dnt_action.toggled.connect(self._toggle_do_not_track)
+
+        menu.addSeparator()
+        clear_data_action = menu.addAction("すべての閲覧データを削除...")
+        clear_data_action.setIcon(qta.icon("fa5s.eraser"))
+        clear_data_action.triggered.connect(self.clear_all_browsing_data)
+
+    def _toggle_enhanced_tracking(self, enabled):
+        self.enhanced_tracking_protection = bool(enabled)
+        self.ad_blocker.set_enhanced_tracking(self.enhanced_tracking_protection)
+        self.save_settings()
+        self._refresh_privacy_shield_badge()
+        state = "ON" if enabled else "OFF"
+        self.status_bar.showMessage(f"強化トラッキング防止: {state}", 2000)
+
+    def _toggle_adblock(self, enabled):
+        self.adblock_enabled = bool(enabled)
+        self.ad_blocker.set_enabled(self.adblock_enabled)
+        self.save_settings()
+        self._refresh_privacy_shield_badge()
+        state = "ON" if enabled else "OFF"
+        self.status_bar.showMessage(f"広告ブロック: {state}", 2000)
+
+    def _toggle_do_not_track(self, enabled):
+        self.do_not_track = bool(enabled)
+        self.ad_blocker.set_do_not_track(self.do_not_track)
+        self.save_settings()
+        state = "ON" if enabled else "OFF"
+        self.status_bar.showMessage(f"Do Not Track: {state}", 2000)
 
     def update_security_icon(self, url):
         if url.scheme() == 'https':

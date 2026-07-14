@@ -66,6 +66,58 @@ DEFAULT_UPDATER_CANDIDATES = (
 MAX_HISTORY_ENTRIES = 1000
 MAX_SESSION_RESTORE_TABS = 120
 
+# 強化トラッキング防止: 代表的な既知トラッカー/解析/広告配信ドメイン。
+# サブドメイン一致でブロックされる(should_block が末尾一致を見る)。
+# 外部ブロックリストを取得できない環境でも最低限効くよう内蔵している。
+BUILTIN_TRACKER_DOMAINS = (
+    "doubleclick.net",
+    "google-analytics.com",
+    "googletagmanager.com",
+    "googletagservices.com",
+    "googlesyndication.com",
+    "googleadservices.com",
+    "adservice.google.com",
+    "pagead2.googlesyndication.com",
+    "scorecardresearch.com",
+    "quantserve.com",
+    "adnxs.com",
+    "rubiconproject.com",
+    "pubmatic.com",
+    "openx.net",
+    "criteo.com",
+    "criteo.net",
+    "taboola.com",
+    "outbrain.com",
+    "moatads.com",
+    "adsrvr.org",
+    "amazon-adsystem.com",
+    "facebook.net",
+    "connect.facebook.net",
+    "ads-twitter.com",
+    "analytics.twitter.com",
+    "bat.bing.com",
+    "hotjar.com",
+    "mixpanel.com",
+    "segment.com",
+    "segment.io",
+    "fullstory.com",
+    "mouseflow.com",
+    "crazyegg.com",
+    "optimizely.com",
+    "branch.io",
+    "appsflyer.com",
+    "adjust.com",
+    "kochava.com",
+    "chartbeat.com",
+    "newrelic.com",
+    "nr-data.net",
+    "sentry.io",
+    "amplitude.com",
+    "heapanalytics.com",
+    "yandex.ru",
+    "mc.yandex.ru",
+)
+
 DEFAULT_TOOL_FEATURE_FLAGS = {
     'tools_hub': True,
     'tab_manager': True,
@@ -371,6 +423,180 @@ def load_startup_theme_from_file():
     return theme, accent
 
 
+# ============================================================
+# 設定スキーマ + 部分復旧
+# ============================================================
+# 各設定キーに「デフォルト値」と「強制(コアース)関数」を定義する。
+# coerce(raw_value) は常に妥当な値を返すか、例外を投げる。
+# 一つのキーが壊れていても他のキーには影響させない(部分復旧)のが狙い。
+
+
+def _coerce_bool(default):
+    def fn(v):
+        if isinstance(v, bool):
+            return v
+        if isinstance(v, (int, float)):
+            return bool(v)
+        if isinstance(v, str):
+            return v.strip().lower() in ("1", "true", "yes", "on")
+        raise ValueError("not a bool")
+    return fn
+
+
+def _coerce_int(default, lo=None, hi=None):
+    def fn(v):
+        n = int(v)
+        if lo is not None:
+            n = max(lo, n)
+        if hi is not None:
+            n = min(hi, n)
+        return n
+    return fn
+
+
+def _coerce_float(default, lo=None, hi=None):
+    def fn(v):
+        n = float(v)
+        if lo is not None:
+            n = max(lo, n)
+        if hi is not None:
+            n = min(hi, n)
+        return n
+    return fn
+
+
+def _coerce_str(default, allowed=None, strip=True):
+    def fn(v):
+        s = str(v)
+        if strip:
+            s = s.strip()
+        if allowed is not None and s not in allowed:
+            raise ValueError("not in allowed set")
+        return s
+    return fn
+
+
+def _coerce_str_list(default):
+    def fn(v):
+        if not isinstance(v, list):
+            raise ValueError("not a list")
+        return [str(x).strip() for x in v if str(x).strip()]
+    return fn
+
+
+def _coerce_passthrough_dict(default):
+    def fn(v):
+        if not isinstance(v, dict):
+            raise ValueError("not a dict")
+        return v
+    return fn
+
+
+# キー -> (デフォルト, コアース関数)
+SETTINGS_SCHEMA = {
+    "new_tab_url": (DEFAULT_URL, _coerce_str(DEFAULT_URL)),
+    "search_engine": ("Google", _coerce_str("Google")),
+    "language": ("ja", _coerce_str("ja", allowed=set(SUPPORTED_LANGUAGES))),
+    "theme": ("dark", _coerce_str("dark", allowed={"dark", "light"})),
+    "accent_color": ("#af52de", _normalize_hex_color),
+    "font_size": (10, _coerce_int(10, 8, 24)),
+    "max_tab_width": (200, _coerce_int(200, 80, 400)),
+    "tab_bar_position": ("top", _coerce_str("top", allowed={"top", "left", "right", "bottom"})),
+    "restore_session": (True, _coerce_bool(True)),
+    "show_status_bar": (True, _coerce_bool(True)),
+    "tab_sleep_enabled": (True, _coerce_bool(True)),
+    "tab_sleep_minutes": (25, _coerce_int(25, 2, 240)),
+    "tab_sleep_exclude_pinned": (True, _coerce_bool(True)),
+    "tab_sleep_show_thumbnail": (True, _coerce_bool(True)),
+    "startup_splash_style": ("studio_nosa", normalize_startup_splash_style),
+    "startup_splash_custom": (None, sanitize_startup_splash_custom),
+    "do_not_track": (False, _coerce_bool(False)),
+    "javascript_enabled": (True, _coerce_bool(True)),
+    "adblock_enabled": (True, _coerce_bool(True)),
+    "adblock_lists": (
+        ["https://easylist.to/easylist/easylist.txt"],
+        _coerce_str_list(["https://easylist.to/easylist/easylist.txt"]),
+    ),
+    # 新規: 強化トラッキング防止
+    "enhanced_tracking_protection": (True, _coerce_bool(True)),
+    "mouse_gestures_enabled": (True, _coerce_bool(True)),
+    "mouse_gesture_bindings": (None, sanitize_mouse_gesture_bindings),
+    "user_agent_mode": ("default", normalize_user_agent_mode),
+    "user_agent_custom": ("", sanitize_custom_user_agent),
+    "auto_check_updates": (True, _coerce_bool(True)),
+    "update_repo": (DEFAULT_UPDATE_REPO, _coerce_str(DEFAULT_UPDATE_REPO)),
+    "update_check_interval_hours": (
+        DEFAULT_UPDATE_CHECK_INTERVAL_HOURS,
+        _coerce_int(DEFAULT_UPDATE_CHECK_INTERVAL_HOURS, 1, None),
+    ),
+    "last_update_check_ts": (0.0, _coerce_float(0.0, 0.0, None)),
+    "updater_path": ("", _coerce_str("")),
+    "download_auto_sort_enabled": (False, _coerce_bool(False)),
+    "split_view_orientation": (
+        "vertical",
+        _coerce_str("vertical", allowed={"vertical", "horizontal"}),
+    ),
+    "onboarding_completed": (False, _coerce_bool(False)),
+    "last_workspace_name": ("", _coerce_str("")),
+    # 構造が複雑なものは passthrough にして MainWindow 側で従来どおり精査する
+    "tool_feature_flags": (None, _coerce_passthrough_dict({})),
+    "download_auto_sort_rules": ({}, _coerce_passthrough_dict({})),
+    "site_preferences": ({}, _coerce_passthrough_dict({})),
+    "site_automation_rules": ({}, _coerce_passthrough_dict({})),
+    "home_card_visibility": (None, _coerce_passthrough_dict({})),
+    "home_pinned_links": ([], lambda v: v if isinstance(v, list) else []),
+    "stock_favorites": (None, lambda v: v if isinstance(v, list) else []),
+    "tab_group_collapsed": ({}, _coerce_passthrough_dict({})),
+}
+
+
+def _schema_default(key):
+    spec = SETTINGS_SCHEMA.get(key)
+    if not spec:
+        return None
+    default = spec[0]
+    # None を「動的デフォルト」のマーカーに使っているキーを解決する
+    if default is None:
+        if key == "startup_splash_custom":
+            return default_startup_splash_custom()
+        if key == "mouse_gesture_bindings":
+            return [dict(item) for item in DEFAULT_MOUSE_GESTURE_BINDINGS]
+        if key == "tool_feature_flags":
+            return DEFAULT_TOOL_FEATURE_FLAGS.copy()
+        if key == "home_card_visibility":
+            return DEFAULT_HOME_CARD_VISIBILITY.copy()
+        if key == "stock_favorites":
+            return list(DEFAULT_STOCK_SYMBOLS[:6])
+    return default
+
+
+def apply_settings_schema(raw):
+    """生の設定 dict を検証し、(復旧済み設定, 壊れていたキー一覧) を返す。
+
+    壊れているキーだけをデフォルトに戻し、他は保持する。これにより
+    1 つのキーの破損で全設定がデフォルトに落ちる事故を防ぐ。
+    """
+    result = {}
+    broken = []
+    if not isinstance(raw, dict):
+        raw = {}
+    for key, spec in SETTINGS_SCHEMA.items():
+        _default, coerce = spec
+        if key in raw:
+            try:
+                result[key] = coerce(raw[key])
+            except Exception:
+                result[key] = _schema_default(key)
+                broken.append(key)
+        else:
+            result[key] = _schema_default(key)
+    # スキーマ外のキー(将来用・拡張用)はそのまま温存する
+    for key, value in raw.items():
+        if key not in SETTINGS_SCHEMA:
+            result[key] = value
+    return result, broken
+
+
 __all__ = [
     'DEFAULT_URL',
     'DEFAULT_STOCK_SYMBOLS',
@@ -380,6 +606,7 @@ __all__ = [
     'DEFAULT_UPDATER_CANDIDATES',
     'MAX_HISTORY_ENTRIES',
     'MAX_SESSION_RESTORE_TABS',
+    'BUILTIN_TRACKER_DOMAINS',
     'DEFAULT_TOOL_FEATURE_FLAGS',
     'DEFAULT_HOME_CARD_VISIBILITY',
     'MOUSE_GESTURE_ACTIONS',
@@ -405,4 +632,6 @@ __all__ = [
     'sanitize_startup_splash_custom',
     'load_startup_splash_custom_from_file',
     'load_startup_theme_from_file',
+    'SETTINGS_SCHEMA',
+    'apply_settings_schema',
 ]

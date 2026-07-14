@@ -68,18 +68,29 @@ class UrlRequestInterceptor(QWebEngineUrlRequestInterceptor):
     def interceptRequest(self, info):
         if self.send_do_not_track:
             info.setHttpHeader(b"DNT", b"1")
+            info.setHttpHeader(b"Sec-GPC", b"1")
         if self.ad_blocker.should_block(info):
             info.block(True)
+            self.ad_blocker.note_blocked(info)
 
 class AdBlocker(QWidget):
+    # 1 件ブロックするたびに (ブロックされたリクエストの first-party host) を通知する。
+    blocked = Signal(str)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.rules = set()
+        self.tracker_rules = set()
         self.interceptor = UrlRequestInterceptor(self)
         self.manager = QNetworkAccessManager()
         self.manager.finished.connect(self.on_list_downloaded)
         self.blocklist_urls = []
         self.is_enabled = False
+        # 配線が入るまでは OFF。MainWindow 側が set_enhanced_tracking で制御する予定。
+        self.enhanced_tracking = False
+        self.total_blocked = 0
+        # ページ(first-party host)ごとのブロック数
+        self.per_page_blocked = {}
 
     def set_enabled(self, enabled):
         self.is_enabled = enabled
@@ -93,11 +104,43 @@ class AdBlocker(QWidget):
     def set_do_not_track(self, enabled):
         self.interceptor.set_do_not_track(enabled)
 
+    def set_enhanced_tracking(self, enabled):
+        self.enhanced_tracking = bool(enabled)
+        self._rebuild_tracker_rules()
+
+    def _rebuild_tracker_rules(self):
+        if self.enhanced_tracking:
+            self.tracker_rules = {d.lower() for d in BUILTIN_TRACKER_DOMAINS}
+        else:
+            self.tracker_rules = set()
+
+    def note_blocked(self, info):
+        """interceptor から呼ばれる。ブロック数を加算しシグナルを出す。"""
+        self.total_blocked += 1
+        try:
+            host = info.firstPartyUrl().host().lower()
+        except Exception:
+            host = ""
+        if host:
+            self.per_page_blocked[host] = self.per_page_blocked.get(host, 0) + 1
+        self.blocked.emit(host)
+
+    def blocked_count_for_host(self, host):
+        if not host:
+            return 0
+        return self.per_page_blocked.get(host.lower(), 0)
+
+    def reset_page_count(self, host):
+        if host:
+            self.per_page_blocked.pop(host.lower(), None)
+
     def apply_to_profile(self):
         profile = QWebEngineProfile.defaultProfile()
-        if self.is_enabled:
+        self._rebuild_tracker_rules()
+        if self.is_enabled or self.enhanced_tracking:
             profile.setUrlRequestInterceptor(self.interceptor)
-            self.load_blocklists()
+            if self.is_enabled:
+                self.load_blocklists()
         else:
             profile.setUrlRequestInterceptor(None)
             self.rules.clear()
@@ -136,14 +179,17 @@ class AdBlocker(QWidget):
                     pass
 
     def should_block(self, info):
-        if not self.is_enabled:
+        # 広告ブロックOFFでも強化トラッキング防止がONならトラッカーは遮断する
+        if not self.is_enabled and not self.enhanced_tracking:
             return False
         url = info.requestUrl()
         domain = url.host().lower()
         parts = domain.split('.')
         for i in range(len(parts)):
             subdomain = '.'.join(parts[i:])
-            if subdomain in self.rules:
+            if self.is_enabled and subdomain in self.rules:
+                return True
+            if self.enhanced_tracking and subdomain in self.tracker_rules:
                 return True
         return False
 
@@ -728,10 +774,16 @@ class NotesPanel(QWidget):
     def load_notes(self):
         try:
             data = _data_load(DATA_KEY_NOTES, default={}, legacy_path=NOTES_FILE)
+            content = ""
             if isinstance(data, dict):
-                self.editor.setPlainText(str(data.get('content', '')))
-        except Exception:
-            pass
+                raw = data.get('content', '')
+                content = raw if isinstance(raw, str) else str(raw or "")
+            elif isinstance(data, str):
+                # 旧形式や破損で文字列がそのまま入っていた場合も拾う
+                content = data
+            self.editor.setPlainText(content)
+        except Exception as e:
+            print(f"メモ読込失敗: {e}")
 
     def save_notes(self):
         try:
@@ -3136,18 +3188,91 @@ class StartupSplashCustomDialog(QDialog):
         return sanitize_startup_splash_custom(self.custom)
 
 
+class _StackedTabShim:
+    """旧 QTabWidget API の最小互換シム。
+
+    SettingsDialog が QListWidget+QStackedWidget 構成に変わったため、
+    外部の呼び出し(dialog.tab_widget.setCurrentIndex(...))を
+    左カテゴリ選択へ橋渡しする。
+    """
+
+    def __init__(self, dialog):
+        self._dialog = dialog
+
+    def setCurrentIndex(self, index):
+        try:
+            self._dialog.category_list.setCurrentRow(int(index))
+        except Exception:
+            pass
+
+    def currentIndex(self):
+        return self._dialog.category_list.currentRow()
+
+
 class SettingsDialog(QDialog):
     def __init__(self, parent=None, settings=None):
         super().__init__(parent)
         self.language = settings.get('language', 'ja') if settings else 'ja'
         self.setWindowTitle(i18n_text(self.language, "settings_title", "設定"))
-        self.resize(650, 500)
+        self.resize(760, 540)
         self.settings = settings if settings else {}
 
         self.layout = QVBoxLayout(self)
-        tab_widget = QTabWidget(self)
-        self.tab_widget = tab_widget
-        self.layout.addWidget(tab_widget)
+
+        # 左: カテゴリ一覧 / 右: ページ切り替え
+        body_row = QHBoxLayout()
+        body_row.setSpacing(0)
+        self.layout.addLayout(body_row, 1)
+
+        # 左カラム(検索ボックス + カテゴリ一覧)を縦に積む
+        left_col = QWidget()
+        left_col.setFixedWidth(180)
+        left_layout = QVBoxLayout(left_col)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(0)
+
+        self.category_search = QLineEdit()
+        self.category_search.setObjectName("settings_category_search")
+        self.category_search.setPlaceholderText(
+            i18n_text(self.language, "settings_search_placeholder", "設定を検索...")
+        )
+        self.category_search.setClearButtonEnabled(True)
+        self.category_search.setStyleSheet(
+            "QLineEdit#settings_category_search {"
+            "  margin: 8px 8px 4px 8px; padding: 6px 8px; border-radius: 6px;"
+            "  border: 1px solid rgba(128,128,128,0.3); background: rgba(0,0,0,0.10);"
+            "}"
+        )
+        left_layout.addWidget(self.category_search)
+
+        self.category_list = QListWidget()
+        self.category_list.setObjectName("settings_category_list")
+        self.category_list.setFrameShape(QFrame.Shape.NoFrame)
+        self.category_list.setStyleSheet(
+            "QListWidget#settings_category_list {"
+            "  background: rgba(0,0,0,0.12); border-right: 1px solid rgba(128,128,128,0.25);"
+            "  outline: none; padding: 6px 4px;"
+            "}"
+            "QListWidget#settings_category_list::item {"
+            "  padding: 9px 12px; border-radius: 6px; margin: 1px 4px;"
+            "}"
+            "QListWidget#settings_category_list::item:selected {"
+            "  background: rgba(128,128,128,0.28);"
+            "}"
+        )
+        left_layout.addWidget(self.category_list, 1)
+        body_row.addWidget(left_col)
+
+        # カテゴリごとの検索キーワード(行インデックス -> 検索対象文字列)
+        self._category_keywords = {}
+
+        self.pages_stack = QStackedWidget()
+        body_row.addWidget(self.pages_stack, 1)
+
+        # 旧 QTabWidget 互換シム: 外部コード(main_window)が
+        # dialog.tab_widget.setCurrentIndex(about_tab_index) を呼ぶため、
+        # ページ切替と左カテゴリ選択の両方を同期させる小さなラッパーを噛ませる。
+        self.tab_widget = _StackedTabShim(self)
 
         general_tab = QWidget()
         appearance_tab = QWidget()
@@ -3158,14 +3283,56 @@ class SettingsDialog(QDialog):
         release_notes_tab = QWidget()
         about_tab_page = QWidget()
 
-        tab_widget.addTab(general_tab, i18n_text(self.language, "tab_general", "一般"))
-        tab_widget.addTab(appearance_tab, i18n_text(self.language, "tab_appearance", "表示"))
-        tab_widget.addTab(adblock_tab_page, i18n_text(self.language, "tab_adblock", "広告ブロック"))
-        tab_widget.addTab(privacy_tab, i18n_text(self.language, "tab_privacy", "プライバシー"))
-        tab_widget.addTab(mouse_gesture_tab, "マウスジェスチャー")
-        tab_widget.addTab(tools_tab, i18n_text(self.language, "tab_tools", "ツール"))
-        tab_widget.addTab(release_notes_tab, i18n_text(self.language, "tab_new_features", "新機能一覧"))
-        self.about_tab_index = tab_widget.addTab(about_tab_page, i18n_text(self.language, "tab_about", "VERXについて"))
+        def _add_category(widget, label, icon_name=None, keywords=""):
+            self.pages_stack.addWidget(widget)
+            item = QListWidgetItem(label)
+            if icon_name:
+                try:
+                    item.setIcon(qta.icon(icon_name, color="#a0a0a0"))
+                except Exception:
+                    pass
+            self.category_list.addItem(item)
+            row = self.pages_stack.count() - 1
+            # ラベル + 補助キーワードを小文字でまとめて検索対象にする
+            self._category_keywords[row] = (str(label) + " " + str(keywords)).lower()
+            return row
+
+        _add_category(
+            general_tab, i18n_text(self.language, "tab_general", "一般"), "fa5s.cog",
+            "general home page new tab url search engine startup session restore 起動 ホーム 検索エンジン セッション 言語 language",
+        )
+        _add_category(
+            appearance_tab, i18n_text(self.language, "tab_appearance", "表示"), "fa5s.palette",
+            "appearance theme dark light accent color font size tab bar 表示 テーマ ダーク ライト アクセント フォント 色",
+        )
+        _add_category(
+            privacy_tab, i18n_text(self.language, "tab_privacy", "プライバシー"), "fa5s.user-shield",
+            "privacy security tracking do not track cookie javascript permissions data clear プライバシー セキュリティ トラッキング クッキー 権限 削除",
+        )
+        _add_category(
+            adblock_tab_page, i18n_text(self.language, "tab_adblock", "広告ブロック"), "fa5s.ban",
+            "adblock ad block filter list easylist 広告 ブロック フィルタ リスト",
+        )
+        _add_category(
+            mouse_gesture_tab, "マウスジェスチャー", "fa5s.hand-pointer",
+            "mouse gesture binding マウス ジェスチャー 操作",
+        )
+        _add_category(
+            tools_tab, i18n_text(self.language, "tab_tools", "ツール"), "fa5s.toolbox",
+            "tools hub tab manager reader snapshot workspace translate stock benchmark download ツール リーダー スナップショット ワークスペース 翻訳 株価 ベンチマーク ダウンロード",
+        )
+        _add_category(
+            release_notes_tab, i18n_text(self.language, "tab_new_features", "新機能一覧"), "fa5s.star",
+            "release notes new features 新機能 更新",
+        )
+        self.about_tab_index = _add_category(
+            about_tab_page, i18n_text(self.language, "tab_about", "VERXについて"), "fa5s.info-circle",
+            "about version license update バージョン ライセンス アップデート 情報",
+        )
+
+        self.category_list.currentRowChanged.connect(self.pages_stack.setCurrentIndex)
+        self.category_list.setCurrentRow(0)
+        self.category_search.textChanged.connect(self._filter_categories)
 
         # --- General Tab ---
         general_layout = QFormLayout(general_tab)
@@ -3544,23 +3711,24 @@ class SettingsDialog(QDialog):
         today_group = QGroupBox("最近の実装・強化一覧")
         today_layout = QVBoxLayout(today_group)
         today_label = QLabel(
-            "• タブ自動休止を実用強化（手動休止/復帰、設定UI、セッション保存改善）<br>"
-            "• ページ差分ウォッチを追加（本文付きスナップショット、前回比較、差分表示）<br>"
-            "• スマートワークスペースを追加（自動命名、概要保存、重複構成検出）<br>"
-            "• コマンドパレットを強化（:command 実行、URL候補、操作プレビュー）<br>"
-            "• サイトルールセンターを追加（サイト設定 / 権限 / 自動化ルールの統合管理）<br>"
-            "• 安定化チェックを追加（構文 + データ正規化の回帰テスト）<br>"
-            "• User-Agent偽装を強化（プリセット選択 + :ua コマンド）<br>"
-            "• 履歴メンテ機能を追加（:history-dedupe / :history-clear-domain）<br>"
-            "• ダウンロード操作を強化（:downloads-retry-failed / :downloads-filter / :downloads-search / :downloads-summary）<br>"
-            "• データエクスポートを追加（:export-data でJSONバックアップ、:export-open-dir で保存先を開く）<br>"
-            "• ホームHTMLのサブタイトル文言を更新<br>"
-            "• プロファイル分離を実装（設定・履歴・ブックマーク等をプロファイル単位で分離）<br>"
-            "• プロファイル操作を追加（:profile list / switch / add / delete、プロファイル管理UI）<br>"
-            "• サイト別ルール自動化を追加（ミュート/リーダー/分割、:rule コマンド、管理UI）<br>"
-            "• タブグループ機能を追加（タブ右クリックでグループ追加/解除、色設定）<br>"
-            "• ワークスペース連動を強化（タブのグループ/ピン状態を保存・復元）<br>"
-            "• タブグループURLコマンドを追加（:group list / set / clear）"
+            "<b>プライバシー</b><br>"
+            "• 強化トラッキング防止を追加（既知トラッカーを内蔵リストで遮断）<br>"
+            "• ステータスバーにブロック数バッジを追加（現在ページの遮断件数を表示、各種トグルへ即アクセス）<br>"
+            "• 全閲覧データ削除を追加（履歴・Cookie・キャッシュ・訪問済みリンク・サイト設定を選択削除）<br>"
+            "• Do Not Track に加え Sec-GPC ヘッダの送信に対応<br>"
+            "<br><b>設定</b><br>"
+            "• 設定画面を左カテゴリ式に全面刷新<br>"
+            "• 設定内検索を追加（日本語・英語キーワードでカテゴリを絞り込み）<br>"
+            "• 「VERXについて」からログフォルダを開く / ログをコピーする導線を追加<br>"
+            "<br><b>安定性</b><br>"
+            "• 設定の読み込みを堅牢化（スキーマ検証 + 壊れた項目だけ部分復旧）<br>"
+            "• 履歴・ブックマーク・セッションの読み込みを部分復旧化（壊れたエントリのみスキップ）<br>"
+            "• メモ・スナップショット・ワークスペース・リーディングリストも部分復旧化<br>"
+            "• クラッシュ時のログ出力を追加（アプリデータ領域に verx.log を記録）<br>"
+            "<br><b>その他</b><br>"
+            "• 株価表示ツールを修正（認証不要の取得方式に変更、401エラーを解消）<br>"
+            "• タブの閉じる（×）ボタンを qtawesome アイコンに統一<br>"
+            "• 内部構成をモジュール分割（保守性向上、動作は従来どおり）"
         )
         today_label.setWordWrap(True)
         today_layout.addWidget(today_label)
@@ -3576,6 +3744,20 @@ class SettingsDialog(QDialog):
         about_page_layout.addWidget(about_scroll)
         about_content = AboutTab()
         about_scroll.setWidget(about_content)
+
+        # --- ログへの導線(不具合報告用) ---
+        log_row = QHBoxLayout()
+        log_row.setContentsMargins(12, 6, 12, 10)
+        open_log_btn = QPushButton(qta.icon("fa5s.folder-open"), i18n_text(self.language, "settings_open_log_folder", "ログフォルダを開く"))
+        open_log_btn.setObjectName("secondary_btn")
+        open_log_btn.clicked.connect(self._open_log_folder)
+        copy_log_btn = QPushButton(qta.icon("fa5s.copy"), i18n_text(self.language, "settings_copy_log", "ログをコピー"))
+        copy_log_btn.setObjectName("secondary_btn")
+        copy_log_btn.clicked.connect(self._copy_log_to_clipboard)
+        log_row.addWidget(open_log_btn)
+        log_row.addWidget(copy_log_btn)
+        log_row.addStretch(1)
+        about_page_layout.addLayout(log_row)
 
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, self)
         self.buttons.accepted.connect(self.accept)
@@ -3642,6 +3824,68 @@ class SettingsDialog(QDialog):
         for combo, line_edit in zip(self.mouse_gesture_action_combos, self.mouse_gesture_inputs):
             combo.setCurrentIndex(0)
             line_edit.clear()
+
+    def _open_log_folder(self):
+        try:
+            folder = os.path.dirname(LOG_FILE)
+            os.makedirs(folder, exist_ok=True)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
+        except Exception as e:
+            QMessageBox.warning(
+                self,
+                i18n_text(self.language, "settings_log_title", "ログ"),
+                i18n_text(self.language, "settings_log_open_failed", "ログフォルダを開けませんでした:") + f"\n{e}",
+            )
+
+    def _copy_log_to_clipboard(self):
+        # ログ末尾(直近)を読み取ってクリップボードへ。報告用に最大 200KB に制限。
+        try:
+            if not os.path.exists(LOG_FILE):
+                QMessageBox.information(
+                    self,
+                    i18n_text(self.language, "settings_log_title", "ログ"),
+                    i18n_text(self.language, "settings_log_empty", "まだログがありません。"),
+                )
+                return
+            max_bytes = 200_000
+            size = os.path.getsize(LOG_FILE)
+            with open(LOG_FILE, "r", encoding="utf-8", errors="ignore") as f:
+                if size > max_bytes:
+                    f.seek(size - max_bytes)
+                text = f.read()
+            QApplication.clipboard().setText(text)
+            QMessageBox.information(
+                self,
+                i18n_text(self.language, "settings_log_title", "ログ"),
+                i18n_text(self.language, "settings_log_copied", "直近のログをクリップボードにコピーしました。"),
+            )
+        except Exception as e:
+            QMessageBox.warning(
+                self,
+                i18n_text(self.language, "settings_log_title", "ログ"),
+                i18n_text(self.language, "settings_log_copy_failed", "ログのコピーに失敗しました:") + f"\n{e}",
+            )
+
+    def _filter_categories(self, text):
+        """検索ボックスの入力でカテゴリを絞り込む。"""
+        query = str(text or "").strip().lower()
+        first_visible = -1
+        for row in range(self.category_list.count()):
+            item = self.category_list.item(row)
+            if not query:
+                match = True
+            else:
+                keywords = self._category_keywords.get(row, item.text().lower())
+                match = query in keywords
+            item.setHidden(not match)
+            if match and first_visible < 0:
+                first_visible = row
+        # 現在選択中の項目が隠れたら、最初に見える項目へ移す
+        current = self.category_list.currentRow()
+        if first_visible >= 0:
+            cur_item = self.category_list.item(current) if current >= 0 else None
+            if cur_item is None or cur_item.isHidden():
+                self.category_list.setCurrentRow(first_visible)
 
     def get_settings(self):
         blocklists = [line.strip() for line in self.blocklist_editor.toPlainText().splitlines() if line.strip()]
@@ -4702,6 +4946,40 @@ class HorizontalLabelTabBar(QTabBar):
         super().tabLayoutChange()
         if self._is_side_position():
             self._reposition_close_buttons()
+
+    def _make_close_button(self):
+        """qtawesome の × アイコンを使ったタブ閉じるボタンを作る(VERX の流儀に統一)。"""
+        btn = QToolButton(self)
+        btn.setObjectName("tab_close_button")
+        btn.setAutoRaise(True)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setIcon(qta.icon("fa5s.times", color="#a0a0a0", color_active="#ffffff"))
+        btn.setIconSize(QSize(11, 11))
+        btn.setFixedSize(18, 18)
+        btn.setStyleSheet(
+            "QToolButton#tab_close_button { border: none; border-radius: 4px; }"
+            "QToolButton#tab_close_button:hover { background-color: #4c4c4e; }"
+        )
+        return btn
+
+    def tabInserted(self, index):
+        super().tabInserted(index)
+        if not self.tabsClosable():
+            return
+        # Qt 標準の閉じるボタンを qtawesome ベースの自前ボタンに差し替える
+        existing = self.tabButton(index, QTabBar.ButtonPosition.RightSide)
+        if isinstance(existing, QToolButton) and existing.objectName() == "tab_close_button":
+            return
+        btn = self._make_close_button()
+        btn.clicked.connect(lambda _=False, b=btn: self._emit_close_for_button(b))
+        self.setTabButton(index, QTabBar.ButtonPosition.RightSide, btn)
+
+    def _emit_close_for_button(self, button):
+        # ボタンが今どのタブに属しているかを実行時に解決して閉じる
+        for i in range(self.count()):
+            if self.tabButton(i, QTabBar.ButtonPosition.RightSide) is button:
+                self.tabCloseRequested.emit(i)
+                return
 
     def _reposition_close_buttons(self):
         if not self.tabsClosable():

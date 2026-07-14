@@ -61,6 +61,7 @@ from main_window import *  # noqa: F401,F403
 # ============================================================
 if __name__ == "__main__":
     app = QApplication(sys.argv)
+    setup_logging()
     startup_theme, startup_accent = load_startup_theme_from_file()
     splash_style = load_startup_splash_style_from_file()
     splash_custom = load_startup_splash_custom_from_file()

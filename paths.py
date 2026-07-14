@@ -74,6 +74,7 @@ WORKSPACES_FILE = os.path.join(APP_DATA_DIR, "workspaces.json")
 READING_LIST_FILE = os.path.join(APP_DATA_DIR, "reading_list.json")
 BENCHMARK_HISTORY_FILE = os.path.join(APP_DATA_DIR, "benchmark_history.json")
 FRESH_START_MARKER_FILE = os.path.join(APP_DATA_DIR, "fresh_start_v1.done")
+LOG_FILE = os.path.join(APP_DATA_DIR, "verx.log")
 USER_EXTENSIONS_DIR = os.path.join(APP_DATA_DIR, "extensions")
 PROJECT_EXTENSIONS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "VERX", "extensions")
 
@@ -132,6 +133,117 @@ def _ensure_data_paths_and_migrate():
         return
 
 
+# ============================================================
+# ログ出力
+# ============================================================
+# 配布(exe)時はコンソールが無く print() が見えないため、
+# 標準出力/標準エラーをログファイルにもミラーする。既存の print() は
+# 一切変更せず、そのままログにも残るようにするのが狙い。
+
+_LOGGING_READY = False
+_LOG_STREAM = None
+
+
+class _TeeStream:
+    """元のストリーム(あれば)とログファイルの両方へ書き込む薄いラッパー。"""
+
+    def __init__(self, original, log_stream):
+        self._original = original
+        self._log = log_stream
+
+    def write(self, text):
+        try:
+            if self._original is not None:
+                self._original.write(text)
+        except Exception:
+            pass
+        try:
+            if self._log is not None:
+                self._log.write(text)
+                self._log.flush()
+        except Exception:
+            pass
+
+    def flush(self):
+        for s in (self._original, self._log):
+            try:
+                if s is not None:
+                    s.flush()
+            except Exception:
+                pass
+
+    def isatty(self):
+        try:
+            return bool(self._original and self._original.isatty())
+        except Exception:
+            return False
+
+
+def _rotate_log_if_large(path, max_bytes=1_000_000):
+    """ログが肥大化したら 1 世代だけ退避する(verx.log -> verx.log.1)。"""
+    try:
+        if os.path.exists(path) and os.path.getsize(path) > max_bytes:
+            backup = path + ".1"
+            try:
+                if os.path.exists(backup):
+                    os.remove(backup)
+            except Exception:
+                pass
+            os.replace(path, backup)
+    except Exception:
+        pass
+
+
+def setup_logging():
+    """ログファイルへの出力を初期化する。失敗しても起動は止めない。"""
+    global _LOGGING_READY, _LOG_STREAM
+    if _LOGGING_READY:
+        return
+    _LOGGING_READY = True
+    try:
+        os.makedirs(APP_DATA_DIR, exist_ok=True)
+        _rotate_log_if_large(LOG_FILE)
+        _LOG_STREAM = open(LOG_FILE, "a", encoding="utf-8", buffering=1)
+        from datetime import datetime as _dt
+        _LOG_STREAM.write(f"\n===== VERX session start {_dt.now().isoformat()} =====\n")
+        _LOG_STREAM.flush()
+    except Exception:
+        _LOG_STREAM = None
+        return
+
+    try:
+        sys.stdout = _TeeStream(getattr(sys, "stdout", None), _LOG_STREAM)
+        sys.stderr = _TeeStream(getattr(sys, "stderr", None), _LOG_STREAM)
+    except Exception:
+        pass
+
+    # 未捕捉例外(クラッシュ)もログに残す
+    try:
+        import traceback as _tb
+
+        def _excepthook(exc_type, exc_value, exc_tb):
+            try:
+                if _LOG_STREAM is not None:
+                    _LOG_STREAM.write("===== UNCAUGHT EXCEPTION =====\n")
+                    _tb.print_exception(exc_type, exc_value, exc_tb, file=_LOG_STREAM)
+                    _LOG_STREAM.flush()
+            except Exception:
+                pass
+            # 元のフックにも渡す(開発時のコンソール表示を維持)
+            try:
+                sys.__excepthook__(exc_type, exc_value, exc_tb)
+            except Exception:
+                pass
+
+        sys.excepthook = _excepthook
+    except Exception:
+        pass
+
+
+def log_file_path():
+    return LOG_FILE
+
+
 __all__ = [
     '_resolve_app_data_dir',
     'APP_DATA_DIR',
@@ -147,6 +259,7 @@ __all__ = [
     'READING_LIST_FILE',
     'BENCHMARK_HISTORY_FILE',
     'FRESH_START_MARKER_FILE',
+    'LOG_FILE',
     'USER_EXTENSIONS_DIR',
     'PROJECT_EXTENSIONS_DIR',
     'LEGACY_JSON_FILES',
@@ -170,4 +283,6 @@ __all__ = [
     'sanitize_profile_name',
     '_profile_data_key',
     '_ensure_data_paths_and_migrate',
+    'setup_logging',
+    'log_file_path',
 ]
