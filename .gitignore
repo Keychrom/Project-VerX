@@ -1,21 +1,83 @@
-/build
-/dist
-/html
+# ============================================================
+# Python
+# ============================================================
+__pycache__/
+*.py[cod]
+*$py.class
+# バイトコード書き込み途中などに残る *.pyc.<数字> 形式の残骸
+*.pyc.*
+
+# ============================================================
+# 仮想環境 (uv / venv)
+# ============================================================
+.venv/
+venv/
+env/
+ENV/
+
+# ============================================================
+# ビルド・パッケージング生成物 (cx_Freeze / Inno Setup)
+# ============================================================
+/build/
+/dist/
+*.egg-info/
+.eggs/
+wheelhouse/
+
+# ============================================================
+# 実行時データ（通常は OS のアプリデータ領域に保存されるが、
+# 旧バージョンがプロジェクト直下に作っていたものも念のため除外）
+# ============================================================
+/verx_data.db
+/verx_data.db-*
+*.db-journal
+*.db-wal
+*.db-shm
 /history.json
 /notes.json
 /session.json
 /settings.json
 /snapshots.json
-/VERX
-/verx.html
 /workspaces.json
-/__pycache__
-reading_list.json
-session_state.json
+/reading_list.json
+/session_state.json
+/benchmark_history.json
+/bookmarks.json
+/verx.html
+/html/
+# プロジェクト内に作られるユーザー拡張機能（同梱サンプルだけは追跡する）
+/VERX/*
+!/VERX/extensions/
+/VERX/extensions/*
+!/VERX/extensions/sample_extension.py
+*.log
+logs/
+
+# ============================================================
+# テスト・開発ツールのキャッシュ
+# ============================================================
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# ============================================================
+# 環境変数・シークレット
+# ============================================================
+.env
+.env.*
+!.env.example
+
+# ============================================================
+# OS / エディタ
+# ============================================================
 .DS_Store
-benchmark_history.json
-bookmarks.json
-scripts/__pycache__/peek_lines.cpython-313.pyc.2325082157776
-.gitignore
-scripts/peek_lines.py
-scripts/__pycache__/run_stability_checks.cpython-313.pyc.2092845523088
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

@@ -17,7 +17,7 @@ VerX-API は、VerX に Python 製の拡張機能を追加するための仕組�
 - プロジェクト同梱: `VERX/extensions/`
 - ユーザーデータ: `extensions` フォルダ
 
-プロジェクト側にはサンプルとして [sample_extension.py](/d:/Project-VerX/VERX/extensions/sample_extension.py) を入れてあります。
+プロジェクト側にはサンプルとして [sample_extension.py](VERX/extensions/sample_extension.py) を入れてあります。
 
 ## 基本仕様
 

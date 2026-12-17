@@ -40,10 +40,19 @@ VERX は `PySide6` と `QtWebEngine` で構築されたデスクトップブラ�
 ## 必要環境
 
 - Python 3.10 以上（推奨）
-- pip
+- `uv`（推奨）または `pip`
 - OS: macOS / Windows / Linux（PySide6 が動作する環境）
 
 ## セットアップ
+
+[Astral uv](https://github.com/astral-sh/uv) を使う場合:
+
+```bash
+uv venv
+uv pip install -r requirements.txt
+```
+
+`pip` を使う場合:
 
 ```bash
 python -m venv .venv
@@ -52,13 +61,15 @@ pip install -U pip
 pip install -r requirements.txt
 ```
 
-実行時の主な依存は `PySide6`（6.6 以上）と `qtawesome`（1.3 以上）です。`requirements.txt` にはビルド/パッケージング用の `cx-Freeze`（7.0 以上）も含まれており、`pip install -r requirements.txt` で実行・ビルドの両方に必要なものがまとめて入ります。
+実行時の主な依存は `PySide6`（6.12.1 以上。Chromium のセキュリティ修正を含む QtWebEngine 6.140.0 以降）と `qtawesome`（1.3 以上）です。`requirements.txt` にはビルド/パッケージング用の `cx-Freeze`（7.0 以上）も含まれており、`uv pip install -r requirements.txt`（または `pip install -r requirements.txt`）で実行・ビルドの両方に必要なものがまとめて入ります。
 
 ## 起動方法
 
 ```bash
-python verx.py
+uv run python verx.py
 ```
+
+仮想環境を有効化している場合は `python verx.py` でも起動できます。
 
 ## 配布用ビルド（cx_Freeze）
 
@@ -77,7 +88,7 @@ python setup.py bdist_msi
 バージョンを一時上書きして作る場合:
 
 ```bash
-set VERX_VERSION=0.9.6
+set VERX_VERSION=0.9.7
 python setup.py bdist_msi
 ```
 
@@ -143,6 +154,7 @@ build_installer.bat --target both
 VERX はかつて単一ファイル（`verx.py`）でしたが、保守性のため機能ごとのモジュールに分割されています。
 
 - `verx.py`: エントリポイント
+- `verx_updater.py`: 自己アップデーター（配布ファイルのダウンロードとインストーラー起動）
 - `theme.py`: テーマ定義・スタイルシート
 - `paths.py`: アプリデータのパスと永続化キー
 - `datastore.py`: SQLite データストアと JSON からの移行
@@ -151,7 +163,8 @@ VERX はかつて単一ファイル（`verx.py`）でしたが、保守性のた
 - `widgets.py`: ダイアログ・パネル・各種ウィジェット
 - `extensions.py`: 拡張機能 API
 - `main_window.py`: メインウィンドウとブラウザ本体
-- `setup.py`: cx_Freeze 用ビルド設定
+- `VERX/extensions/sample_extension.py`: VerX-API のサンプル拡張
+- `setup.py`: cx_Freeze 用ビルド設定（`verx.exe` と `verx_updater.exe` を生成）
 - `VERX.ico` / `VERX.png`: アプリアセット
 
 これらのモジュールは同じ階層に配置してください。起動・ビルドの方法は分割前と変わりません。
@@ -160,3 +173,6 @@ VERX はかつて単一ファイル（`verx.py`）でしたが、保守性のた
 
 - 現在の既定バージョンは `setup.py` の `APP_VERSION` で管理しています。
 - 依存関係は `requirements.txt` で管理しています。
+- プロファイルごとの WebEngine データ（Cookie・キャッシュ・localStorage）は、アプリデータ領域の `web_profiles/<profile>/` 配下に分離保存されます。
+- ページ翻訳はページ内の本文テキストを取得して翻訳し、再実行すると原文に戻せます。翻訳先言語は翻訳ダイアログで選択でき、設定に保存されます。
+- アップデート確認は `setup.py` の既定リポジトリ（または設定の `update_repo`）の GitHub Releases を参照します。ビルド時に同梱される `verx_updater.exe` が配布ファイルをダウンロードしてインストールを開始します。

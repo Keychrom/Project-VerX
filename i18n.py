@@ -383,7 +383,7 @@ UI_TEXT_PAIRS = [
     ("🌐 <b>i18n強化</b> - 日本語/英語の表示を広範囲で統一<br>", "🌐 <b>Improved i18n</b> - More consistent Japanese/English localization<br>"),
     ("🧭 <b>初回セットアップウィザード</b> - Next/Back形式で初期設定を案内<br>", "🧭 <b>First-run Setup Wizard</b> - Guided initial setup with Next/Back flow<br>"),
     ("技術情報", "Technical Information"),
-    ("v0.9.6の新機能", "New in v0.9.6"),
+    ("v0.9.7の新機能", "New in v0.9.7"),
     ("最新の新機能", "Latest Features"),
     ("クレジットとライセンス", "Credits and License"),
     ("キーボードショートカット", "Keyboard Shortcuts"),
@@ -466,6 +466,288 @@ UI_TEXT_PAIRS = [
     ("リーダーモード", "Reader Mode"),
     ("URLコマンド", "URL Command"),
     ("は設定で無効化されています。", "is disabled in settings."),
+    # メニュー・ツールバー
+    ("ページ操作", "Page Tools"),
+    ("拡張機能", "Extensions"),
+    ("保存・共有", "Save & Share"),
+    ("タブ・表示", "Tabs & View"),
+    ("ライブラリ", "Library"),
+    ("管理・分析", "Manage & Analyze"),
+    ("ヘルプ", "Help"),
+    ("終了", "Exit"),
+    ("サイトルールセンター", "Site Rule Center"),
+    ("サイト権限マネージャ", "Site Permission Manager"),
+    ("ルール自動化", "Rule Automation"),
+    ("拡張機能マネージャー", "Extension Manager"),
+    ("プロファイル管理", "Profile Manager"),
+    ("現在タブを複製 (Ctrl+Shift+D)", "Duplicate Current Tab (Ctrl+Shift+D)"),
+    ("現在タブを複製", "Duplicate Current Tab"),
+    ("分割ビュー切替 (Ctrl+\\)", "Toggle Split View (Ctrl+\\)"),
+    ("分割ビュー切替", "Toggle Split View"),
+    ("Tools Hubを開く", "Open Tools Hub"),
+    ("リーディングリストを開く", "Open Reading List"),
+    ("休止中のタブを管理", "Manage Sleeping Tabs"),
+    ("株価表示ツール", "Stock Quotes"),
+    ("アップデートを確認", "Check for Updates"),
+    ("バルクURLオープナー", "Bulk URL Opener"),
+    ("タブ健全性レポート", "Tab Health Report"),
+    ("読了時間インサイト", "Reading Time Insight"),
+    ("ランダムなブックマークを開く", "Open Random Bookmark"),
+    ("重複タブを整理", "Clean Up Duplicate Tabs"),
+    ("タブルーレット", "Tab Roulette"),
+    ("フォーカスモード開始", "Start Focus Mode"),
+    ("セッション分析レポートを作成", "Create Session Insight Report"),
+    ("セッション分析レポート", "Session Insight Report"),
+    ("VerX Homeをカスタマイズ", "Customize VerX Home"),
+    ("ヘルプを開く", "Open Help"),
+    ("ブックマークを管理...", "Manage Bookmarks..."),
+    ("ブックマークバー", "Bookmarks Bar"),
+    ("ブックマーク一覧", "All Bookmarks"),
+    ("ブックマーク追加", "Add Bookmark"),
+    ("左側のタブを閉じる", "Close Tabs to the Left"),
+    ("タブを休止", "Sleep Tab"),
+    ("タブを復帰", "Wake Tab"),
+    ("タブグループ", "Tab Group"),
+    # 設定・ダイアログ
+    ("タブ自動休止", "Tab Auto-Sleep"),
+    ("休止までの時間:", "Sleep After:"),
+    ("ピン留めタブは自動休止しない", "Exclude pinned tabs from auto-sleep"),
+    ("休止中のタブにサムネイルを表示", "Show thumbnails on sleeping tabs"),
+    ("起動スプラッシュ:", "Startup Splash:"),
+    ("Custom設定を開く...", "Open Custom Settings..."),
+    ("※次回起動時に反映されます。", "Applies on next launch."),
+    ("マウスジェスチャー", "Mouse Gestures"),
+    ("マウスジェスチャーを有効化", "Enable Mouse Gestures"),
+    ("JavaScriptを有効化", "Enable JavaScript"),
+    ("'Do Not Track' ヘッダーを送信", "Send 'Do Not Track' header"),
+    ("サイト別設定", "Per-site Settings"),
+    ("サイトごとの設定（許可・ズーム等）", "Per-site settings (permissions, zoom, etc.)"),
+    ("閲覧履歴", "Browsing History"),
+    ("Cookie とサイトデータ", "Cookies and site data"),
+    ("キャッシュされた画像とファイル", "Cached images and files"),
+    ("訪問済みリンク（リンクの色）", "Visited links (link colors)"),
+    ("閲覧データを削除", "Clear Browsing Data"),
+    ("削除する項目を選択してください。この操作は元に戻せません。", "Select items to delete. This action cannot be undone."),
+    ("削除する項目が選択されていません", "No items selected for deletion"),
+    ("すべての閲覧データを削除...", "Clear All Browsing Data..."),
+    ("ダウンロード自動仕分け", "Download Auto-Sort"),
+    ("設定を検索...", "Search settings..."),
+    ("現在のプロファイル:", "Current profile:"),
+    ("新規作成", "New"),
+    ("切替", "Switch"),
+    ("プロファイル削除", "Delete Profile"),
+    ("プロファイル名 (英数字/-/_):", "Profile name (alphanumeric/-/_):"),
+    ("スナップショット差分", "Snapshot Diff"),
+    ("テキスト差分チェッカー", "Text Diff Checker"),
+    ("クイック文字列ユーティリティ", "Quick String Utilities"),
+    ("すべてのCookieを削除しました。", "All cookies have been deleted."),
+    ("Cookie削除", "Delete Cookies"),
+    ("ダウンロード再試行", "Retry Download"),
+    # ダイアログ共通・レポート・翻訳・メモ
+    ("コピー", "Copy"),
+    ("コピーしました", "Copied"),
+    ("閉じる", "Close"),
+    ("テキストを保存...", "Save as Text..."),
+    ("テキストを保存", "Save Text"),
+    ("保存しました", "Saved"),
+    ("保存済み", "Saved"),
+    ("保存済み ", "Saved "),
+    ("レポートを保存", "Save Report"),
+    ("保存失敗", "Save Failed"),
+    ("レポートを保存できませんでした。", "Failed to save the report."),
+    ("翻訳先:", "Translate to:"),
+    ("翻訳", "Translate"),
+    ("このページの本文をページ内で翻訳します。", "Translate this page's content in place."),
+    ("※ 翻訳には Google 翻訳の公開エンドポイントを利用します。", "Uses Google Translate's public endpoint."),
+    ("ページを翻訳しました", "Page translated"),
+    ("原文に戻しました", "Restored the original text"),
+    ("翻訳するテキストを収集中...", "Collecting text to translate..."),
+    ("翻訳できるテキストが見つかりませんでした", "No translatable text was found"),
+    ("翻訳対象のテキストを取得できませんでした", "Could not get the text to translate"),
+    ("翻訳に失敗しました:", "Translation failed:"),
+    ("翻訳結果を取得できませんでした", "Could not get translation results"),
+    ("ページ翻訳を実行中です...", "Page translation is running..."),
+    ("未保存（自動保存待ち...）", "Unsaved (waiting to autosave...)"),
+    # サイドパネル・サイトルール・ダウンロード等
+    ("サイトルール", "Site Rules"),
+    ("履歴を削除", "Clear History"),
+    ("完了を削除", "Delete Completed"),
+    ("失敗を削除", "Delete Failed"),
+    ("失敗を再試行", "Retry Failed"),
+    ("履歴検索: ファイル名/URL/失敗理由", "Search downloads: filename/URL/failure reason"),
+    ("ブックマークを検索（タイトル / URL / 保存先）", "Search bookmarks (title / URL / location)"),
+    ("ブックマークを検索...", "Search bookmarks..."),
+    ("ページ内を検索...", "Find in page..."),
+    ("JavaScriptを許可", "Allow JavaScript"),
+    ("このサイトをミュート", "Mute this site"),
+    ("このサイト自動ミュートを解除", "Disable auto-mute for this site"),
+    ("このサイト自動ミュートを有効化", "Enable auto-mute for this site"),
+    ("自動ミュート", "Auto Mute"),
+    ("自動Reader", "Auto Reader"),
+    ("自動Split", "Auto Split"),
+    ("分割ビューは無効です", "Split view is disabled"),
+    ("現在", "Current"),
+    ("読込", "Load"),
+    ("通知を許可", "Allow Notifications"),
+    ("通知", "Notifications"),
+    ("拡張", "Extensions"),
+    ("カメラ+マイク", "Camera + Microphone"),
+    ("カメラ", "Camera"),
+    ("マイク", "Microphone"),
+    ("位置情報", "Location"),
+    ("ズーム:", "Zoom:"),
+    ("ダイアログ", "Dialogs"),
+    ("すべて", "All"),
+    ("中断", "Cancelled"),
+    ("失敗", "Failed"),
+    ("進行中", "In Progress"),
+    # 設定画面・ショートカット・マウスジェスチャー
+    ("サイドパネル切替 (Ctrl+Shift+S)", "Toggle Side Panel (Ctrl+Shift+S)"),
+    ("履歴クリア", "Clear History"),
+    ("User-Agentモード", "User-Agent Mode"),
+    ("VerX-API の新機能", "New VerX-API Features"),
+    ("※アクセントカラーの変更は再起動後に完全反映されます。", "Accent color changes take full effect after restart."),
+    ("※言語変更は再起動後に完全反映されます。", "Language changes take full effect after restart."),
+    ("なし", "None"),
+    ("カスタム", "Custom"),
+    ("カスタムUser-Agent", "Custom User-Agent"),
+    ("コマンドパレットを有効化", "Enable Command Palette"),
+    ("スロット 1:", "Slot 1:"),
+    ("スロット 2:", "Slot 2:"),
+    ("スロット 3:", "Slot 3:"),
+    ("スロット 4:", "Slot 4:"),
+    ("スロット 5:", "Slot 5:"),
+    ("スロット 6:", "Slot 6:"),
+    ("スロット 7:", "Slot 7:"),
+    ("スロット 8:", "Slot 8:"),
+    ("セッション分析レポートを有効化", "Enable Session Insight Report"),
+    ("タブ健全性レポートを有効化", "Enable Tab Health Report"),
+    ("タブ自動化機能を有効化（重複整理 / ルーレット / フォーカス）", "Enable Tab Automation (dedupe / roulette / focus)"),
+    ("タブ複製機能を有効化", "Enable Duplicate Tab Tools"),
+    ("ダウンロード自動仕分け設定を有効化", "Enable Download Auto-sort Settings"),
+    ("デフォルト (Chromium)", "Default (Chromium)"),
+    ("デフォルトに戻す", "Reset to Defaults"),
+    ("バルクURLオープナーを有効化", "Enable Bulk URL Opener"),
+    ("ベンチマーク機能を有効化", "Enable Benchmark"),
+    ("ページ出力機能を有効化（スクリーンショット / HTML / PDF / ソース）", "Enable Page Export (screenshot / HTML / PDF / source)"),
+    ("ホームカスタマイズ機能を有効化", "Enable Home Customization"),
+    ("リーディングリスト機能を有効化", "Enable Reading List"),
+    ("ログをコピー", "Copy Log"),
+    ("ログフォルダを開く", "Open Log Folder"),
+    ("一定時間非アクティブなタブを自動で休止する", "Automatically sleep inactive tabs after a while"),
+    ("一括タブ機能を有効化（自動更新 / 全再読み込み / 全ミュート）", "Enable Bulk Tab Tools (auto-refresh / reload all / mute all)"),
+    ("使える方向: L=左 / R=右 / U=上 / D=下  例: `L`, `DR`, `UDL`", "Directions: L=Left / R=Right / U=Up / D=Down  e.g. `L`, `DR`, `UDL`"),
+    ("例: L / DR / UDL", "e.g. L / DR / UDL"),
+    ("例: Mozilla/5.0 ...", "e.g. Mozilla/5.0 ..."),
+    ("例: https://www.google.com", "e.g. https://www.google.com"),
+    ("再読み込み - 現在のページを再読み込み", "Reload - Reload the current page"),
+    ("割り当てをクリア", "Clear Assignments"),
+    ("割り当て一覧", "Assignments"),
+    ("右クリックを押したまま方向へドラッグして実行するマウスジェスチャーを設定します。", "Configure mouse gestures executed by right-click drag."),
+    ("右クリックドラッグのマウスジェスチャーを有効化", "Enable right-click drag mouse gestures"),
+    ("戻る - 履歴を1つ戻る", "Back - Go back one page"),
+    ("新しいタブ - ホームを新しいタブで開く", "New Tab - Open Home in a new tab"),
+    ("日本語", "Japanese"),
+    ("分", " min"),
+    ("最近の実装・強化一覧", "Recent Improvements"),
+    ("未使用", "Unused"),
+    ("株価表示ツールを有効化", "Enable Stock Quotes"),
+    ("設定を開く - 設定ダイアログを開く", "Open Settings - Open the Settings dialog"),
+    ("読了時間インサイトを有効化", "Enable Reading Time Insight"),
+    ("進む - 履歴を1つ進む", "Forward - Go forward one page"),
+    ("閉じたタブを復元 - 最後に閉じたタブを復元", "Reopen Closed Tab - Reopen the last closed tab"),
+    ("タブを複製 - 現在のタブを複製する", "Duplicate Tab - Duplicate the current tab"),
+    ("タブを閉じる - 現在のタブを閉じる", "Close Tab - Close the current tab"),
+    (
+        "🧩 <b>VerX-API を追加</b> - Python 製の拡張機能を VerX に読み込めるようになりました<br>⌨️ <b>拡張コマンド対応</b> - 拡張側から URL コマンドを登録して機能を追加できます<br>🖥️ <b>拡張ページ対応</b> - <code>verx://extension/...</code> で独自の内部ページを表示できます<br>🛠️ <b>管理ツールを追加</b> - 設定内ツールや <code>:ext-manage</code> から拡張の一覧確認、インポート、エクスポート、再読み込みが可能です<br>📘 <b>ガイドを同梱</b> - 詳細は <code>VERX_API_GUIDE.md</code> とサンプル拡張で確認できます<br>",
+        "🧩 <b>VerX-API added</b> - Python extensions can now be loaded into VerX<br>⌨️ <b>Extension commands</b> - Extensions can register URL commands to add features<br>🖥️ <b>Extension pages</b> - Extensions can show custom internal pages at <code>verx://extension/...</code><br>🛠️ <b>Management tools</b> - View, import, export, and reload extensions from the settings tools or <code>:ext-manage</code><br>📘 <b>Bundled guide</b> - See <code>VERX_API_GUIDE.md</code> and the sample extension for details<br>",
+    ),
+    (
+        "<b>プライバシー</b><br>• 強化トラッキング防止を追加（既知トラッカーを内蔵リストで遮断）<br>• ステータスバーにブロック数バッジを追加（現在ページの遮断件数を表示、各種トグルへ即アクセス）<br>• 全閲覧データ削除を追加（履歴・Cookie・キャッシュ・訪問済みリンク・サイト設定を選択削除）<br>• Do Not Track に加え Sec-GPC ヘッダの送信に対応<br><br><b>設定</b><br>• 設定画面を左カテゴリ式に全面刷新<br>• 設定内検索を追加（日本語・英語キーワードでカテゴリを絞り込み）<br>• 「VERXについて」からログフォルダを開く / ログをコピーする導線を追加<br><br><b>安定性</b><br>• 設定の読み込みを堅牢化（スキーマ検証 + 壊れた項目だけ部分復旧）<br>• 履歴・ブックマーク・セッションの読み込みを部分復旧化（壊れたエントリのみスキップ）<br>• メモ・スナップショット・ワークスペース・リーディングリストも部分復旧化<br>• クラッシュ時のログ出力を追加（アプリデータ領域に verx.log を記録）<br><br><b>その他</b><br>• 株価表示ツールを修正（認証不要の取得方式に変更、401エラーを解消）<br>• タブの閉じる（×）ボタンを qtawesome アイコンに統一<br>• 内部構成をモジュール分割（保守性向上、動作は従来どおり）",
+        "<b>Privacy</b><br>• Added enhanced tracking protection (blocks known trackers with a built-in list)<br>• Added a block count badge in the status bar (shows blocks on the current page and quick access to toggles)<br>• Added clear-all-browsing-data (selectively clear history, cookies, cache, visited links, and site settings)<br>• Added Sec-GPC header support in addition to Do Not Track<br><br><b>Settings</b><br>• Redesigned settings into a left-category layout<br>• Added settings search (filter categories with Japanese/English keywords)<br>• Added quick actions from About VERX to open the log folder / copy the log<br><br><b>Stability</b><br>• Hardened settings loading (schema validation + partial recovery of broken items)<br>• Added partial recovery for history, bookmarks, and sessions (skip only broken entries)<br>• Added partial recovery for notes, snapshots, workspaces, and reading list<br>• Added crash logging to verx.log in the app data folder<br><br><b>Other</b><br>• Fixed the stock quotes tool (switched to an auth-free data source, resolving 401 errors)<br>• Unified tab close (×) buttons to qtawesome icons<br>• Split the internal structure into modules for maintainability (behavior unchanged)",
+    ),
+    (
+        "<b>ブラウジング・プライバシー</b><br>• ページ翻訳を刷新：ページ内の本文をその場で翻訳し、再実行で原文に戻せるように（翻訳先言語の選択・設定保存に対応）<br>• プロファイルごとに WebEngine データを分離（Cookie・キャッシュ・localStorage をプロファイル別に永続保存）<br>• 「閲覧データの削除」「Cookieを削除」を全プロファイル対象に拡大<br>• 強化トラッキング防止が広告ブロックOFF時に適用されない問題を修正<br>• Chromium セキュリティ修正版（QtWebEngine 6.140.0 / Chromium 140.0.7339.264）以降を必須化<br><br><b>更新・ツール</b><br>• 自己アップデーターを実装：GitHub Releases から配布ファイルをダウンロードしてインストーラーを起動（.exe / .msi 対応）<br>• 株価表示ツールを非同期・並列取得＋キャッシュ化し、UIが固まらないように改善<br>• VerX Home のマーケットウォッチをバックグラウンド更新に変更<br>• 履歴ダイアログに「選択削除」「すべて削除」を追加<br>• 読了時間インサイト・セッション分析レポートを専用ダイアログ化（コピー・テキスト保存に対応）<br>• クイックメモに自動保存（デバウンス）と文字数・行数表示を追加<br><br><b>設定・UI・拡張</b><br>• ショートカット一覧を実装と単一ソース化し、実際の割り当て 43 項目と一致するよう修正<br>• 英語UIを大幅拡充（メニュー・ツールバー・設定画面・管理ダイアログ・Tools Hub・オンボーディング）<br>• 部分一致による不自然な混在翻訳を防ぐよう i18n の置換ルールを改善<br>• VerX-API サンプル拡張（sample_extension.py）を同梱し、構文チェックを全 .py 対応に強化<br>• 不要な一時ファイルを削除",
+        "<b>Browsing & Privacy</b><br>• Revamped page translation: translate page content in place and click again to restore the original text (choose target language and save it in settings)<br>• Isolated WebEngine data per profile (cookies, cache, and localStorage are persisted separately for each profile)<br>• Expanded Clear Browsing Data and Delete Cookies to cover all profiles<br>• Fixed enhanced tracking protection not being applied when ad blocking was off<br>• Required the Chromium security-fixed version (QtWebEngine 6.140.0 / Chromium 140.0.7339.264) or later<br><br><b>Updates & Tools</b><br>• Implemented a self-updater: downloads release assets from GitHub Releases and launches the installer (.exe / .msi support)<br>• Improved Stock Quotes with async, parallel fetching and caching so the UI no longer freezes<br>• Changed VerX Home Market Watch to update in the background<br>• Added Delete Selected and Delete All to the History dialog<br>• Turned Reading Time Insight and Session Insight Report into dedicated dialogs with copy and text export<br>• Added debounced autosave plus character and line counts to Quick Notes<br><br><b>Settings, UI & Extensions</b><br>• Unified the shortcut list with a single source of truth and matched it to the actual 43 bindings<br>• Expanded English UI (menus, toolbar, settings, management dialogs, Tools Hub, onboarding)<br>• Improved i18n replacement rules to prevent awkward mixed translations from partial matches<br>• Bundled the VerX-API sample extension (sample_extension.py) and extended syntax checks to all .py files<br>• Removed obsolete temporary files",
+    ),
+    # Tools Hub
+    ("Slug化", "Slugify"),
+    ("VerX-API 拡張の管理、インポート、エクスポートを行います。", "Manage, import, and export VerX-API extensions."),
+    ("VerX-API: 利用不可", "VerX-API: Unavailable"),
+    ("テキストA", "Text A"),
+    ("テキストB", "Text B"),
+    ("再読み込み", "Reload"),
+    ("左右を入れ替え", "Swap Left/Right"),
+    ("差分をコピー", "Copy Diff"),
+    ("差分を比較", "Compare Diff"),
+    ("差分結果...", "Diff Result..."),
+    ("管理ツールを開く", "Open Management Tool"),
+    ("統計", "Statistics"),
+    ("行をソート", "Sort Lines"),
+    ("行を逆順", "Reverse Lines"),
+    ("重複行を除去", "Remove Duplicate Lines"),
+    # 株価ツール
+    ("株価表示ツール", "Stock Quotes"),
+    ("銘柄コードを入力して検索。例: AAPL, NVDA, TSLA, 7203.T", "Enter a ticker symbol to search. e.g. AAPL, NVDA, TSLA, 7203.T"),
+    ("銘柄コード (複数はカンマ区切り) 例: AAPL,MSFT,7203.T", "Ticker symbols (comma-separated) e.g. AAPL,MSFT,7203.T"),
+    ("検索", "Search"),
+    ("お気に入り更新", "Refresh Favorites"),
+    ("お気に入り追加", "Add Favorite"),
+    ("お気に入り削除", "Remove Favorite"),
+    ("コード", "Symbol"),
+    ("銘柄名", "Name"),
+    ("現在値", "Price"),
+    ("前日比", "Change"),
+    ("市場", "Market"),
+    ("時刻", "Time"),
+    ("表示する銘柄がありません。", "No symbols to display."),
+    ("銘柄コードを入力してください。", "Please enter a ticker symbol."),
+    ("追加する銘柄コードを入力してください。", "Please enter a ticker symbol to add."),
+    ("お気に入りを更新しました。", "Favorites updated."),
+    ("削除するお気に入りを選択してください。", "Select a favorite to remove."),
+    ("株価取得に失敗しました。時間を置いて再試行してください。", "Failed to fetch quotes. Please try again later."),
+    (" 銘柄の株価を取得中...", " symbols: fetching quotes..."),
+    ("株価取得に失敗しました: ", "Failed to fetch quotes: "),
+    (" 件の株価を表示しました。", " quotes shown."),
+    # 管理ダイアログ
+    ("選択をピン切替", "Toggle Pin for Selected"),
+    ("選択を複製", "Duplicate Selected"),
+    ("選択を閉じる", "Close Selected"),
+    ("閉じたタブを5件復元", "Restore 5 Closed Tabs"),
+    ("スナップショットを選択すると本文サイズや差分概要を表示します。", "Select a snapshot to see content size and diff summary."),
+    ("現在ページを再取得して比較", "Re-fetch Current Page and Compare"),
+    ("直前との差分", "Diff with Previous"),
+    ("スマート保存", "Smart Save"),
+    ("ワークスペースを選択すると概要を表示します。", "Select a workspace to see its summary."),
+    ("タイトルまたはURLで検索...", "Search by title or URL..."),
+    ("優先度+1", "Priority +1"),
+    ("既読/未読", "Toggle Read/Unread"),
+    ("既読を一括削除", "Delete All Read"),
+    ("実行", "Run"),
+    ("機能検索、URL入力、または :command を実行...", "Search features, enter a URL, or run :command..."),
+    ("現在のタブ構成からスマート命名でワークスペース保存", "Save current tabs as a workspace with a smart name"),
+    ("VerX-API 拡張機能の一覧、インポート、エクスポート、再読み込みを行います。", "List, import, export, and reload VerX-API extensions."),
+    ("インポート", "Import"),
+    ("エクスポート", "Export"),
+    ("ユーザー拡張フォルダを開く", "Open User Extensions Folder"),
+    ("ログ", "Logs"),
+    ("ブックマーク管理", "Manage Bookmarks"),
+    ("保存先切替", "Toggle Location"),
+    ("編集", "Edit"),
+    ("選択削除", "Delete Selected"),
+    ("履歴をすべて削除しますか？", "Delete all browsing history?"),
+    # ベンチマーク・オンボーディング
+    ("CPU整数/浮動小数点・ハッシュ・JSON・正規表現・圧縮・メモリ帯域・I/O・AST・ソート・差分解析を計測します。", "Measures CPU integer/float, hashing, JSON, regex, compression, memory bandwidth, I/O, AST, sorting, and diff parsing."),
+    ("CSV保存", "Save CSV"),
+    ("プリセット:", "Preset:"),
+    ("実行時間 目安: 40-110秒 / サンプル 4 回", "Estimated time: 40-110s / 4 samples"),
+    ("比較: -", "Compare: -"),
+    ("総合スコア: -", "Overall Score: -"),
+    ("「完了」を押すと設定が保存されます。後からでも設定画面で変更できます。", "Press \"Finish\" to save your settings. You can change them later in Settings."),
+    ("このウィザードで、よく使う設定をまとめて決められます。", "Use this wizard to set up common options in one place."),
+    ("これで初期設定は完了です。", "Initial setup is complete."),
+    ("・ホームURL\n・検索エンジン\n・外観テーマ\n・プライバシー設定\n・主要ツールの有効/無効\n", "• Home URL\n• Search engine\n• Appearance theme\n• Privacy settings\n• Enable/disable key tools\n"),
+    ("初回設定をガイドします。下の「次へ」「戻る」で進んでください。", "Let's walk through the initial setup. Use Next and Back below."),
 ]
 
 def _ui_text_map(lang):
@@ -475,6 +757,27 @@ def _ui_text_map(lang):
         mapping[en_text] = ja_text if lang == "ja" else en_text
     return mapping
 
+def _is_dynamic_text_fragment(src):
+    """「件削除しました」のような動的メッセージ断片かを判定する。
+
+    通常のラベル(「新しいタブ」など)を文中に部分置換すると
+    「New Tab - ホームをNew Tabで開く」のように文が混ざるため、
+    部分置換は動的メッセージの断片にだけ許可する。
+    """
+    if not src:
+        return False
+    if src[0].isspace() or src[-1].isspace():
+        return True
+    if ":" in src or "：" in src:
+        return True
+    for token in ("ました", "します", "ですか", "ください", "下さい", "件"):
+        if token in src:
+            return True
+    if src.startswith("変更あり") or src.startswith("残り"):
+        return True
+    return False
+
+
 def localize_text_value(text, lang):
     if not isinstance(text, str) or not text:
         return text
@@ -483,7 +786,9 @@ def localize_text_value(text, lang):
         return m[text]
     out = text
     for src, dst in sorted(m.items(), key=lambda x: len(x[0]), reverse=True):
-        if src and src in out:
+        if len(src) < 4 or not _is_dynamic_text_fragment(src):
+            continue
+        if src in out:
             out = out.replace(src, dst)
     return out
 
@@ -537,6 +842,13 @@ def localize_widget_tree(widget, lang):
             for i in range(widget.count()):
                 item = widget.itemText(i)
                 widget.setItemText(i, localize_text_value(item, lang))
+    except Exception:
+        pass
+    try:
+        if isinstance(widget, QSpinBox):
+            suffix = widget.suffix()
+            if suffix:
+                widget.setSuffix(localize_text_value(suffix, lang))
     except Exception:
         pass
     try:

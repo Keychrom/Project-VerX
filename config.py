@@ -53,7 +53,7 @@ from datastore import *  # noqa: F401,F403
 
 DEFAULT_URL = "https://www.google.com"
 DEFAULT_STOCK_SYMBOLS = ["AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "TSLA", "BRK-B"]
-APP_VERSION = "0.9.6"
+APP_VERSION = "0.9.7"
 DEFAULT_UPDATE_REPO = "Keychrom/Project-VerX"
 DEFAULT_UPDATE_CHECK_INTERVAL_HOURS = 12
 DEFAULT_UPDATER_CANDIDATES = (
@@ -178,6 +178,19 @@ DEFAULT_MOUSE_GESTURE_BINDINGS = [
 ]
 
 SUPPORTED_LANGUAGES = ("ja", "en")
+TRANSLATE_TARGET_LANGUAGES = {
+    "ja": "日本語",
+    "en": "English",
+    "zh-CN": "中文（簡体）",
+    "zh-TW": "中文（繁体）",
+    "ko": "한국어",
+    "fr": "Français",
+    "de": "Deutsch",
+    "es": "Español",
+    "pt": "Português",
+    "ru": "Русский",
+    "ar": "العربية",
+}
 STARTUP_SPLASH_STYLES = (
     "studio_nosa",
     "classic",
@@ -497,6 +510,10 @@ SETTINGS_SCHEMA = {
     "new_tab_url": (DEFAULT_URL, _coerce_str(DEFAULT_URL)),
     "search_engine": ("Google", _coerce_str("Google")),
     "language": ("ja", _coerce_str("ja", allowed=set(SUPPORTED_LANGUAGES))),
+    "translate_target_language": (
+        "ja",
+        _coerce_str("ja", allowed=set(TRANSLATE_TARGET_LANGUAGES.keys())),
+    ),
     "theme": ("dark", _coerce_str("dark", allowed={"dark", "light"})),
     "accent_color": ("#af52de", _normalize_hex_color),
     "font_size": (10, _coerce_int(10, 8, 24)),
@@ -612,6 +629,7 @@ __all__ = [
     'MOUSE_GESTURE_ACTIONS',
     'DEFAULT_MOUSE_GESTURE_BINDINGS',
     'SUPPORTED_LANGUAGES',
+    'TRANSLATE_TARGET_LANGUAGES',
     'STARTUP_SPLASH_STYLES',
     'USER_AGENT_PRESETS',
     'USER_AGENT_MODE_ALIASES',

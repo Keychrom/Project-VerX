@@ -76,7 +76,11 @@ BENCHMARK_HISTORY_FILE = os.path.join(APP_DATA_DIR, "benchmark_history.json")
 FRESH_START_MARKER_FILE = os.path.join(APP_DATA_DIR, "fresh_start_v1.done")
 LOG_FILE = os.path.join(APP_DATA_DIR, "verx.log")
 USER_EXTENSIONS_DIR = os.path.join(APP_DATA_DIR, "extensions")
-PROJECT_EXTENSIONS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "VERX", "extensions")
+if getattr(sys, "frozen", False):
+    PROJECT_ROOT_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    PROJECT_ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_EXTENSIONS_DIR = os.path.join(PROJECT_ROOT_DIR, "VERX", "extensions")
 
 LEGACY_JSON_FILES = [
     SETTINGS_FILE,

@@ -55,6 +55,167 @@ from i18n import *  # noqa: F401,F403
 from widgets import *  # noqa: F401,F403
 from extensions import *  # noqa: F401,F403
 
+class TranslationWorker(QThread):
+    """ページ内翻訳用のバックグラウンド翻訳ワーカー。"""
+
+    progress = Signal(int, int)
+    finished_ok = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, items, target_lang, parent=None):
+        super().__init__(parent)
+        self.items = list(items or [])
+        self.target_lang = str(target_lang or "ja")
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+
+    def _translate_text(self, text):
+        url = (
+            "https://translate.googleapis.com/translate_a/single"
+            f"?client=gtx&sl=auto&tl={quote_plus(self.target_lang)}&dt=t&q={quote_plus(text)}"
+        )
+        req = Request(
+            url,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+                ),
+                "Accept": "application/json,text/plain,*/*",
+            },
+        )
+        with urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        segments = data[0] if isinstance(data, list) and data and isinstance(data[0], list) else []
+        parts = []
+        for seg in segments:
+            if isinstance(seg, list) and seg and isinstance(seg[0], str):
+                parts.append(seg[0])
+        return "".join(parts).strip()
+
+    def _translate_batch(self, batch):
+        if self._cancelled:
+            return batch, {}
+        joined = "\n".join(str(item.get("text", "")) for item in batch)
+        if joined.strip():
+            try:
+                translated = self._translate_text(joined)
+                lines = translated.split("\n") if translated else []
+                if len(lines) == len(batch):
+                    return batch, {
+                        int(item["id"]): lines[i].strip()
+                        for i, item in enumerate(batch)
+                    }
+            except Exception:
+                pass
+        # 行数が合わなかった場合やバッチ失敗時は 1 件ずつ翻訳する
+        out = {}
+        for item in batch:
+            if self._cancelled:
+                break
+            text = str(item.get("text", ""))
+            if not text:
+                continue
+            for attempt in range(2):
+                try:
+                    translated = self._translate_text(text)
+                    if translated:
+                        out[int(item["id"])] = translated.replace("\n", " ").strip()
+                    break
+                except Exception:
+                    if attempt == 0:
+                        time.sleep(0.3)
+        return batch, out
+
+    def run(self):
+        try:
+            if not self.items:
+                self.finished_ok.emit({"items": [], "failed": 0, "total": 0})
+                return
+            batches = []
+            current = []
+            current_len = 0
+            for item in self.items:
+                length = len(str(item.get("text", ""))) + 1
+                if current and (current_len + length > 1400 or len(current) >= 30):
+                    batches.append(current)
+                    current = []
+                    current_len = 0
+                current.append(item)
+                current_len += length
+            if current:
+                batches.append(current)
+
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+
+            translations = {}
+            done_count = 0
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                futures = [executor.submit(self._translate_batch, batch) for batch in batches]
+                for future in as_completed(futures):
+                    if self._cancelled:
+                        break
+                    try:
+                        batch, out = future.result()
+                    except Exception:
+                        batch, out = [], {}
+                    translations.update(out)
+                    done_count += len(batch)
+                    self.progress.emit(done_count, len(self.items))
+
+            by_id = {int(item["id"]): item for item in self.items}
+            result_items = []
+            failed = 0
+            for item_id, original in by_id.items():
+                translated = translations.get(item_id)
+                if translated is None:
+                    failed += 1
+                    continue
+                result_items.append({
+                    "id": item_id,
+                    "text": translated,
+                    "leading": str(original.get("leading", "")),
+                    "trailing": str(original.get("trailing", "")),
+                })
+            result_items.sort(key=lambda x: x["id"])
+            self.finished_ok.emit({
+                "items": result_items,
+                "failed": failed,
+                "total": len(self.items),
+            })
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
+class StockQuoteWorker(QThread):
+    """株価取得をバックグラウンドで実行するワーカー。"""
+
+    finished_ok = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, fetch_fn, symbols, parent=None):
+        super().__init__(parent)
+        self._fetch_fn = fetch_fn
+        self.symbols = list(symbols or [])
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+
+    def run(self):
+        try:
+            if self._cancelled:
+                return
+            result = self._fetch_fn(self.symbols)
+            if not self._cancelled:
+                self.finished_ok.emit(result if isinstance(result, dict) else {})
+        except Exception as e:
+            if not self._cancelled:
+                self.failed.emit(str(e))
+
+
 # ============================================================
 # メインウィンドウ
 # ============================================================
@@ -98,6 +259,9 @@ class MainWindow(QMainWindow):
         self.pinned_tabs = set()
         self.closed_tabs = []  # (url, title) スタック
         self.reader_mode_tabs = set()
+        self.translated_tabs = set()
+        self.translate_target_language = "ja"
+        self._translation_worker = None
         self.page_snapshots = []
         self.workspaces = {}
         self.tab_groups = {}
@@ -136,6 +300,9 @@ class MainWindow(QMainWindow):
         self.split_view_enabled = False
         self.split_view_orientation = "vertical"
         self.split_secondary_browser = None
+        self._web_profiles = {}
+        self._stock_quote_cache = {}
+        self._stock_workers = []
 
         self.ad_blocker = AdBlocker(self)
         patch_dialog_i18n()
@@ -370,7 +537,10 @@ class MainWindow(QMainWindow):
         configured = str(self.updater_path or "").strip()
         if configured and os.path.exists(configured):
             return configured
-        app_dir = os.path.dirname(os.path.abspath(__file__))
+        if getattr(sys, "frozen", False):
+            app_dir = os.path.dirname(os.path.abspath(sys.executable))
+        else:
+            app_dir = os.path.dirname(os.path.abspath(__file__))
         for name in DEFAULT_UPDATER_CANDIDATES:
             candidate = os.path.join(app_dir, name)
             if os.path.exists(candidate):
@@ -382,19 +552,26 @@ class MainWindow(QMainWindow):
         updater = self._find_updater_path()
         latest = str(payload.get("latest_version", "") or "").strip()
         release_url = str(payload.get("release_url", "") or "").strip()
+        if updater and updater.lower().endswith(".py") and getattr(sys, "frozen", False):
+            # 凍結ビルドでは sys.executable が verx.exe 自身のため .py は実行できない
+            updater = ""
         if updater:
             args = [
                 "--repo", str(self.update_repo or DEFAULT_UPDATE_REPO),
                 "--current-version", self.app_version,
                 "--latest-version", latest,
                 "--release-url", release_url,
+                "--asset-url", str(payload.get("asset_url", "") or ""),
+                "--asset-name", str(payload.get("asset_name", "") or ""),
+                "--parent-pid", str(os.getpid()),
             ]
             cmd = [updater] + args
             if updater.lower().endswith(".py"):
                 cmd = [sys.executable, updater] + args
             try:
                 subprocess.Popen(cmd, cwd=os.path.dirname(updater) or None)
-                self.status_bar.showMessage("アップデーターを起動しました", 2500)
+                self.status_bar.showMessage("アップデーターを起動しました。更新のためアプリを終了します...", 2500)
+                QTimer.singleShot(1200, self.close)
                 return True
             except Exception as e:
                 QMessageBox.warning(self, "アップデーター起動失敗", f"アップデーターを起動できませんでした。\n{e}")
@@ -472,58 +649,65 @@ class MainWindow(QMainWindow):
     # ============================================================
     # セットアップ
     # ============================================================
-    def setup_shortcuts(self):
-        def make_action(shortcut, fn):
-            a = QAction(self)
-            a.setShortcut(shortcut)
-            a.triggered.connect(fn)
-            self.addAction(a)
+    def get_shortcut_definitions(self):
+        """(表示名, キー割り当てのタプル, 実行関数) の単一ソース。
 
-        make_action("Ctrl+T", lambda: self.add_new_tab())
-        make_action("Ctrl+W", self.close_tab_shortcut)
-        make_action("Ctrl+Shift+T", self.reopen_closed_tab)
-        make_action("Ctrl+Tab", self.next_tab)
-        make_action("Ctrl+Shift+Tab", self.prev_tab)
-        make_action("Alt+Left", self.navigate_back)
-        make_action("Alt+Right", self.navigate_forward)
-        make_action("F5", self.reload_page)
-        make_action("Ctrl+R", self.reload_page)
-        make_action("Ctrl+Shift+R", self.hard_reload)
-        make_action("Ctrl+L", self.focus_url_bar)
-        make_action("Ctrl+F", self.show_find_widget)
-        make_action(QKeySequence.ZoomIn, self.zoom_in)
-        make_action(QKeySequence.ZoomOut, self.zoom_out)
-        make_action("Ctrl+0", self.reset_zoom)
-        make_action("F11", self.toggle_fullscreen)
-        make_action("F12", self.open_dev_tools)
-        make_action("Ctrl+U", self.view_page_source)
-        make_action("Ctrl+Shift+N", self.add_private_tab)
-        make_action("Ctrl+D", self.add_bookmark)
-        make_action("Ctrl+H", self.show_history_dialog)
-        make_action("Ctrl+Shift+S", self.toggle_side_panel)
-        make_action("Ctrl+Shift+P", self.take_screenshot)
-        make_action("Ctrl+Shift+K", self.pin_current_tab)
-        make_action("Ctrl+J", self.toggle_downloads_panel)
-        make_action("Ctrl+Shift+Y", self.open_tools_panel)
-        make_action("Ctrl+Shift+M", self.toggle_reader_mode)
-        make_action("Ctrl+Shift+C", self.copy_page_markdown_link)
-        make_action("Ctrl+Shift+B", self.capture_page_snapshot)
-        make_action("Ctrl+Shift+L", self.show_tab_manager_dialog)
-        make_action("Ctrl+Alt+W", self.show_workspace_manager_dialog)
-        make_action("Ctrl+Alt+S", self.save_current_as_workspace)
-        make_action("Ctrl+Alt+R", self.reload_all_tabs)
-        make_action("Ctrl+Alt+M", self.mute_all_tabs)
-        make_action("Ctrl+Alt+U", self.unmute_all_tabs)
-        make_action("Ctrl+Shift+E", self.open_dashboard_tab)
-        make_action("Ctrl+Alt+H", self.open_verx_home)
-        make_action("Ctrl+Alt+Shift+H", self.customize_verx_home)
-        make_action("Ctrl+K", self.open_command_palette)
-        make_action("Ctrl+Alt+L", self.show_reading_list_dialog)
-        make_action("Ctrl+Alt+B", self.open_benchmark_dialog)
-        make_action("Ctrl+Alt+/", self.open_verx_help)
-        make_action("F1", self.open_verx_help)
-        make_action("Ctrl+Shift+D", self.duplicate_current_tab)
-        make_action("Ctrl+\\", self.toggle_split_view)
+        setup_shortcuts() の登録とショートカット一覧ダイアログの表示は
+        どちらもこの一覧を参照するので、ずれることがない。
+        """
+        return [
+            ("新しいタブ", ("Ctrl+T",), lambda: self.add_new_tab()),
+            ("タブを閉じる", ("Ctrl+W",), self.close_tab_shortcut),
+            ("閉じたタブを復元", ("Ctrl+Shift+T",), self.reopen_closed_tab),
+            ("次のタブ", ("Ctrl+Tab",), self.next_tab),
+            ("前のタブ", ("Ctrl+Shift+Tab",), self.prev_tab),
+            ("戻る", ("Alt+Left",), self.navigate_back),
+            ("進む", ("Alt+Right",), self.navigate_forward),
+            ("ページ再読み込み", ("F5", "Ctrl+R"), self.reload_page),
+            ("キャッシュ無視で再読み込み", ("Ctrl+Shift+R",), self.hard_reload),
+            ("URLバーへ移動", ("Ctrl+L",), self.focus_url_bar),
+            ("ページ内検索", ("Ctrl+F",), self.show_find_widget),
+            ("拡大", (QKeySequence.StandardKey.ZoomIn,), self.zoom_in),
+            ("縮小", (QKeySequence.StandardKey.ZoomOut,), self.zoom_out),
+            ("ズームをリセット", ("Ctrl+0",), self.reset_zoom),
+            ("全画面表示", ("F11",), self.toggle_fullscreen),
+            ("開発者ツール", ("F12",), self.open_dev_tools),
+            ("ページソース表示", ("Ctrl+U",), self.view_page_source),
+            ("プライベートタブ", ("Ctrl+Shift+N",), self.add_private_tab),
+            ("このページをブックマーク", ("Ctrl+D",), self.add_bookmark),
+            ("履歴を表示", ("Ctrl+H",), self.show_history_dialog),
+            ("サイドパネル切替", ("Ctrl+Shift+S",), self.toggle_side_panel),
+            ("スクリーンショット", ("Ctrl+Shift+P",), self.take_screenshot),
+            ("タブをピン留め/解除", ("Ctrl+Shift+K",), self.pin_current_tab),
+            ("ダウンロードパネル切替", ("Ctrl+J",), self.toggle_downloads_panel),
+            ("Tools Hubを開く", ("Ctrl+Shift+Y",), self.open_tools_panel),
+            ("リーダーモード切替", ("Ctrl+Shift+M",), self.toggle_reader_mode),
+            ("Markdownリンクをコピー", ("Ctrl+Shift+C",), self.copy_page_markdown_link),
+            ("ページスナップショット保存", ("Ctrl+Shift+B",), self.capture_page_snapshot),
+            ("タブマネージャー", ("Ctrl+Shift+L",), self.show_tab_manager_dialog),
+            ("ワークスペース管理", ("Ctrl+Alt+W",), self.show_workspace_manager_dialog),
+            ("現在タブをワークスペース保存", ("Ctrl+Alt+S",), self.save_current_as_workspace),
+            ("全タブ再読み込み", ("Ctrl+Alt+R",), self.reload_all_tabs),
+            ("全タブをミュート", ("Ctrl+Alt+M",), self.mute_all_tabs),
+            ("全タブのミュート解除", ("Ctrl+Alt+U",), self.unmute_all_tabs),
+            ("ダッシュボードを開く", ("Ctrl+Shift+E",), self.open_dashboard_tab),
+            ("VerX Homeを開く", ("Ctrl+Alt+H",), self.open_verx_home),
+            ("VerX Homeをカスタマイズ", ("Ctrl+Alt+Shift+H",), self.customize_verx_home),
+            ("コマンドパレット", ("Ctrl+K",), self.open_command_palette),
+            ("リーディングリストを開く", ("Ctrl+Alt+L",), self.show_reading_list_dialog),
+            ("PCベンチマーク", ("Ctrl+Alt+B",), self.open_benchmark_dialog),
+            ("ヘルプを開く", ("F1", "Ctrl+Alt+/"), self.open_verx_help),
+            ("現在タブを複製", ("Ctrl+Shift+D",), self.duplicate_current_tab),
+            ("分割ビュー切替", ("Ctrl+\\",), self.toggle_split_view),
+        ]
+
+    def setup_shortcuts(self):
+        for _label, shortcuts, fn in self.get_shortcut_definitions():
+            for shortcut in shortcuts:
+                action = QAction(self)
+                action.setShortcut(shortcut)
+                action.triggered.connect(fn)
+                self.addAction(action)
 
     def setup_main_menu(self):
         self.main_menu = QMenu(self)
@@ -920,18 +1104,93 @@ class MainWindow(QMainWindow):
             return preset
         return self.default_user_agent
 
+    def _iter_web_profiles(self):
+        profiles = []
+        try:
+            default_profile = QWebEngineProfile.defaultProfile()
+        except Exception:
+            default_profile = None
+        if default_profile is not None:
+            profiles.append(default_profile)
+        for profile in getattr(self, "_web_profiles", {}).values():
+            if profile is not None and not any(p is profile for p in profiles):
+                profiles.append(profile)
+        return profiles
+
+    def _get_web_profile(self, profile_name=None):
+        """現在のプロファイル用の永続 QWebEngineProfile を取得する。
+
+        Cookie / localStorage / キャッシュは profiles/<name> 配下に分離保存される。
+        """
+        name = sanitize_profile_name(profile_name if profile_name is not None else self.active_profile_name)
+        cached = self._web_profiles.get(name)
+        if cached is not None:
+            return cached
+        base_dir = os.path.join(APP_DATA_DIR, "web_profiles", name)
+        storage_dir = os.path.join(base_dir, "storage")
+        cache_dir = os.path.join(base_dir, "cache")
+        try:
+            os.makedirs(storage_dir, exist_ok=True)
+            os.makedirs(cache_dir, exist_ok=True)
+        except Exception as e:
+            print(f"WebEngine profile dir creation failed ({name}): {e}")
+        profile = QWebEngineProfile(f"verx-{name}", self)
+        try:
+            profile.setPersistentStoragePath(storage_dir)
+        except Exception:
+            pass
+        try:
+            profile.setCachePath(cache_dir)
+        except Exception:
+            pass
+        try:
+            profile.setPersistentCookiesPolicy(
+                QWebEngineProfile.PersistentCookiesPolicy.AllowPersistentCookies
+            )
+            profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.DiskHttpCache)
+        except Exception:
+            pass
+        try:
+            profile.setDownloadPath(
+                QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
+            )
+        except Exception:
+            pass
+        self._web_profiles[name] = profile
+        self._configure_web_profile(profile)
+        return profile
+
+    def _configure_web_profile(self, profile):
+        if profile is None:
+            return
+        try:
+            profile.setHttpUserAgent(self.resolve_user_agent())
+        except Exception:
+            pass
+        try:
+            self.ad_blocker.register_profile(profile)
+        except Exception:
+            pass
+
     def apply_user_agent_settings(self):
-        profile = QWebEngineProfile.defaultProfile()
+        base_profile = QWebEngineProfile.defaultProfile()
         if not self.default_user_agent:
             try:
-                self.default_user_agent = str(profile.httpUserAgent() or "")
+                self.default_user_agent = str(base_profile.httpUserAgent() or "")
             except Exception:
                 self.default_user_agent = ""
         ua = self.resolve_user_agent()
         try:
-            profile.setHttpUserAgent(ua)
+            base_profile.setHttpUserAgent(ua)
         except Exception:
             pass
+        for profile in self._iter_web_profiles():
+            if profile is base_profile:
+                continue
+            try:
+                profile.setHttpUserAgent(ua)
+            except Exception:
+                pass
         if hasattr(self, "tabs"):
             for i in range(self.tabs.count()):
                 browser = self.tabs.widget(i)
@@ -1010,6 +1269,7 @@ class MainWindow(QMainWindow):
         self.update_check_interval_hours = validated['update_check_interval_hours']
         self.last_update_check_ts = validated['last_update_check_ts']
         self.updater_path = validated['updater_path']
+        self.translate_target_language = validated['translate_target_language']
 
         # tab_group_collapsed は単純な dict だが従来 dict() コピーしていたので踏襲
         try:
@@ -1170,6 +1430,7 @@ class MainWindow(QMainWindow):
             'update_check_interval_hours': self.update_check_interval_hours,
             'last_update_check_ts': self.last_update_check_ts,
             'updater_path': self.updater_path,
+            'translate_target_language': self.translate_target_language,
         }
 
     def save_settings(self):
@@ -1560,6 +1821,7 @@ class MainWindow(QMainWindow):
         self.tab_group_assignments = {}
         self.tab_groups = {}
         self.reader_mode_tabs = set()
+        self.translated_tabs = set()
         self.closed_tabs = []
         self._browser_load_state = {}
         self._tab_last_active = {}
@@ -1608,6 +1870,15 @@ class MainWindow(QMainWindow):
 
         if recreate_tabs:
             self._force_close_all_tabs()
+            if getattr(self, "split_view_enabled", False):
+                self.set_split_view_enabled(False)
+            if getattr(self, "split_secondary_browser", None) is not None:
+                try:
+                    self.split_secondary_browser.setParent(None)
+                    self.split_secondary_browser.deleteLater()
+                except Exception:
+                    pass
+                self.split_secondary_browser = None
             if self.restore_session_on_start:
                 self.restore_session()
             else:
@@ -1638,6 +1909,20 @@ class MainWindow(QMainWindow):
         self.available_profiles = save_profile_names(self.available_profiles)
         if self.active_profile_name == target:
             self.switch_profile(DEFAULT_PROFILE_NAME, recreate_tabs=True)
+        web_profile = self._web_profiles.pop(target, None)
+        if web_profile is not None:
+            try:
+                self.ad_blocker.unregister_profile(web_profile)
+            except Exception:
+                pass
+            try:
+                web_profile.deleteLater()
+            except Exception:
+                pass
+        try:
+            shutil.rmtree(os.path.join(APP_DATA_DIR, "web_profiles", target), ignore_errors=True)
+        except Exception:
+            pass
         self.status_bar.showMessage(f"プロファイルを削除しました: {target}", 2600)
         return True
 
@@ -1915,6 +2200,28 @@ class MainWindow(QMainWindow):
             self.session_timer.stop()
         if hasattr(self, "tab_sleep_timer") and self.tab_sleep_timer:
             self.tab_sleep_timer.stop()
+        worker = getattr(self, "_translation_worker", None)
+        if worker is not None:
+            try:
+                if worker.isRunning():
+                    worker.cancel()
+                    if not worker.wait(2000):
+                        worker.terminate()
+                        worker.wait(500)
+            except Exception:
+                pass
+        for stock_worker in list(getattr(self, "_stock_workers", []) or []):
+            try:
+                stock_worker.cancel()
+            except Exception:
+                pass
+        for stock_worker in list(getattr(self, "_stock_workers", []) or []):
+            try:
+                if stock_worker.isRunning() and not stock_worker.wait(1500):
+                    stock_worker.terminate()
+                    stock_worker.wait(300)
+            except Exception:
+                pass
         self.save_snapshots()
         self.save_workspaces()
         self.save_reading_list()
@@ -2021,7 +2328,7 @@ class MainWindow(QMainWindow):
             self.save_session(dirty=True)
 
     def show_history_dialog(self):
-        dialog = HistoryDialog(self.history, self)
+        dialog = HistoryDialog(self.history, self, main_window=self)
         dialog.history_selected.connect(self.add_new_tab)
         dialog.exec()
 
@@ -2030,7 +2337,18 @@ class MainWindow(QMainWindow):
         dialog.exec()
 
     def show_shortcuts_dialog(self):
-        dialog = ShortcutsDialog(self)
+        entries = []
+        for label, shortcuts, _fn in self.get_shortcut_definitions():
+            display_parts = []
+            for shortcut in shortcuts:
+                if isinstance(shortcut, str):
+                    display_parts.append(shortcut)
+                else:
+                    display_parts.append(
+                        QKeySequence(shortcut).toString(QKeySequence.SequenceFormat.NativeText)
+                    )
+            entries.append((label, " / ".join(display_parts)))
+        dialog = ShortcutsDialog(self, entries)
         dialog.exec()
 
     def show_tab_manager_dialog(self):
@@ -2085,6 +2403,11 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'url_bar') and self.url_bar:
             self.url_bar.setPlaceholderText(i18n_text(self.language, "url_placeholder", "URLまたは検索語を入力して Enter"))
         localize_widget_tree(self, self.language)
+        if hasattr(self, "side_panel") and hasattr(self.side_panel, "notes_panel"):
+            try:
+                self.side_panel.notes_panel._update_count()
+            except Exception:
+                pass
 
     def eventFilter(self, obj, event):
         try:
@@ -2803,9 +3126,14 @@ class MainWindow(QMainWindow):
         if not self.require_tool_feature('session_insight_tools', "セッション分析"):
             return
         report = self.build_session_insight_report()
-        QApplication.clipboard().setText(report)
-        QMessageBox.information(self, "セッション分析レポート", report)
-        self.status_bar.showMessage("セッション分析レポートをクリップボードへコピーしました", 2600)
+        dialog = ReportDialog(
+            self,
+            "セッション分析レポート",
+            report,
+            summary="開いているタブ・ブックマーク・履歴の集計結果です。",
+        )
+        dialog.exec()
+        self.status_bar.showMessage("セッション分析レポートを表示しました", 2200)
 
     def open_bulk_url_dialog(self):
         if not self.require_tool_feature('bulk_url_tools', "バルクURLオープナー"):
@@ -2934,9 +3262,9 @@ class MainWindow(QMainWindow):
         browser = self.tabs.currentWidget()
         if not browser:
             return
-        browser.page().toPlainText(self._on_page_text_for_read_time)
+        browser.page().toPlainText(lambda text, b=browser: self._on_page_text_for_read_time(text, b))
 
-    def _on_page_text_for_read_time(self, text):
+    def _on_page_text_for_read_time(self, text, browser=None):
         content = (text or "").strip()
         if not content:
             QMessageBox.information(self, "読了時間インサイト", "本文テキストを取得できませんでした。")
@@ -2947,18 +3275,34 @@ class MainWindow(QMainWindow):
         minutes = max(1.0, (en_words / 220.0) + (ja_chars / 500.0))
         quick = max(1.0, minutes * 0.75)
         careful = max(1.0, minutes * 1.4)
-        msg = (
-            "読了時間インサイト\n\n"
+        title = ""
+        url = ""
+        if browser is not None:
+            try:
+                title = browser.page().title() or ""
+                url = browser.url().toString()
+            except Exception:
+                pass
+        report = (
+            f"読了時間インサイト\n\n"
+            f"ページ: {title or '-'}\n"
+            f"URL: {url or '-'}\n\n"
             f"推定読了(標準): {minutes:.1f} 分\n"
             f"推定読了(速読): {quick:.1f} 分\n"
-            f"推定読了(精読): {careful:.1f} 分\n"
+            f"推定読了(精読): {careful:.1f} 分\n\n"
             f"英数字トークン: {en_words}\n"
             f"日本語文字: {ja_chars}\n"
-            f"総文字数: {total_chars}"
+            f"総文字数: {total_chars}\n"
+            f"計算基準: 日本語 500 字/分・英語 220 語/分"
         )
-        QApplication.clipboard().setText(msg)
-        QMessageBox.information(self, "読了時間インサイト", msg)
-        self.status_bar.showMessage("読了時間インサイトをクリップボードへコピーしました", 2600)
+        dialog = ReportDialog(
+            self,
+            "読了時間インサイト",
+            report,
+            summary=f"「{title or '現在のページ'}」の推定読了時間です。",
+        )
+        dialog.exec()
+        self.status_bar.showMessage("読了時間インサイトを表示しました", 2200)
 
     def show_reading_list_dialog(self):
         if not self.require_tool_feature('reading_list_tools', "リーディングリスト"):
@@ -3003,19 +3347,73 @@ class MainWindow(QMainWindow):
             return ""
         return s
 
-    def _fetch_stock_quotes(self, symbols):
+    def _normalize_stock_symbol_list(self, symbols, limit=30):
         clean = []
         seen = set()
         for raw in symbols or []:
             s = self._normalize_stock_symbol(raw)
-            if not s:
-                continue
-            if s in seen:
+            if not s or s in seen:
                 continue
             seen.add(s)
             clean.append(s)
+            if len(clean) >= limit:
+                break
+        return clean
+
+    def _get_cached_stock_quotes(self, symbols, max_age=300.0):
+        """キャッシュ済みの株価だけを返す（ネットワークアクセスなし）。"""
+        clean = self._normalize_stock_symbol_list(symbols)
         if not clean:
             return {}
+        now = time.time()
+        cache = getattr(self, "_stock_quote_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._stock_quote_cache = cache
+        out = {}
+        for symbol in clean:
+            entry = cache.get(symbol)
+            if not isinstance(entry, tuple) or len(entry) != 2:
+                continue
+            ts, item = entry
+            if not isinstance(item, dict):
+                continue
+            try:
+                if (now - float(ts or 0.0)) <= float(max_age):
+                    out[symbol] = item
+            except Exception:
+                continue
+        return out
+
+    def _fetch_stock_quotes(self, symbols, max_age=0.0):
+        clean = self._normalize_stock_symbol_list(symbols)
+        if not clean:
+            return {}
+
+        cache = getattr(self, "_stock_quote_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._stock_quote_cache = cache
+
+        out = {}
+        pending = []
+        now = time.time()
+        for symbol in clean:
+            entry = cache.get(symbol) if max_age > 0 else None
+            if isinstance(entry, tuple) and len(entry) == 2:
+                ts, item = entry
+                if isinstance(item, dict):
+                    try:
+                        if (now - float(ts or 0.0)) <= float(max_age):
+                            out[symbol] = item
+                            continue
+                    except Exception:
+                        pass
+            pending.append(symbol)
+
+        if not pending:
+            self._last_stock_fetch_error = ""
+            return out
 
         # Yahoo Finance の v7/finance/quote は crumb/Cookie 認証が必須になり
         # 401 を返すようになった。認証不要の v8/finance/chart を銘柄ごとに叩き、
@@ -3028,21 +3426,137 @@ class MainWindow(QMainWindow):
             "Accept": "application/json,text/plain,*/*",
             "Accept-Language": "ja,en-US;q=0.9,en;q=0.8",
         }
-        out = {}
         last_error = ""
-        for symbol in clean[:30]:
+
+        def _fetch_one(symbol):
             item = self._fetch_single_quote_via_chart(symbol, headers)
-            if item is not None:
-                out[symbol] = item
-            else:
-                last_error = getattr(self, "_last_stock_fetch_error", "") or "no quote data"
+            return symbol, item, getattr(self, "_last_stock_fetch_error", "") or "no quote data"
 
-        if out:
-            self._last_stock_fetch_error = "" if len(out) == len(clean[:30]) else last_error
-            return out
+        from concurrent.futures import ThreadPoolExecutor
 
-        self._last_stock_fetch_error = last_error or "no quote data"
-        return {}
+        max_workers = min(6, max(1, len(pending)))
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = [executor.submit(_fetch_one, symbol) for symbol in pending]
+            for future in futures:
+                try:
+                    symbol, item, err = future.result()
+                except Exception as e:
+                    last_error = str(e)
+                    continue
+                if item is not None:
+                    out[symbol] = item
+                    cache[symbol] = (time.time(), item)
+                else:
+                    last_error = err or last_error
+
+        ok_pending = sum(1 for symbol in pending if symbol in out)
+        if ok_pending == len(pending):
+            self._last_stock_fetch_error = ""
+        else:
+            self._last_stock_fetch_error = last_error or "no quote data"
+
+        return {symbol: out[symbol] for symbol in clean if symbol in out}
+
+    def _start_stock_worker(self, symbols, on_done=None, on_failed=None, max_age=0.0):
+        clean = self._normalize_stock_symbol_list(symbols)
+        if not clean:
+            if callable(on_done):
+                on_done({})
+            return None
+        worker = StockQuoteWorker(
+            lambda syms: self._fetch_stock_quotes(syms, max_age=max_age),
+            clean,
+            self,
+        )
+        workers = getattr(self, "_stock_workers", None)
+        if not isinstance(workers, list):
+            workers = []
+            self._stock_workers = workers
+        workers.append(worker)
+
+        def _on_ok(result):
+            try:
+                if callable(on_done):
+                    on_done(result if isinstance(result, dict) else {})
+            except Exception as e:
+                print(f"stock worker callback failed: {e}")
+
+        def _on_failed(message):
+            try:
+                if callable(on_failed):
+                    on_failed(message)
+            except Exception as e:
+                print(f"stock worker error callback failed: {e}")
+
+        def _cleanup():
+            try:
+                if worker in workers:
+                    workers.remove(worker)
+            except Exception:
+                pass
+            try:
+                worker.deleteLater()
+            except Exception:
+                pass
+
+        worker.finished_ok.connect(_on_ok)
+        worker.failed.connect(_on_failed)
+        worker.finished.connect(_cleanup)
+        worker.start()
+        return worker
+
+    def _refresh_home_market_watch(self, browser, symbols):
+        symbols = self._normalize_stock_symbol_list(symbols)
+        if not symbols:
+            return
+
+        def _on_done(quotes):
+            if not browser or self.tabs.indexOf(browser) < 0:
+                return
+            quotes = quotes if isinstance(quotes, dict) else {}
+            payload = {}
+            for symbol in symbols:
+                q = quotes.get(symbol, {})
+                price = q.get("regularMarketPrice")
+                ch = q.get("regularMarketChange")
+                pct = q.get("regularMarketChangePercent")
+                if isinstance(price, (int, float)):
+                    price_text = f"{price:,.2f}"
+                else:
+                    price_text = "-"
+                color = "#a0a0a0"
+                if isinstance(ch, (int, float)) and isinstance(pct, (int, float)):
+                    sign = "+" if ch > 0 else ""
+                    ch_text = f"{sign}{ch:,.2f} ({sign}{pct:.2f}%)"
+                    if ch > 0:
+                        color = "#4caf50"
+                    elif ch < 0:
+                        color = "#f44336"
+                else:
+                    ch_text = "-"
+                payload[symbol] = {"price": price_text, "change": ch_text, "color": color}
+            if not payload:
+                return
+            js_payload = json.dumps(payload, ensure_ascii=False)
+            js = f"""
+(function(data) {{
+  document.querySelectorAll('[data-mw-symbol]').forEach(function(node) {{
+    const symbol = node.getAttribute('data-mw-symbol');
+    const d = data[symbol];
+    if (!d) return;
+    const p = node.querySelector('.mw-price');
+    if (p) p.textContent = d.price;
+    const c = node.querySelector('.mw-change');
+    if (c) {{ c.textContent = d.change; c.style.color = d.color; }}
+  }});
+}})({js_payload});
+"""
+            try:
+                browser.page().runJavaScript(js)
+            except Exception:
+                pass
+
+        self._start_stock_worker(symbols, on_done=_on_done, max_age=0.0)
 
     def _fetch_single_quote_via_chart(self, symbol, headers):
         """1 銘柄を v8/finance/chart で取得し、v7/quote 互換 dict に整形する。"""
@@ -3169,12 +3683,15 @@ class MainWindow(QMainWindow):
             for symbol in self.stock_favorites:
                 favorites_list.addItem(symbol)
 
-        def render_quotes(symbols):
-            if not symbols:
-                table.setRowCount(0)
-                status.setText("表示する銘柄がありません。")
-                return
-            quotes = self._fetch_stock_quotes(symbols)
+        state = {"closed": False, "request_id": 0, "worker": None}
+
+        def set_busy(busy):
+            search_btn.setEnabled(not busy)
+            refresh_btn.setEnabled(not busy)
+
+        def render_quotes_data(symbols, quotes):
+            symbols = [s for s in symbols if s]
+            quotes = quotes if isinstance(quotes, dict) else {}
             table.setRowCount(0)
             for symbol in symbols:
                 quote_item = quotes.get(symbol, {})
@@ -3219,6 +3736,54 @@ class MainWindow(QMainWindow):
                     status.setText("株価取得に失敗しました。時間を置いて再試行してください。")
             else:
                 status.setText(f"{ok_count}/{len(symbols)} 件の株価を表示しました。")
+
+        def render_quotes(symbols):
+            symbols = self._normalize_stock_symbol_list(symbols)
+            if not symbols:
+                table.setRowCount(0)
+                status.setText("表示する銘柄がありません。")
+                return
+            state["request_id"] = int(state.get("request_id", 0)) + 1
+            req_id = state["request_id"]
+            old_worker = state.get("worker")
+            if old_worker is not None:
+                try:
+                    old_worker.cancel()
+                except Exception:
+                    pass
+            set_busy(True)
+            status.setText(f"{len(symbols)} 銘柄の株価を取得中...")
+
+            def _on_done(quotes, rid=req_id, syms=list(symbols)):
+                if state.get("closed") or rid != state.get("request_id"):
+                    return
+                set_busy(False)
+                render_quotes_data(syms, quotes)
+
+            def _on_failed(message, rid=req_id):
+                if state.get("closed") or rid != state.get("request_id"):
+                    return
+                set_busy(False)
+                table.setRowCount(0)
+                status.setText(f"株価取得に失敗しました: {message}")
+
+            state["worker"] = self._start_stock_worker(
+                symbols,
+                on_done=_on_done,
+                on_failed=_on_failed,
+                max_age=0.0,
+            )
+
+        def _on_dialog_finished(_result):
+            state["closed"] = True
+            w = state.get("worker")
+            if w is not None:
+                try:
+                    w.cancel()
+                except Exception:
+                    pass
+
+        dialog.finished.connect(_on_dialog_finished)
 
         def do_search():
             symbols = parse_symbols(input_edit.text())
@@ -3440,7 +4005,7 @@ class MainWindow(QMainWindow):
             return
 
         cleared = []
-        profile = QWebEngineProfile.defaultProfile()
+        profiles = self._iter_web_profiles()
 
         if cb_history.isChecked():
             try:
@@ -3452,23 +4017,35 @@ class MainWindow(QMainWindow):
 
         if cb_cookies.isChecked():
             try:
-                store = profile.cookieStore()
-                if store is not None:
-                    store.deleteAllCookies()
+                for profile in profiles:
+                    try:
+                        store = profile.cookieStore()
+                        if store is not None:
+                            store.deleteAllCookies()
+                    except Exception as e:
+                        print(f"clear cookies failed on profile: {e}")
                 cleared.append("Cookie")
             except Exception as e:
                 print(f"clear cookies failed: {e}")
 
         if cb_cache.isChecked():
             try:
-                profile.clearHttpCache()
+                for profile in profiles:
+                    try:
+                        profile.clearHttpCache()
+                    except Exception as e:
+                        print(f"clear cache failed on profile: {e}")
                 cleared.append("キャッシュ")
             except Exception as e:
                 print(f"clear cache failed: {e}")
 
         if cb_visited.isChecked():
             try:
-                profile.clearAllVisitedLinks()
+                for profile in profiles:
+                    try:
+                        profile.clearAllVisitedLinks()
+                    except Exception as e:
+                        print(f"clear visited links failed on profile: {e}")
                 cleared.append("訪問済みリンク")
             except Exception as e:
                 print(f"clear visited links failed: {e}")
@@ -3541,14 +4118,192 @@ class MainWindow(QMainWindow):
             self.save_history()
         return removed, target
 
+    def _translate_collect_js(self):
+        return r"""
+(function() {
+  try {
+    const SKIP = new Set(['SCRIPT','STYLE','NOSCRIPT','TEXTAREA','CODE','PRE','SVG','CANVAS','IFRAME','INPUT','SELECT','OPTION','BUTTON','KBD','SAMP']);
+    const root = document.body;
+    if (!root) return JSON.stringify({ error: 'no-body' });
+    const nodes = [];
+    const collected = [];
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const parent = node.parentElement;
+      if (!parent) continue;
+      if (SKIP.has(parent.tagName)) continue;
+      if (parent.isContentEditable || parent.closest('[contenteditable="true"]')) continue;
+      if (parent.closest('[translate="no"], .notranslate, .no-translate')) continue;
+      if (parent.closest('[aria-hidden="true"]')) continue;
+      let style = null;
+      try { style = window.getComputedStyle(parent); } catch (e) {}
+      if (style && (style.display === 'none' || style.visibility === 'hidden')) continue;
+      let base = node.nodeValue || '';
+      if (typeof node.__verxOriginalText === 'string') {
+        base = node.__verxOriginalText;
+        node.nodeValue = base;
+      } else {
+        node.__verxOriginalText = base;
+      }
+      const normalized = base.replace(/\s+/g, ' ').trim();
+      if (!normalized) continue;
+      const leading = (base.match(/^\s*/) || [''])[0];
+      const trailing = (base.match(/\s*$/) || [''])[0];
+      const id = nodes.length;
+      nodes.push(node);
+      collected.push({ id: id, text: normalized, leading: leading, trailing: trailing });
+    }
+    window.__verxTranslateNodes = nodes;
+    window.__verxOriginalTitle = document.title || '';
+    const title = (document.title || '').replace(/\s+/g, ' ').trim();
+    if (title) {
+      collected.unshift({ id: -1, text: title, leading: '', trailing: '' });
+    }
+    return JSON.stringify({ items: collected, title: window.__verxOriginalTitle });
+  } catch (e) {
+    return JSON.stringify({ error: String(e) });
+  }
+})()
+"""
+
+    def _translate_apply_js(self, items):
+        payload = json.dumps(items, ensure_ascii=False)
+        return f"""
+(function(items) {{
+  const nodes = window.__verxTranslateNodes || [];
+  let applied = 0;
+  for (let i = 0; i < items.length; i++) {{
+    const item = items[i];
+    if (item.id === -1) {{
+      if (item.text) document.title = item.text;
+      applied += 1;
+      continue;
+    }}
+    const node = nodes[item.id];
+    if (!node) continue;
+    node.nodeValue = (item.leading || '') + (item.text || '') + (item.trailing || '');
+    applied += 1;
+  }}
+  return applied;
+}})({payload});
+"""
+
+    def _translate_restore_js(self):
+        return r"""
+(function() {
+  const nodes = window.__verxTranslateNodes || [];
+  let restored = 0;
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
+    if (node && typeof node.__verxOriginalText === 'string') {
+      node.nodeValue = node.__verxOriginalText;
+      restored += 1;
+    }
+  }
+  if (typeof window.__verxOriginalTitle === 'string') {
+    document.title = window.__verxOriginalTitle;
+  }
+  window.__verxTranslateNodes = null;
+  window.__verxOriginalTitle = null;
+  return restored;
+})()
+"""
+
     def translate_page(self):
         if not self.require_tool_feature('translate', "翻訳機能"):
             return
         browser = self.tabs.currentWidget()
-        if browser:
-            current_url = browser.url().toString()
-            translate_url = f"https://translate.google.com/translate?sl=auto&tl=ja&u={current_url}"
-            self.add_new_tab(QUrl(translate_url), "翻訳中...")
+        if not browser:
+            return
+        if browser in self.translated_tabs:
+            self._restore_translated_page(browser)
+            return
+        if self._translation_worker is not None and self._translation_worker.isRunning():
+            self.status_bar.showMessage("ページ翻訳を実行中です...", 2500)
+            return
+        dialog = TranslateDialog(self, self.translate_target_language)
+        if not dialog.exec():
+            return
+        target = dialog.get_target_language()
+        self.translate_target_language = target
+        self.save_settings()
+        self._start_page_translation(browser, target)
+
+    def _start_page_translation(self, browser, target):
+        self.status_bar.showMessage("翻訳するテキストを収集中...", 2500)
+        browser.page().runJavaScript(
+            self._translate_collect_js(),
+            lambda result, b=browser, t=target: self._on_translate_collected(b, t, result),
+        )
+
+    def _on_translate_collected(self, browser, target, result):
+        if not browser or self.tabs.indexOf(browser) < 0:
+            return
+        if isinstance(result, str):
+            try:
+                result = json.loads(result)
+            except Exception:
+                result = None
+        if not isinstance(result, dict) or result.get("error"):
+            self.status_bar.showMessage("翻訳対象のテキストを取得できませんでした", 3000)
+            return
+        items = result.get("items") or []
+        if not items:
+            self.status_bar.showMessage("翻訳できるテキストが見つかりませんでした", 3000)
+            return
+        worker = TranslationWorker(items, target, self)
+        worker.progress.connect(self._on_translation_progress)
+        worker.finished_ok.connect(lambda payload, b=browser: self._on_translation_finished(b, payload))
+        worker.failed.connect(self._on_translation_failed)
+        worker.finished.connect(self._on_translation_worker_done)
+        self._translation_worker = worker
+        self.status_bar.showMessage(f"ページを翻訳中... ({len(items)} 件)", 3000)
+        worker.start()
+
+    def _on_translation_progress(self, done, total):
+        if total > 0:
+            self.status_bar.showMessage(f"ページを翻訳中... {done}/{total}", 1500)
+
+    def _on_translation_failed(self, message):
+        self.status_bar.showMessage(f"翻訳に失敗しました: {message}", 4000)
+
+    def _on_translation_finished(self, browser, payload):
+        if not browser or self.tabs.indexOf(browser) < 0:
+            return
+        if not isinstance(payload, dict):
+            return
+        items = payload.get("items") or []
+        failed = int(payload.get("failed", 0) or 0)
+        if not items:
+            self.status_bar.showMessage("翻訳結果を取得できませんでした", 3500)
+            return
+        browser.page().runJavaScript(
+            self._translate_apply_js(items),
+            lambda applied, b=browser, f=failed: self._on_translation_applied(b, applied, f),
+        )
+        self.translated_tabs.add(browser)
+
+    def _on_translation_applied(self, browser, applied, failed):
+        if not browser:
+            return
+        if failed:
+            self.status_bar.showMessage(f"翻訳完了（{applied} 件適用 / {failed} 件は失敗）", 4000)
+        else:
+            self.status_bar.showMessage(f"ページを翻訳しました（{applied} 件）", 3000)
+
+    def _on_translation_worker_done(self):
+        worker = self._translation_worker
+        self._translation_worker = None
+        if worker is not None:
+            worker.deleteLater()
+
+    def _restore_translated_page(self, browser):
+        if not browser:
+            return
+        browser.page().runJavaScript(self._translate_restore_js())
+        self.translated_tabs.discard(browser)
+        self.status_bar.showMessage("原文に戻しました", 2500)
 
     def _safe_filename(self, text):
         if not text:
@@ -4613,6 +5368,7 @@ class MainWindow(QMainWindow):
                 self.tabs.removeTab(i)
                 if widget:
                     self.reader_mode_tabs.discard(widget)
+                    self.translated_tabs.discard(widget)
                     widget.deleteLater()
             self.pinned_tabs.clear()
             self.tab_group_assignments = {}
@@ -4822,7 +5578,8 @@ class MainWindow(QMainWindow):
             for name in sorted(self.workspaces.keys(), key=lambda x: x.lower())[:12]
         ) or "<li>-</li>"
         market_symbols = self.stock_favorites[:8]
-        market_quotes = self._fetch_stock_quotes(market_symbols) if market_symbols else {}
+        market_quotes = self._get_cached_stock_quotes(market_symbols, max_age=300.0) if market_symbols else {}
+        need_stock_refresh = bool(market_symbols) and len(market_quotes) < len(self._normalize_stock_symbol_list(market_symbols))
         market_watch_html = ""
         for symbol in market_symbols:
             q = market_quotes.get(symbol, {})
@@ -4839,8 +5596,10 @@ class MainWindow(QMainWindow):
             else:
                 ch_text = "-"
             market_watch_html += (
-                f"<li class='item' data-search='{safe(symbol + ' stock quote market')}'><a href='https://finance.yahoo.com/quote/{safe(quote(symbol))}'>"
-                f"{safe(symbol)}</a> {safe(price_text)} <span style='color:{sub};'>{safe(ch_text)}</span></li>"
+                f"<li class='item' data-search='{safe(symbol + ' stock quote market')}' data-mw-symbol='{safe(symbol)}'>"
+                f"<a href='https://finance.yahoo.com/quote/{safe(quote(symbol))}'>{safe(symbol)}</a> "
+                f"<span class='mw-price'>{safe(price_text)}</span> "
+                f"<span class='mw-change' style='color:{sub};'>{safe(ch_text)}</span></li>"
             )
         if not market_watch_html:
             market_watch_html = "<li>-</li>"
@@ -5044,6 +5803,8 @@ class MainWindow(QMainWindow):
         self.tabs.setCurrentIndex(i)
         self._connect_browser_signals(browser, track_history=False)
         self.save_session(dirty=True)
+        if need_stock_refresh:
+            self._refresh_home_market_watch(browser, market_symbols)
 
     def open_verx_help(self):
         is_ja = str(self.language or "ja").lower().startswith("ja")
@@ -6935,8 +7696,12 @@ class MainWindow(QMainWindow):
     # タブとナビゲーション
     # ============================================================
     def _make_browser(self, is_private=False):
+        browser_profile = None
+        if not is_private:
+            browser_profile = self._get_web_profile()
         browser = WebEngineView(
             is_private=is_private,
+            profile=browser_profile,
             download_panel=self.side_panel.download_panel,
             main_window=self
         )
@@ -7135,6 +7900,7 @@ class MainWindow(QMainWindow):
             # ピン留めセットを更新
             self.pinned_tabs.discard(i)
             self.reader_mode_tabs.discard(widget)
+            self.translated_tabs.discard(widget)
             self._browser_load_state.pop(id(widget), None)
             self._tab_last_active.pop(id(widget), None)
         remapped_groups = {}
@@ -7162,6 +7928,7 @@ class MainWindow(QMainWindow):
         self.save_session(dirty=True)
 
     def _on_browser_load_started(self, browser):
+        self.translated_tabs.discard(browser)
         if browser and self._is_tab_sleeping(browser):
             qurl = browser.url()
             if not self._is_sleep_placeholder_url(qurl):

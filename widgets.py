@@ -91,9 +91,11 @@ class AdBlocker(QWidget):
         self.total_blocked = 0
         # ページ(first-party host)ごとのブロック数
         self.per_page_blocked = {}
+        # プロファイル分離で追加された QWebEngineProfile 群
+        self._extra_profiles = []
 
     def set_enabled(self, enabled):
-        self.is_enabled = enabled
+        self.is_enabled = bool(enabled)
         self.apply_to_profile()
 
     def set_blocklists(self, urls):
@@ -107,6 +109,7 @@ class AdBlocker(QWidget):
     def set_enhanced_tracking(self, enabled):
         self.enhanced_tracking = bool(enabled)
         self._rebuild_tracker_rules()
+        self._apply_interceptor_all()
 
     def _rebuild_tracker_rules(self):
         if self.enhanced_tracking:
@@ -134,15 +137,61 @@ class AdBlocker(QWidget):
         if host:
             self.per_page_blocked.pop(host.lower(), None)
 
-    def apply_to_profile(self):
-        profile = QWebEngineProfile.defaultProfile()
-        self._rebuild_tracker_rules()
-        if self.is_enabled or self.enhanced_tracking:
-            profile.setUrlRequestInterceptor(self.interceptor)
-            if self.is_enabled:
-                self.load_blocklists()
-        else:
+    def _all_profiles(self):
+        profiles = []
+        try:
+            profiles.append(QWebEngineProfile.defaultProfile())
+        except Exception:
+            pass
+        for profile in self._extra_profiles:
+            if profile is not None and not any(p is profile for p in profiles):
+                profiles.append(profile)
+        return profiles
+
+    def _apply_interceptor_to(self, profile):
+        if profile is None:
+            return
+        try:
+            if self.is_enabled or self.enhanced_tracking:
+                profile.setUrlRequestInterceptor(self.interceptor)
+            else:
+                profile.setUrlRequestInterceptor(None)
+        except Exception:
+            pass
+
+    def _apply_interceptor_all(self):
+        for profile in self._all_profiles():
+            self._apply_interceptor_to(profile)
+
+    def register_profile(self, profile):
+        """プロファイル分離で作られた個別プロファイルにインターセプターを登録する。"""
+        if profile is None:
+            return
+        if not any(p is profile for p in self._extra_profiles):
+            self._extra_profiles.append(profile)
+        self._apply_interceptor_to(profile)
+
+    def unregister_profile(self, profile):
+        if profile is None:
+            return
+        self._extra_profiles = [p for p in self._extra_profiles if p is not profile]
+        try:
             profile.setUrlRequestInterceptor(None)
+        except Exception:
+            pass
+
+    def apply_to_profile(self, profile=None):
+        self._rebuild_tracker_rules()
+        if profile is not None:
+            self.register_profile(profile)
+        else:
+            self._apply_interceptor_all()
+        if self.is_enabled:
+            if profile is None:
+                self.load_blocklists()
+            elif not self.rules and self.blocklist_urls:
+                self.load_blocklists()
+        elif not self.enhanced_tracking:
             self.rules.clear()
 
     def load_blocklists(self):
@@ -282,11 +331,77 @@ class AboutTab(QWidget):
 # ============================================================
 # ショートカット一覧ダイアログ
 # ============================================================
+class ReportDialog(QDialog):
+    """テキストレポートを表示し、コピー・保存できるダイアログ。"""
+
+    def __init__(self, parent=None, title="レポート", report_text="", summary=""):
+        super().__init__(parent)
+        self.setWindowTitle(str(title or "レポート"))
+        self.resize(760, 560)
+        self.report_text = str(report_text or "")
+        layout = QVBoxLayout(self)
+
+        if summary:
+            summary_label = QLabel(str(summary))
+            summary_label.setWordWrap(True)
+            summary_label.setStyleSheet("color: #a0a0a0;")
+            layout.addWidget(summary_label)
+
+        self.editor = QTextEdit()
+        self.editor.setReadOnly(True)
+        self.editor.setFont(QFont("Courier New", 10))
+        self.editor.setPlainText(self.report_text)
+        layout.addWidget(self.editor, 1)
+
+        row = QHBoxLayout()
+        self.copy_btn = QPushButton(qta.icon("fa5s.copy"), "コピー")
+        self.copy_btn.setObjectName("secondary_btn")
+        self.copy_btn.clicked.connect(self.copy_report)
+        row.addWidget(self.copy_btn)
+        self.save_btn = QPushButton(qta.icon("fa5s.save"), "テキストを保存...")
+        self.save_btn.setObjectName("secondary_btn")
+        self.save_btn.clicked.connect(self.save_report)
+        row.addWidget(self.save_btn)
+        row.addStretch(1)
+        close_btn = QPushButton("閉じる")
+        close_btn.setObjectName("secondary_btn")
+        close_btn.clicked.connect(self.accept)
+        row.addWidget(close_btn)
+        layout.addLayout(row)
+
+    def copy_report(self):
+        QApplication.clipboard().setText(self.report_text)
+        self.copy_btn.setText("コピーしました")
+        QTimer.singleShot(1500, lambda: self.copy_btn.setText("コピー"))
+
+    def save_report(self):
+        safe_title = re.sub(r'[\\/:*?"<>|]+', "_", self.windowTitle().strip() or "report")
+        default_name = f"{safe_title}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.txt"
+        downloads = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
+        default_path = os.path.join(downloads, default_name)
+        save_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "レポートを保存",
+            default_path,
+            "Text Files (*.txt);;All Files (*.*)",
+        )
+        if not save_path:
+            return
+        try:
+            with open(save_path, "w", encoding="utf-8") as f:
+                f.write(self.report_text)
+        except OSError as e:
+            QMessageBox.warning(self, "保存失敗", f"レポートを保存できませんでした。\n{e}")
+            return
+        self.save_btn.setText("保存しました")
+        QTimer.singleShot(1500, lambda: self.save_btn.setText("テキストを保存..."))
+
+
 class ShortcutsDialog(QDialog):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, shortcuts=None):
         super().__init__(parent)
         self.setWindowTitle("キーボードショートカット")
-        self.resize(500, 500)
+        self.resize(540, 560)
         layout = QVBoxLayout(self)
 
         table = QTableWidget()
@@ -297,53 +412,12 @@ class ShortcutsDialog(QDialog):
         table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
 
-        shortcuts = [
-            ("新しいタブ", "Ctrl+T"),
-            ("タブを閉じる", "Ctrl+W"),
-            ("閉じたタブを復元", "Ctrl+Shift+T"),
-            ("次のタブ", "Ctrl+Tab"),
-            ("前のタブ", "Ctrl+Shift+Tab"),
-            ("戻る", "Alt+Left"),
-            ("進む", "Alt+Right"),
-            ("ページ再読み込み", "F5 / Ctrl+R"),
-            ("キャッシュ無視で再読み込み", "Ctrl+Shift+R"),
-            ("URLバーへ移動", "Ctrl+L"),
-            ("ページ内検索", "Ctrl+F"),
-            ("拡大", "Ctrl++"),
-            ("縮小", "Ctrl+-"),
-            ("ズームをリセット", "Ctrl+0"),
-            ("全画面表示", "F11"),
-            ("開発者ツール", "F12"),
-            ("ページソース表示", "Ctrl+U"),
-            ("プライベートタブ", "Ctrl+Shift+N"),
-            ("このページをブックマーク", "Ctrl+D"),
-            ("履歴を表示", "Ctrl+H"),
-            ("サイドパネル切替", "Ctrl+Shift+S"),
-            ("スクリーンショット", "Ctrl+Shift+P"),
-            ("ページ翻訳", "Ctrl+Shift+T"),
-            ("タブをピン留め/解除", "Ctrl+Shift+K"),
-            ("自動更新タイマー", "Ctrl+Shift+R"),
-            ("ダウンロードパネル切替", "Ctrl+J"),
-            ("Tools Hubを開く", "Ctrl+Shift+Y"),
-            ("リーダーモード切替", "Ctrl+Shift+M"),
-            ("Markdownリンクをコピー", "Ctrl+Shift+C"),
-            ("ページスナップショット保存", "Ctrl+Shift+B"),
-            ("タブマネージャー", "Ctrl+Shift+L"),
-            ("ワークスペース管理", "Ctrl+Alt+W"),
-            ("現在タブをワークスペース保存", "Ctrl+Alt+S"),
-            ("全タブ再読み込み", "Ctrl+Alt+R"),
-            ("全タブをミュート", "Ctrl+Alt+M"),
-            ("全タブのミュート解除", "Ctrl+Alt+U"),
-            ("ダッシュボードを開く", "Ctrl+Shift+E"),
-            ("コマンドパレット", "Ctrl+K"),
-            ("リーディングリストを開く", "Ctrl+Alt+L"),
-            ("PCベンチマーク", "Ctrl+Alt+B"),
-        ]
-
-        table.setRowCount(len(shortcuts))
-        for i, (action, shortcut) in enumerate(shortcuts):
-            table.setItem(i, 0, QTableWidgetItem(action))
-            table.setItem(i, 1, QTableWidgetItem(shortcut))
+        # 呼び出し元 (MainWindow) の実装済みショートカット定義をそのまま表示する。
+        entries = list(shortcuts or [])
+        table.setRowCount(len(entries))
+        for i, (action, shortcut) in enumerate(entries):
+            table.setItem(i, 0, QTableWidgetItem(str(action)))
+            table.setItem(i, 1, QTableWidgetItem(str(shortcut)))
 
         layout.addWidget(table)
 
@@ -745,6 +819,7 @@ class DownloadManagerPanel(QWidget):
 class NotesPanel(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._loading = False
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(6)
@@ -763,15 +838,43 @@ class NotesPanel(QWidget):
         self.editor = QTextEdit()
         self.editor.setObjectName("NoteEditor")
         self.editor.setPlaceholderText("ここにメモを書いてください...")
+        self.editor.textChanged.connect(self._on_text_changed)
         layout.addWidget(self.editor)
 
+        footer = QHBoxLayout()
+        self.count_label = QLabel("")
+        self.count_label.setStyleSheet("color: #a0a0a0; font-size: 9pt;")
+        footer.addWidget(self.count_label)
+        footer.addStretch(1)
         self.status_label = QLabel("")
         self.status_label.setStyleSheet("color: #a0a0a0; font-size: 9pt;")
-        layout.addWidget(self.status_label)
+        footer.addWidget(self.status_label)
+        layout.addLayout(footer)
+
+        self.save_timer = QTimer(self)
+        self.save_timer.setSingleShot(True)
+        self.save_timer.setInterval(900)
+        self.save_timer.timeout.connect(self.save_notes)
 
         self.load_notes()
 
+    def _update_count(self):
+        text = self.editor.toPlainText()
+        lines = len(text.splitlines()) if text else 0
+        if current_app_language() == "en":
+            self.count_label.setText(f"{len(text)} chars / {lines} lines")
+        else:
+            self.count_label.setText(f"{len(text)} 文字 / {lines} 行")
+
+    def _on_text_changed(self):
+        if self._loading:
+            return
+        self._update_count()
+        self.status_label.setText("未保存（自動保存待ち...）")
+        self.save_timer.start()
+
     def load_notes(self):
+        self._loading = True
         try:
             data = _data_load(DATA_KEY_NOTES, default={}, legacy_path=NOTES_FILE)
             content = ""
@@ -784,15 +887,20 @@ class NotesPanel(QWidget):
             self.editor.setPlainText(content)
         except Exception as e:
             print(f"メモ読込失敗: {e}")
+        finally:
+            self._loading = False
+            self._update_count()
+            self.status_label.setText("")
 
     def save_notes(self):
+        self.save_timer.stop()
         try:
             _data_save(
                 DATA_KEY_NOTES,
                 {'content': self.editor.toPlainText()},
                 legacy_path=NOTES_FILE,
             )
-            self.status_label.setText(f"Saved at {datetime.now().strftime('%H:%M:%S')}")
+            self.status_label.setText(f"保存済み {datetime.now().strftime('%H:%M:%S')}")
         except IOError as e:
             self.status_label.setText(f"Save failed: {e}")
 
@@ -3711,24 +3819,25 @@ class SettingsDialog(QDialog):
         today_group = QGroupBox("最近の実装・強化一覧")
         today_layout = QVBoxLayout(today_group)
         today_label = QLabel(
-            "<b>プライバシー</b><br>"
-            "• 強化トラッキング防止を追加（既知トラッカーを内蔵リストで遮断）<br>"
-            "• ステータスバーにブロック数バッジを追加（現在ページの遮断件数を表示、各種トグルへ即アクセス）<br>"
-            "• 全閲覧データ削除を追加（履歴・Cookie・キャッシュ・訪問済みリンク・サイト設定を選択削除）<br>"
-            "• Do Not Track に加え Sec-GPC ヘッダの送信に対応<br>"
-            "<br><b>設定</b><br>"
-            "• 設定画面を左カテゴリ式に全面刷新<br>"
-            "• 設定内検索を追加（日本語・英語キーワードでカテゴリを絞り込み）<br>"
-            "• 「VERXについて」からログフォルダを開く / ログをコピーする導線を追加<br>"
-            "<br><b>安定性</b><br>"
-            "• 設定の読み込みを堅牢化（スキーマ検証 + 壊れた項目だけ部分復旧）<br>"
-            "• 履歴・ブックマーク・セッションの読み込みを部分復旧化（壊れたエントリのみスキップ）<br>"
-            "• メモ・スナップショット・ワークスペース・リーディングリストも部分復旧化<br>"
-            "• クラッシュ時のログ出力を追加（アプリデータ領域に verx.log を記録）<br>"
-            "<br><b>その他</b><br>"
-            "• 株価表示ツールを修正（認証不要の取得方式に変更、401エラーを解消）<br>"
-            "• タブの閉じる（×）ボタンを qtawesome アイコンに統一<br>"
-            "• 内部構成をモジュール分割（保守性向上、動作は従来どおり）"
+            "<b>ブラウジング・プライバシー</b><br>"
+            "• ページ翻訳を刷新：ページ内の本文をその場で翻訳し、再実行で原文に戻せるように（翻訳先言語の選択・設定保存に対応）<br>"
+            "• プロファイルごとに WebEngine データを分離（Cookie・キャッシュ・localStorage をプロファイル別に永続保存）<br>"
+            "• 「閲覧データの削除」「Cookieを削除」を全プロファイル対象に拡大<br>"
+            "• 強化トラッキング防止が広告ブロックOFF時に適用されない問題を修正<br>"
+            "• Chromium セキュリティ修正版（QtWebEngine 6.140.0 / Chromium 140.0.7339.264）以降を必須化<br>"
+            "<br><b>更新・ツール</b><br>"
+            "• 自己アップデーターを実装：GitHub Releases から配布ファイルをダウンロードしてインストーラーを起動（.exe / .msi 対応）<br>"
+            "• 株価表示ツールを非同期・並列取得＋キャッシュ化し、UIが固まらないように改善<br>"
+            "• VerX Home のマーケットウォッチをバックグラウンド更新に変更<br>"
+            "• 履歴ダイアログに「選択削除」「すべて削除」を追加<br>"
+            "• 読了時間インサイト・セッション分析レポートを専用ダイアログ化（コピー・テキスト保存に対応）<br>"
+            "• クイックメモに自動保存（デバウンス）と文字数・行数表示を追加<br>"
+            "<br><b>設定・UI・拡張</b><br>"
+            "• ショートカット一覧を実装と単一ソース化し、実際の割り当て 43 項目と一致するよう修正<br>"
+            "• 英語UIを大幅拡充（メニュー・ツールバー・設定画面・管理ダイアログ・Tools Hub・オンボーディング）<br>"
+            "• 部分一致による不自然な混在翻訳を防ぐよう i18n の置換ルールを改善<br>"
+            "• VerX-API サンプル拡張（sample_extension.py）を同梱し、構文チェックを全 .py 対応に強化<br>"
+            "• 不要な一時ファイルを削除"
         )
         today_label.setWordWrap(True)
         today_layout.addWidget(today_label)
@@ -3765,8 +3874,22 @@ class SettingsDialog(QDialog):
         self.layout.addWidget(self.buttons)
 
     def clear_cookies(self):
-        profile = QWebEngineProfile.defaultProfile()
-        profile.cookieStore().deleteAllCookies()
+        profiles = []
+        parent = self.parent()
+        if parent is not None and hasattr(parent, "_iter_web_profiles"):
+            try:
+                profiles = list(parent._iter_web_profiles())
+            except Exception:
+                profiles = []
+        if not profiles:
+            profiles = [QWebEngineProfile.defaultProfile()]
+        for profile in profiles:
+            try:
+                store = profile.cookieStore()
+                if store is not None:
+                    store.deleteAllCookies()
+            except Exception:
+                pass
         QMessageBox.information(
             self,
             i18n_text(self.language, "msg_cookie_deleted_title", "Cookie削除"),
@@ -4178,11 +4301,13 @@ class OnboardingWizardDialog(QDialog):
 class HistoryDialog(QDialog):
     history_selected = Signal(QUrl)
 
-    def __init__(self, history_data, parent=None):
+    def __init__(self, history_data, parent=None, main_window=None):
         super().__init__(parent)
+        self.main_window = main_window
         self.setWindowTitle("履歴")
         self.resize(800, 600)
-        self.history_data = sorted(history_data, key=lambda item: item['timestamp'], reverse=True)
+        source = list(history_data or [])
+        self.history_data = sorted(source, key=lambda item: item.get('timestamp', ''), reverse=True)
 
         layout = QVBoxLayout(self)
         self.search_input = QLineEdit()
@@ -4195,12 +4320,29 @@ class HistoryDialog(QDialog):
         self.table.setHorizontalHeaderLabels(["タイトル", "URL", "日時"])
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.verticalHeader().setVisible(False)
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         self.table.itemDoubleClicked.connect(self.on_item_double_clicked)
         layout.addWidget(self.table)
+
+        row = QHBoxLayout()
+        delete_btn = QPushButton("選択削除")
+        delete_btn.setObjectName("secondary_btn")
+        delete_btn.clicked.connect(self.delete_selected)
+        row.addWidget(delete_btn)
+        clear_btn = QPushButton("すべて削除")
+        clear_btn.setObjectName("secondary_btn")
+        clear_btn.clicked.connect(self.clear_all)
+        row.addWidget(clear_btn)
+        row.addStretch(1)
+        close_btn = QPushButton("閉じる")
+        close_btn.setObjectName("secondary_btn")
+        close_btn.clicked.connect(self.accept)
+        row.addWidget(close_btn)
+        layout.addLayout(row)
 
         self.populate_history(self.history_data)
 
@@ -4216,10 +4358,79 @@ class HistoryDialog(QDialog):
             except (ValueError, TypeError):
                 timestamp = ""
             date_item = QTableWidgetItem(timestamp)
+            title_item.setData(
+                Qt.ItemDataRole.UserRole,
+                (str(item.get("url", "")), str(item.get("timestamp", ""))),
+            )
             self.table.setItem(row_position, 0, title_item)
             self.table.setItem(row_position, 1, url_item)
             self.table.setItem(row_position, 2, date_item)
             url_item.setData(Qt.ItemDataRole.UserRole, item.get("url", ""))
+
+    def _source_history(self):
+        if self.main_window is not None and hasattr(self.main_window, "history"):
+            return self.main_window.history
+        return self.history_data
+
+    def _save_source(self):
+        if self.main_window is not None and hasattr(self.main_window, "save_history"):
+            try:
+                self.main_window.save_history()
+            except Exception:
+                pass
+
+    def _reload_history_data(self):
+        source = self._source_history()
+        self.history_data = sorted(
+            list(source),
+            key=lambda item: item.get('timestamp', ''),
+            reverse=True,
+        )
+        self.search_history(self.search_input.text())
+
+    def delete_selected(self):
+        keys = set()
+        for item in self.table.selectedItems():
+            if item.column() != 0:
+                continue
+            data = item.data(Qt.ItemDataRole.UserRole)
+            if isinstance(data, tuple) and len(data) == 2:
+                keys.add(data)
+        if not keys:
+            return
+        source = self._source_history()
+        kept = [
+            entry for entry in source
+            if (str(entry.get("url", "")), str(entry.get("timestamp", ""))) not in keys
+        ]
+        if len(kept) == len(source):
+            return
+        if self.main_window is not None and hasattr(self.main_window, "history"):
+            self.main_window.history = kept
+        else:
+            self.history_data = kept
+        self._save_source()
+        self._reload_history_data()
+
+    def clear_all(self):
+        source = self._source_history()
+        if not source:
+            return
+        reply = QMessageBox.question(
+            self,
+            "履歴削除",
+            "履歴をすべて削除しますか？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        if self.main_window is not None and hasattr(self.main_window, "history"):
+            self.main_window.history = []
+            self._save_source()
+        else:
+            self.history_data = []
+        self._reload_history_data()
 
     def search_history(self, query):
         if not query:
@@ -4409,7 +4620,7 @@ class WebEngineView(QWebEngineView):
     _handled_download_items = set()
     GESTURE_TRIGGER_DISTANCE = 80
 
-    def __init__(self, is_private=False, download_panel=None, main_window=None, parent=None):
+    def __init__(self, is_private=False, download_panel=None, main_window=None, parent=None, profile=None):
         super().__init__(parent)
         self.is_private = is_private
         self.download_panel = download_panel
@@ -4433,6 +4644,10 @@ class WebEngineView(QWebEngineView):
             page = QWebEnginePage(private_profile, self)
             self.setPage(page)
             private_profile.downloadRequested.connect(self.handle_download)
+        elif profile is not None:
+            page = QWebEnginePage(profile, self)
+            self.setPage(page)
+            profile.downloadRequested.connect(self.handle_download)
         else:
             self.page().profile().downloadRequested.connect(self.handle_download)
 
@@ -5351,6 +5566,46 @@ class SidePanel(QWidget):
         return self.tools_panel
 
 
+class TranslateDialog(QDialog):
+    def __init__(self, parent=None, current_target="ja", languages=None):
+        super().__init__(parent)
+        self.setWindowTitle("ページ翻訳")
+        self.resize(380, 170)
+        layout = QVBoxLayout(self)
+
+        info = QLabel("このページの本文をページ内で翻訳します。")
+        info.setWordWrap(True)
+        layout.addWidget(info)
+
+        form = QFormLayout()
+        self.target_combo = QComboBox()
+        for code, label in (languages or TRANSLATE_TARGET_LANGUAGES.items()):
+            self.target_combo.addItem(label, code)
+        index = self.target_combo.findData(str(current_target or "ja"))
+        if index >= 0:
+            self.target_combo.setCurrentIndex(index)
+        form.addRow("翻訳先:", self.target_combo)
+        layout.addLayout(form)
+
+        note = QLabel("※ 翻訳には Google 翻訳の公開エンドポイントを利用します。")
+        note.setStyleSheet("color: #a0a0a0; font-size: 9pt;")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        ok_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        if ok_button:
+            ok_button.setText("翻訳")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def get_target_language(self):
+        return str(self.target_combo.currentData() or "ja")
+
+
 class UpdateCheckWorker(QThread):
     update_available = Signal(dict)
     up_to_date = Signal(str)
@@ -5386,13 +5641,25 @@ class UpdateCheckWorker(QThread):
                 assets = []
             first_asset_url = ""
             first_asset_name = ""
+            if sys.platform.startswith("win"):
+                preferred_suffixes = (".exe", ".msi")
+            elif sys.platform == "darwin":
+                preferred_suffixes = (".dmg", ".pkg", ".zip")
+            else:
+                preferred_suffixes = (".appimage", ".deb", ".rpm", ".tar.gz", ".zip")
             for item in assets:
                 if not isinstance(item, dict):
                     continue
                 dl = str(item.get("browser_download_url") or "").strip()
-                if dl:
+                if not dl:
+                    continue
+                asset_name = str(item.get("name") or "").strip()
+                if not first_asset_url:
                     first_asset_url = dl
-                    first_asset_name = str(item.get("name") or "").strip()
+                    first_asset_name = asset_name
+                if asset_name.lower().endswith(preferred_suffixes):
+                    first_asset_url = dl
+                    first_asset_name = asset_name
                     break
             if not latest_tag:
                 self.failed.emit("最新バージョンのタグ取得に失敗しました。")
@@ -5416,6 +5683,7 @@ __all__ = [
     'UrlRequestInterceptor',
     'AdBlocker',
     'AboutTab',
+    'ReportDialog',
     'ShortcutsDialog',
     'AutoRefreshDialog',
     'DownloadItemWidget',
@@ -5443,5 +5711,6 @@ __all__ = [
     'HistorySidePanel',
     'SiteRuleSidePanel',
     'SidePanel',
+    'TranslateDialog',
     'UpdateCheckWorker',
 ]
