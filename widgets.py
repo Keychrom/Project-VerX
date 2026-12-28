@@ -460,7 +460,19 @@ class AutoRefreshDialog(QDialog):
 # ダウンロードマネージャー
 # ============================================================
 class DownloadItemWidget(QWidget):
-    def __init__(self, filename, source_url="", retry_callback=None, changed_callback=None, parent=None):
+    def __init__(
+        self,
+        filename,
+        source_url="",
+        retry_callback=None,
+        changed_callback=None,
+        parent=None,
+        pause_callback=None,
+        resume_callback=None,
+        cancel_callback=None,
+        persist_callback=None,
+        created_at=None,
+    ):
         super().__init__(parent)
         self.setObjectName("DownloadItem")
         self.filename = str(filename or "")
@@ -470,7 +482,14 @@ class DownloadItemWidget(QWidget):
         self.failure_reason = ""
         self.retry_callback = retry_callback
         self.changed_callback = changed_callback
-        self.created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self.pause_callback = pause_callback
+        self.resume_callback = resume_callback
+        self.cancel_callback = cancel_callback
+        self.persist_callback = persist_callback
+        self.paused = False
+        self.received_bytes = 0
+        self.total_bytes = 0
+        self.created_at = str(created_at or datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
@@ -500,6 +519,21 @@ class DownloadItemWidget(QWidget):
 
         row = QHBoxLayout()
         row.addStretch()
+        self.pause_btn = QPushButton("一時停止")
+        self.pause_btn.setObjectName("secondary_btn")
+        self.pause_btn.setVisible(callable(pause_callback))
+        self.pause_btn.clicked.connect(self._pause_clicked)
+        row.addWidget(self.pause_btn)
+        self.resume_btn = QPushButton("再開")
+        self.resume_btn.setObjectName("secondary_btn")
+        self.resume_btn.setVisible(False)
+        self.resume_btn.clicked.connect(self._resume_clicked)
+        row.addWidget(self.resume_btn)
+        self.cancel_btn = QPushButton("キャンセル")
+        self.cancel_btn.setObjectName("secondary_btn")
+        self.cancel_btn.setVisible(callable(cancel_callback))
+        self.cancel_btn.clicked.connect(self._cancel_clicked)
+        row.addWidget(self.cancel_btn)
         self.retry_btn = QPushButton("再試行")
         self.retry_btn.setObjectName("secondary_btn")
         self.retry_btn.setVisible(False)
@@ -527,13 +561,40 @@ class DownloadItemWidget(QWidget):
         row.addWidget(self.copy_link_btn)
         layout.addLayout(row)
 
+    def _hide_active_controls(self):
+        self.paused = False
+        self.pause_btn.setVisible(False)
+        self.resume_btn.setVisible(False)
+        self.cancel_btn.setVisible(False)
+
+    def _notify_persist(self):
+        if callable(self.persist_callback):
+            try:
+                self.persist_callback()
+            except Exception as e:
+                print(f"ダウンロード履歴保存エラー: {e}")
+
     def update_progress(self, received, total):
-        if total > 0:
-            pct = int(received / total * 100)
+        try:
+            self.received_bytes = int(received)
+            self.total_bytes = int(total)
+        except Exception:
+            pass
+        if self.total_bytes > 0:
+            pct = int(self.received_bytes / self.total_bytes * 100)
             self.progress.setValue(pct)
-            self.status_label.setText(f"{received // 1024} / {total // 1024} KB")
+            size_text = f"{self.received_bytes // 1024} / {self.total_bytes // 1024} KB"
         else:
-            self.status_label.setText(f"{received // 1024} KB downloaded...")
+            size_text = f"{self.received_bytes // 1024} KB"
+        if self.paused:
+            self.status_label.setText(f"Paused ({size_text})")
+            self.status_label.setStyleSheet("color: #ffd60a; font-size: 9pt;")
+            self.pause_btn.setVisible(False)
+            self.resume_btn.setVisible(bool(self.resume_callback))
+            self.cancel_btn.setVisible(bool(self.cancel_callback))
+        else:
+            self.status_label.setText(size_text if self.total_bytes > 0 else f"{size_text} downloaded...")
+            self.status_label.setStyleSheet("color: #a0a0a0; font-size: 9pt;")
         self.status_key = "active"
         self.failure_reason = ""
         if self.saved_path:
@@ -541,11 +602,76 @@ class DownloadItemWidget(QWidget):
         if callable(self.changed_callback):
             self.changed_callback()
 
+    def mark_paused(self):
+        self.paused = True
+        self.status_key = "active"
+        if self.total_bytes > 0:
+            self.status_label.setText(
+                f"Paused ({self.received_bytes // 1024} / {self.total_bytes // 1024} KB)"
+            )
+        else:
+            self.status_label.setText(f"Paused ({self.received_bytes // 1024} KB)")
+        self.status_label.setStyleSheet("color: #ffd60a; font-size: 9pt;")
+        self.pause_btn.setVisible(False)
+        self.resume_btn.setVisible(bool(self.resume_callback))
+        self.cancel_btn.setVisible(bool(self.cancel_callback))
+        if callable(self.changed_callback):
+            self.changed_callback()
+
+    def mark_resumed(self):
+        self.paused = False
+        self.status_key = "active"
+        self.status_label.setText("Resuming...")
+        self.status_label.setStyleSheet("color: #a0a0a0; font-size: 9pt;")
+        self.pause_btn.setVisible(bool(self.pause_callback))
+        self.resume_btn.setVisible(False)
+        self.cancel_btn.setVisible(bool(self.cancel_callback))
+        if callable(self.changed_callback):
+            self.changed_callback()
+
+    def _pause_clicked(self):
+        if not callable(self.pause_callback):
+            return
+        try:
+            self.pause_callback()
+        except Exception:
+            return
+        self.mark_paused()
+
+    def _resume_clicked(self):
+        if not callable(self.resume_callback):
+            return
+        try:
+            self.resume_callback()
+        except Exception:
+            return
+        self.mark_resumed()
+
+    def _cancel_clicked(self):
+        if not callable(self.cancel_callback):
+            return
+        try:
+            self.cancel_callback()
+        except Exception:
+            return
+        self.mark_cancelled()
+
+    def to_history_dict(self):
+        return {
+            "filename": self.filename,
+            "source_url": self.source_url,
+            "saved_path": self.saved_path,
+            "status_key": self.status_key,
+            "failure_reason": self.failure_reason,
+            "created_at": self.created_at,
+        }
+
     def mark_finished(self, path):
         self.progress.setValue(100)
         self.saved_path = str(path or "")
         self.status_key = "completed"
         self.failure_reason = ""
+        self._hide_active_controls()
         self.status_label.setText(f"✓ Saved: {os.path.basename(self.saved_path)}")
         self.status_label.setStyleSheet("color: #30d158; font-size: 9pt;")
         self.meta_label.setText(f"{self.created_at} | {self.saved_path}")
@@ -556,22 +682,26 @@ class DownloadItemWidget(QWidget):
         self.copy_path_btn.setVisible(bool(self.saved_path))
         if callable(self.changed_callback):
             self.changed_callback()
+        self._notify_persist()
 
     def mark_cancelled(self):
         self.status_key = "cancelled"
+        self._hide_active_controls()
         self.status_label.setText("Cancelled")
         self.status_label.setStyleSheet("color: #ff453a; font-size: 9pt;")
-        self.meta_label.setText(f"{self.created_at} | 中断")
+        self.meta_label.setText(f"{self.created_at} | Cancelled")
         self.retry_btn.setVisible(False)
         self.open_file_btn.setVisible(False)
         self.open_folder_btn.setVisible(False)
         self.copy_path_btn.setVisible(bool(self.saved_path))
         if callable(self.changed_callback):
             self.changed_callback()
+        self._notify_persist()
 
     def mark_failed(self, reason="", path=""):
         self.saved_path = str(path or self.saved_path or "")
         self.status_key = "failed"
+        self._hide_active_controls()
         self.failure_reason = str(reason or "").strip() or "unknown"
         self.status_label.setText("✗ Failed")
         self.status_label.setStyleSheet("color: #ff453a; font-size: 9pt;")
@@ -586,6 +716,7 @@ class DownloadItemWidget(QWidget):
         self.copy_path_btn.setVisible(bool(self.saved_path))
         if callable(self.changed_callback):
             self.changed_callback()
+        self._notify_persist()
 
     def copy_source_url(self):
         if not self.source_url:
@@ -627,8 +758,10 @@ class DownloadItemWidget(QWidget):
         ]).lower()
 
 class DownloadManagerPanel(QWidget):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, main_window=None):
         super().__init__(parent)
+        self.main_window = main_window
+        self._loading_history = False
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(6)
@@ -689,20 +822,104 @@ class DownloadManagerPanel(QWidget):
         layout.addWidget(self.scroll)
 
         self.items = []
+        self.load_history()
 
-    def add_download(self, filename, source_url="", retry_callback=None):
+    def add_download(
+        self,
+        filename,
+        source_url="",
+        retry_callback=None,
+        pause_callback=None,
+        resume_callback=None,
+        cancel_callback=None,
+    ):
         if self.empty_label.isVisible():
             self.empty_label.hide()
         item = DownloadItemWidget(
             filename,
             source_url=source_url,
             retry_callback=retry_callback,
-            changed_callback=self.apply_filter
+            changed_callback=self.apply_filter,
+            pause_callback=pause_callback,
+            resume_callback=resume_callback,
+            cancel_callback=cancel_callback,
+            persist_callback=self.save_history,
         )
         self.content_layout.insertWidget(0, item)
         self.items.append(item)
         self.apply_filter()
         return item
+
+    def save_history(self):
+        if self._loading_history:
+            return
+        entries = []
+        for item in reversed(self.items):
+            if getattr(item, "status_key", "active") == "active":
+                continue
+            try:
+                entries.append(item.to_history_dict())
+            except Exception:
+                continue
+            if len(entries) >= 200:
+                break
+        try:
+            _data_save(DATA_KEY_DOWNLOAD_HISTORY, entries, legacy_path=None)
+        except Exception as e:
+            print(f"ダウンロード履歴保存失敗: {e}")
+
+    def load_history(self):
+        raw = []
+        try:
+            raw = _data_load(DATA_KEY_DOWNLOAD_HISTORY, default=[], legacy_path=None)
+        except Exception as e:
+            print(f"ダウンロード履歴読込失敗: {e}")
+            raw = []
+        if not isinstance(raw, list):
+            return
+        self._loading_history = True
+        try:
+            for entry in reversed(raw):
+                if not isinstance(entry, dict):
+                    continue
+                filename = str(entry.get("filename") or "").strip()
+                if not filename:
+                    continue
+                status_key = str(entry.get("status_key") or "").strip().lower()
+                if status_key not in ("completed", "failed", "cancelled"):
+                    continue
+                source_url = str(entry.get("source_url") or "")
+                saved_path = str(entry.get("saved_path") or "")
+                failure_reason = str(entry.get("failure_reason") or "")
+                created_at = str(entry.get("created_at") or "") or None
+                item = DownloadItemWidget(
+                    filename,
+                    source_url=source_url,
+                    changed_callback=None,
+                    created_at=created_at,
+                )
+                if status_key == "failed" and source_url and self.main_window is not None:
+                    item.retry_callback = self._retry_download_url
+                    item.source_url = source_url
+                if status_key == "completed":
+                    item.mark_finished(saved_path)
+                elif status_key == "cancelled":
+                    item.mark_cancelled()
+                else:
+                    item.mark_failed(failure_reason, saved_path)
+                self.content_layout.insertWidget(0, item)
+                self.items.append(item)
+        finally:
+            self._loading_history = False
+        self.apply_filter()
+
+    def _retry_download_url(self, source_url):
+        url = str(source_url or "").strip()
+        if not url or self.main_window is None:
+            return
+        self.main_window.add_new_tab(QUrl.fromUserInput(url), "Download Retry")
+        if hasattr(self.main_window, "status_bar"):
+            self.main_window.status_bar.showMessage(f"ダウンロード再試行: {url}", 2500)
 
     def apply_filter(self):
         query = (self.search_input.text() or "").strip().lower()
@@ -783,6 +1000,7 @@ class DownloadManagerPanel(QWidget):
             item.deleteLater()
         self.items.clear()
         self.empty_label.show()
+        self.save_history()
 
     def _remove_items_by_status(self, statuses):
         statuses = set(statuses or [])
@@ -797,6 +1015,7 @@ class DownloadManagerPanel(QWidget):
                 remain.append(item)
         self.items = remain
         self.apply_filter()
+        self.save_history()
         return removed
 
     def clear_completed(self):
@@ -3816,7 +4035,23 @@ class SettingsDialog(QDialog):
         release_content_layout.setContentsMargins(15, 15, 15, 15)
         release_content_layout.setSpacing(12)
 
-        today_group = QGroupBox("最近の実装・強化一覧")
+        v098_group = QGroupBox("v0.9.8 の新機能")
+        v098_layout = QVBoxLayout(v098_group)
+        v098_label = QLabel(
+            "<b>ブラウジング</b><br>"
+            "• ページ内検索にヒット件数表示（例: 1 / 3）を追加<br>"
+            "• 休止タブのサムネイル表示設定を実際の休止処理に反映<br>"
+            "• セッション復元を拡張（ピン留め・タブグループ・分割ビューの状態を保存・復元）<br>"
+            "• リーダーモードをテーマ追従（ダーク/ライト）と日本語読了時間に対応<br>"
+            "<br><b>ツール・データ</b><br>"
+            "• ダウンロード管理に一時停止/再開/キャンセルを追加し、履歴を保存・復元<br>"
+            "• ブックマーク管理にインポート/エクスポート（HTML / JSON）を追加"
+        )
+        v098_label.setWordWrap(True)
+        v098_layout.addWidget(v098_label)
+        release_content_layout.addWidget(v098_group)
+
+        today_group = QGroupBox("v0.9.7 の新機能")
         today_layout = QVBoxLayout(today_group)
         today_label = QLabel(
             "<b>ブラウジング・プライバシー</b><br>"
@@ -4498,6 +4733,14 @@ class BookmarkManagerDialog(QDialog):
         refresh_btn.setObjectName("secondary_btn")
         refresh_btn.clicked.connect(self.populate)
         row.addWidget(refresh_btn)
+        import_btn = QPushButton("インポート")
+        import_btn.setObjectName("secondary_btn")
+        import_btn.clicked.connect(self.import_bookmarks)
+        row.addWidget(import_btn)
+        export_btn = QPushButton("エクスポート")
+        export_btn.setObjectName("secondary_btn")
+        export_btn.clicked.connect(self.export_bookmarks)
+        row.addWidget(export_btn)
         close_btn = QPushButton("閉じる")
         close_btn.setObjectName("secondary_btn")
         close_btn.clicked.connect(self.accept)
@@ -4610,6 +4853,218 @@ class BookmarkManagerDialog(QDialog):
         self.main_window.save_bookmarks()
         self.main_window.refresh_bookmark_bar()
         self.populate()
+
+    @staticmethod
+    def _bookmark_key(url):
+        return str(url or "").strip().rstrip("/").lower()
+
+    @staticmethod
+    def _sanitize_import_entry(entry):
+        if not isinstance(entry, dict):
+            return None
+        title = str(entry.get("title") or "").strip()
+        url = str(entry.get("url") or entry.get("href") or "").strip()
+        if not url:
+            return None
+        qurl = QUrl.fromUserInput(url)
+        if not qurl.isValid() or not qurl.toString().strip():
+            return None
+        location = str(entry.get("location") or "menu").strip().lower()
+        if location not in ("bar", "menu"):
+            location = "menu"
+        return {"title": title or url, "url": url, "location": location}
+
+    def export_bookmarks(self):
+        bookmarks = list(self.main_window.bookmarks)
+        default_name = f"verx-bookmarks-{datetime.now().strftime('%Y%m%d-%H%M%S')}.html"
+        downloads = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
+        save_path, selected_filter = QFileDialog.getSaveFileName(
+            self,
+            "ブックマークをエクスポート",
+            os.path.join(downloads, default_name),
+            "HTML (*.html);;JSON (*.json);;All Files (*.*)",
+        )
+        if not save_path:
+            return
+        lower = save_path.lower()
+        use_json = lower.endswith(".json") or (
+            "json" in str(selected_filter or "").lower() and not lower.endswith((".html", ".htm"))
+        )
+        valid_bookmarks = [
+            b for b in bookmarks
+            if isinstance(b, dict) and str(b.get("url", "")).strip()
+        ]
+        try:
+            if use_json:
+                if not lower.endswith(".json"):
+                    save_path += ".json"
+                payload = [
+                    {
+                        "title": str(b.get("title", "Untitled")),
+                        "url": str(b.get("url", "")),
+                        "location": str(b.get("location", "menu")),
+                    }
+                    for b in valid_bookmarks
+                ]
+                with open(save_path, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, ensure_ascii=False, indent=2)
+            else:
+                if not lower.endswith((".html", ".htm")):
+                    save_path += ".html"
+                lines = [
+                    "<!DOCTYPE NETSCAPE-Bookmark-file-1>",
+                    '<META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">',
+                    "<TITLE>Bookmarks</TITLE>",
+                    "<H1>Bookmarks</H1>",
+                    "<DL><p>",
+                ]
+                for b in valid_bookmarks:
+                    url = str(b.get("url", "")).strip()
+                    title = html.escape(str(b.get("title") or "Untitled"), quote=True)
+                    href = html.escape(url, quote=True)
+                    loc = html.escape(str(b.get("location", "menu")), quote=True)
+                    lines.append(f'    <DT><A HREF="{href}" VERX_LOCATION="{loc}">{title}</A>')
+                lines.append("</DL><p>")
+                with open(save_path, "w", encoding="utf-8") as f:
+                    f.write("\n".join(lines) + "\n")
+        except OSError as e:
+            QMessageBox.warning(self, "エクスポート失敗", f"ブックマークを保存できませんでした。\n{e}")
+            return
+        QMessageBox.information(
+            self,
+            "エクスポート完了",
+            f"{len(valid_bookmarks)} 件のブックマークをエクスポートしました。\n{save_path}",
+        )
+
+    def import_bookmarks(self):
+        open_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "ブックマークをインポート",
+            "",
+            "Bookmark Files (*.html *.htm *.json);;HTML (*.html *.htm);;JSON (*.json);;All Files (*.*)",
+        )
+        if not open_path:
+            return
+        try:
+            if open_path.lower().endswith(".json"):
+                with open(open_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    data = data.get("bookmarks", [])
+                if not isinstance(data, list):
+                    raise ValueError("JSON形式が不正です")
+                entries = [self._sanitize_import_entry(item) for item in data]
+            else:
+                entries = self._parse_bookmarks_html(open_path)
+        except Exception as e:
+            QMessageBox.warning(self, "インポート失敗", f"ブックマークを読み込めませんでした。\n{e}")
+            return
+
+        entries = [entry for entry in entries if isinstance(entry, dict)]
+        existing = {
+            self._bookmark_key(b.get("url", ""))
+            for b in self.main_window.bookmarks
+            if isinstance(b, dict)
+        }
+        added = 0
+        skipped = 0
+        for entry in entries:
+            key = self._bookmark_key(entry.get("url", ""))
+            if not key or key in existing:
+                skipped += 1
+                continue
+            self.main_window.bookmarks.append({
+                "title": entry.get("title") or entry.get("url"),
+                "url": entry.get("url"),
+                "location": entry.get("location", "menu"),
+            })
+            existing.add(key)
+            added += 1
+        if added:
+            self.main_window.save_bookmarks()
+            self.main_window.refresh_bookmark_bar()
+            self.populate()
+        QMessageBox.information(
+            self,
+            "インポート完了",
+            f"追加: {added} 件 / スキップ(重複・無効): {skipped} 件",
+        )
+
+    def _parse_bookmarks_html(self, path):
+        from html.parser import HTMLParser
+
+        class _BookmarkHTMLParser(HTMLParser):
+            def __init__(self):
+                super().__init__(convert_charrefs=True)
+                self.items = []
+                self._in_a = False
+                self._href = ""
+                self._verx_location = ""
+                self._text_parts = []
+                self._in_h3 = False
+                self._h3_text = []
+                self._h3_toolbar = False
+                self.in_bar_folder = False
+
+            def handle_starttag(self, tag, attrs):
+                t = str(tag or "").lower()
+                attr_map = {str(k).lower(): str(v or "") for k, v in attrs}
+                if t == "a":
+                    self._in_a = True
+                    self._href = attr_map.get("href", "").strip()
+                    self._verx_location = attr_map.get(
+                        "verx_location",
+                        attr_map.get("data-location", ""),
+                    ).strip().lower()
+                    self._text_parts = []
+                elif t == "h3":
+                    self._in_h3 = True
+                    self._h3_text = []
+                    self._h3_toolbar = str(
+                        attr_map.get("personal_toolbar_folder", "")
+                    ).lower() in ("true", "1", "yes")
+
+            def handle_data(self, data):
+                if self._in_a:
+                    self._text_parts.append(data)
+                if self._in_h3:
+                    self._h3_text.append(data)
+
+            def handle_endtag(self, tag):
+                t = str(tag or "").lower()
+                if t == "a" and self._in_a:
+                    self._in_a = False
+                    title = "".join(self._text_parts).strip()
+                    if self._href:
+                        location = self._verx_location
+                        if location not in ("bar", "menu"):
+                            location = "bar" if self.in_bar_folder else "menu"
+                        self.items.append({
+                            "title": title or self._href,
+                            "url": self._href,
+                            "location": location,
+                        })
+                    self._href = ""
+                    self._verx_location = ""
+                    self._text_parts = []
+                elif t == "h3" and self._in_h3:
+                    self._in_h3 = False
+                    text = "".join(self._h3_text).strip()
+                    lowered = text.lower()
+                    self.in_bar_folder = (
+                        bool(self._h3_toolbar)
+                        or "bookmarks bar" in lowered
+                        or "favorites bar" in lowered
+                        or "ブックマーク バー" in text
+                        or "ブックマークバー" in text
+                    )
+                    self._h3_text = []
+
+        parser = _BookmarkHTMLParser()
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            parser.feed(f.read())
+        parser.close()
+        return [self._sanitize_import_entry(item) for item in parser.items]
 
 # ============================================================
 # WebEngineView (カスタム)
@@ -4896,7 +5351,10 @@ class WebEngineView(QWebEngineView):
                 dl_widget = self.download_panel.add_download(
                     os.path.basename(save_path),
                     source_url=source_url,
-                    retry_callback=self._retry_download_request
+                    retry_callback=self._retry_download_request,
+                    pause_callback=getattr(download_item, "pause", None),
+                    resume_callback=getattr(download_item, "resume", None),
+                    cancel_callback=getattr(download_item, "cancel", None),
                 )
                 progress_signal = getattr(download_item, "downloadProgress", None)
                 if progress_signal is not None:
@@ -5519,7 +5977,7 @@ class SidePanel(QWidget):
         self.panel_tabs.tabBar().setElideMode(Qt.TextElideMode.ElideRight)
 
         self.notes_panel = NotesPanel()
-        self.download_panel = DownloadManagerPanel()
+        self.download_panel = DownloadManagerPanel(main_window=self.main_window)
         self.bookmark_panel = BookmarkSidePanel(main_window=self.main_window)
         self.history_panel = HistorySidePanel(main_window=self.main_window)
         self.site_rule_panel = SiteRuleSidePanel(main_window=self.main_window)

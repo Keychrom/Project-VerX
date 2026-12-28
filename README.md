@@ -88,7 +88,7 @@ python setup.py bdist_msi
 バージョンを一時上書きして作る場合:
 
 ```bash
-set VERX_VERSION=0.9.7
+set VERX_VERSION=0.9.8
 python setup.py bdist_msi
 ```
 

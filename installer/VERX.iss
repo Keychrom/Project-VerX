@@ -1,6 +1,6 @@
 #define MyAppName "VERX"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.9.7"
+  #define MyAppVersion "0.9.8"
 #endif
 #ifndef MyAppPublisher
   #define MyAppPublisher "Studio Nosa"

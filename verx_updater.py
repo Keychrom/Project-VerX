@@ -3,9 +3,9 @@
 VerX 本体から以下の引数で起動され、GitHub Releases の配布ファイルを
 ダウンロードしてインストーラーを起動する。
 
-    verx_updater.py --repo owner/repo --current-version 0.9.7
-                    --latest-version 0.9.7 --release-url https://...
-                    --asset-url https://... --asset-name VERX-Setup-0.9.7.exe
+    verx_updater.py --repo owner/repo --current-version 0.9.8
+                    --latest-version 0.9.8 --release-url https://...
+                    --asset-url https://... --asset-name VERX-Setup-0.9.8.exe
                     --parent-pid 1234
 """
 

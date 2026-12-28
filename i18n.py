@@ -194,7 +194,7 @@ UI_TEXT_PAIRS = [
     ("後で", "Later"),
     ("戻る", "Back"),
     ("次へ", "Next"),
-    ("完了", "Finish"),
+    ("完了", "Completed"),
     ("履歴", "History"),
     ("履歴を検索...", "Search history..."),
     ("タイトル", "Title"),
@@ -383,7 +383,8 @@ UI_TEXT_PAIRS = [
     ("🌐 <b>i18n強化</b> - 日本語/英語の表示を広範囲で統一<br>", "🌐 <b>Improved i18n</b> - More consistent Japanese/English localization<br>"),
     ("🧭 <b>初回セットアップウィザード</b> - Next/Back形式で初期設定を案内<br>", "🧭 <b>First-run Setup Wizard</b> - Guided initial setup with Next/Back flow<br>"),
     ("技術情報", "Technical Information"),
-    ("v0.9.7の新機能", "New in v0.9.7"),
+    ("v0.9.8 の新機能", "New in v0.9.8"),
+    ("v0.9.7 の新機能", "New in v0.9.7"),
     ("最新の新機能", "Latest Features"),
     ("クレジットとライセンス", "Credits and License"),
     ("キーボードショートカット", "Keyboard Shortcuts"),
@@ -667,6 +668,10 @@ UI_TEXT_PAIRS = [
         "<b>Privacy</b><br>• Added enhanced tracking protection (blocks known trackers with a built-in list)<br>• Added a block count badge in the status bar (shows blocks on the current page and quick access to toggles)<br>• Added clear-all-browsing-data (selectively clear history, cookies, cache, visited links, and site settings)<br>• Added Sec-GPC header support in addition to Do Not Track<br><br><b>Settings</b><br>• Redesigned settings into a left-category layout<br>• Added settings search (filter categories with Japanese/English keywords)<br>• Added quick actions from About VERX to open the log folder / copy the log<br><br><b>Stability</b><br>• Hardened settings loading (schema validation + partial recovery of broken items)<br>• Added partial recovery for history, bookmarks, and sessions (skip only broken entries)<br>• Added partial recovery for notes, snapshots, workspaces, and reading list<br>• Added crash logging to verx.log in the app data folder<br><br><b>Other</b><br>• Fixed the stock quotes tool (switched to an auth-free data source, resolving 401 errors)<br>• Unified tab close (×) buttons to qtawesome icons<br>• Split the internal structure into modules for maintainability (behavior unchanged)",
     ),
     (
+        "<b>ブラウジング</b><br>• ページ内検索にヒット件数表示（例: 1 / 3）を追加<br>• 休止タブのサムネイル表示設定を実際の休止処理に反映<br>• セッション復元を拡張（ピン留め・タブグループ・分割ビューの状態を保存・復元）<br>• リーダーモードをテーマ追従（ダーク/ライト）と日本語読了時間に対応<br><br><b>ツール・データ</b><br>• ダウンロード管理に一時停止/再開/キャンセルを追加し、履歴を保存・復元<br>• ブックマーク管理にインポート/エクスポート（HTML / JSON）を追加",
+        "<b>Browsing</b><br>• Added match count display to in-page find (e.g. 1 / 3)<br>• Made the sleeping-tab thumbnail setting actually affect tab sleep handling<br>• Expanded session restore to save and restore pinned tabs, tab groups, and split view state<br>• Added theme-aware styling (dark/light) and Japanese reading time to Reader Mode<br><br><b>Tools & Data</b><br>• Added pause/resume/cancel to downloads and persisted download history<br>• Added bookmark import/export (HTML / JSON) to Bookmark Manager",
+    ),
+    (
         "<b>ブラウジング・プライバシー</b><br>• ページ翻訳を刷新：ページ内の本文をその場で翻訳し、再実行で原文に戻せるように（翻訳先言語の選択・設定保存に対応）<br>• プロファイルごとに WebEngine データを分離（Cookie・キャッシュ・localStorage をプロファイル別に永続保存）<br>• 「閲覧データの削除」「Cookieを削除」を全プロファイル対象に拡大<br>• 強化トラッキング防止が広告ブロックOFF時に適用されない問題を修正<br>• Chromium セキュリティ修正版（QtWebEngine 6.140.0 / Chromium 140.0.7339.264）以降を必須化<br><br><b>更新・ツール</b><br>• 自己アップデーターを実装：GitHub Releases から配布ファイルをダウンロードしてインストーラーを起動（.exe / .msi 対応）<br>• 株価表示ツールを非同期・並列取得＋キャッシュ化し、UIが固まらないように改善<br>• VerX Home のマーケットウォッチをバックグラウンド更新に変更<br>• 履歴ダイアログに「選択削除」「すべて削除」を追加<br>• 読了時間インサイト・セッション分析レポートを専用ダイアログ化（コピー・テキスト保存に対応）<br>• クイックメモに自動保存（デバウンス）と文字数・行数表示を追加<br><br><b>設定・UI・拡張</b><br>• ショートカット一覧を実装と単一ソース化し、実際の割り当て 43 項目と一致するよう修正<br>• 英語UIを大幅拡充（メニュー・ツールバー・設定画面・管理ダイアログ・Tools Hub・オンボーディング）<br>• 部分一致による不自然な混在翻訳を防ぐよう i18n の置換ルールを改善<br>• VerX-API サンプル拡張（sample_extension.py）を同梱し、構文チェックを全 .py 対応に強化<br>• 不要な一時ファイルを削除",
         "<b>Browsing & Privacy</b><br>• Revamped page translation: translate page content in place and click again to restore the original text (choose target language and save it in settings)<br>• Isolated WebEngine data per profile (cookies, cache, and localStorage are persisted separately for each profile)<br>• Expanded Clear Browsing Data and Delete Cookies to cover all profiles<br>• Fixed enhanced tracking protection not being applied when ad blocking was off<br>• Required the Chromium security-fixed version (QtWebEngine 6.140.0 / Chromium 140.0.7339.264) or later<br><br><b>Updates & Tools</b><br>• Implemented a self-updater: downloads release assets from GitHub Releases and launches the installer (.exe / .msi support)<br>• Improved Stock Quotes with async, parallel fetching and caching so the UI no longer freezes<br>• Changed VerX Home Market Watch to update in the background<br>• Added Delete Selected and Delete All to the History dialog<br>• Turned Reading Time Insight and Session Insight Report into dedicated dialogs with copy and text export<br>• Added debounced autosave plus character and line counts to Quick Notes<br><br><b>Settings, UI & Extensions</b><br>• Unified the shortcut list with a single source of truth and matched it to the actual 43 bindings<br>• Expanded English UI (menus, toolbar, settings, management dialogs, Tools Hub, onboarding)<br>• Improved i18n replacement rules to prevent awkward mixed translations from partial matches<br>• Bundled the VerX-API sample extension (sample_extension.py) and extended syntax checks to all .py files<br>• Removed obsolete temporary files",
     ),
@@ -748,6 +753,16 @@ UI_TEXT_PAIRS = [
     ("これで初期設定は完了です。", "Initial setup is complete."),
     ("・ホームURL\n・検索エンジン\n・外観テーマ\n・プライバシー設定\n・主要ツールの有効/無効\n", "• Home URL\n• Search engine\n• Appearance theme\n• Privacy settings\n• Enable/disable key tools\n"),
     ("初回設定をガイドします。下の「次へ」「戻る」で進んでください。", "Let's walk through the initial setup. Use Next and Back below."),
+    # ダウンロード操作・ブックマーク入出力
+    ("再開", "Resume"),
+    ("キャンセル", "Cancel"),
+    ("再試行", "Retry"),
+    ("ブックマークをエクスポート", "Export Bookmarks"),
+    ("ブックマークをインポート", "Import Bookmarks"),
+    ("エクスポート失敗", "Export Failed"),
+    ("インポート失敗", "Import Failed"),
+    ("エクスポート完了", "Export Complete"),
+    ("インポート完了", "Import Complete"),
 ]
 
 def _ui_text_map(lang):

@@ -296,6 +296,7 @@ class MainWindow(QMainWindow):
         self.tab_sleep_enabled = True
         self.tab_sleep_minutes = 25
         self.tab_sleep_exclude_pinned = True
+        self.tab_sleep_show_thumbnail = True
         self._tab_last_active = {}
         self.split_view_enabled = False
         self.split_view_orientation = "vertical"
@@ -1262,6 +1263,7 @@ class MainWindow(QMainWindow):
         self.tab_sleep_enabled = validated['tab_sleep_enabled']
         self.tab_sleep_minutes = validated['tab_sleep_minutes']
         self.tab_sleep_exclude_pinned = validated['tab_sleep_exclude_pinned']
+        self.tab_sleep_show_thumbnail = validated['tab_sleep_show_thumbnail']
         self.split_view_orientation = validated['split_view_orientation']
         self.download_auto_sort_enabled = validated['download_auto_sort_enabled']
         self.auto_check_updates = validated['auto_check_updates']
@@ -1415,6 +1417,7 @@ class MainWindow(QMainWindow):
             'tab_sleep_enabled': self.tab_sleep_enabled,
             'tab_sleep_minutes': self.tab_sleep_minutes,
             'tab_sleep_exclude_pinned': self.tab_sleep_exclude_pinned,
+            'tab_sleep_show_thumbnail': self.tab_sleep_show_thumbnail,
             'tab_group_collapsed': self.tab_group_collapsed,
             'split_view_orientation': self.split_view_orientation,
             'tool_feature_flags': self.tool_feature_flags,
@@ -2079,20 +2082,40 @@ class MainWindow(QMainWindow):
             snapshot = self._tab_state_snapshot(browser, i)
             u = snapshot.get("url", "")
             if u and u != "about:blank":
-                tabs.append({
+                group = self._tab_group_for_index(i)
+                entry = {
                     "url": u,
                     "title": snapshot.get("title", "Untitled"),
-                })
+                    "pinned": i in self.pinned_tabs,
+                    "group": group,
+                }
+                if group:
+                    entry["group_color"] = str(
+                        self.tab_groups.get(group, {}).get("color", "") or ""
+                    )
+                tabs.append(entry)
         return tabs
 
     def save_session(self, dirty=True):
         tabs = self._collect_session_tabs()
         urls = [item.get("url", "") for item in tabs if item.get("url")]
+        split_state = {
+            "enabled": bool(getattr(self, "split_view_enabled", False)),
+            "orientation": str(getattr(self, "split_view_orientation", "vertical") or "vertical"),
+        }
+        if split_state["enabled"] and getattr(self, "split_secondary_browser", None) is not None:
+            try:
+                secondary_url = self.split_secondary_browser.url().toString().strip()
+                if secondary_url and secondary_url != "about:blank":
+                    split_state["secondary_url"] = secondary_url
+            except Exception:
+                pass
         session_state = {
             "dirty": bool(dirty),
             "saved_at": datetime.now().isoformat(),
             "current_index": max(self.tabs.currentIndex(), 0),
             "tabs": tabs,
+            "split_view": split_state,
         }
         try:
             _data_save(DATA_KEY_SESSION_URLS, urls, legacy_path=SESSION_FILE)
@@ -2143,6 +2166,18 @@ class MainWindow(QMainWindow):
                             continue
                         seen_keys.add(key)
                         self.add_new_tab(qurl, title)
+                        new_index = max(self.tabs.count() - 1, 0)
+                        if bool(item.get("pinned", False)):
+                            self.pinned_tabs.add(new_index)
+                        group_name = self._normalize_tab_group_name(str(item.get("group") or ""))
+                        if group_name:
+                            self._set_tab_group_for_index(
+                                new_index,
+                                group_name,
+                                str(item.get("group_color") or "") or None,
+                            )
+                        else:
+                            self._refresh_tab_caption(new_index)
                         restored = True
                         restored_count += 1
                         if restored_count >= MAX_SESSION_RESTORE_TABS:
@@ -2180,6 +2215,21 @@ class MainWindow(QMainWindow):
         if restored:
             if self.tabs.count() > 0:
                 self.tabs.setCurrentIndex(min(max(restored_index, 0), self.tabs.count() - 1))
+            split_info = state.get("split_view") if isinstance(state, dict) else None
+            if isinstance(split_info, dict) and split_info.get("enabled"):
+                orientation = str(split_info.get("orientation") or "").strip().lower()
+                if orientation in ("vertical", "horizontal"):
+                    self.split_view_orientation = orientation
+                try:
+                    self.set_split_view_enabled(True)
+                    secondary_url = str(split_info.get("secondary_url") or "").strip()
+                    if secondary_url:
+                        qurl, _key = self._normalize_session_restore_url(secondary_url)
+                        if qurl is not None:
+                            secondary = self._ensure_split_secondary_browser()
+                            secondary.setUrl(qurl)
+                except Exception as e:
+                    print(f"分割ビュー復元失敗: {e}")
             self.save_session(dirty=True)
             if restored_count >= MAX_SESSION_RESTORE_TABS:
                 self.status_bar.showMessage(
@@ -2248,6 +2298,7 @@ class MainWindow(QMainWindow):
             'tab_sleep_enabled': self.tab_sleep_enabled,
             'tab_sleep_minutes': self.tab_sleep_minutes,
             'tab_sleep_exclude_pinned': self.tab_sleep_exclude_pinned,
+            'tab_sleep_show_thumbnail': self.tab_sleep_show_thumbnail,
             'startup_splash_style': self.startup_splash_style,
             'startup_splash_custom': self.startup_splash_custom,
             'do_not_track': self.do_not_track,
@@ -2283,6 +2334,7 @@ class MainWindow(QMainWindow):
             self.tab_sleep_enabled = bool(new_settings.get('tab_sleep_enabled', self.tab_sleep_enabled))
             self.tab_sleep_minutes = max(2, min(240, int(new_settings.get('tab_sleep_minutes', self.tab_sleep_minutes))))
             self.tab_sleep_exclude_pinned = bool(new_settings.get('tab_sleep_exclude_pinned', self.tab_sleep_exclude_pinned))
+            self.tab_sleep_show_thumbnail = bool(new_settings.get('tab_sleep_show_thumbnail', self.tab_sleep_show_thumbnail))
             self.startup_splash_style = normalize_startup_splash_style(
                 new_settings.get('startup_splash_style', self.startup_splash_style)
             )
@@ -2395,6 +2447,7 @@ class MainWindow(QMainWindow):
             QApplication.instance().setStyleSheet(themed_stylesheet(LIGHT_STYLESHEET, self.accent_color))
         if hasattr(self, 'load_indicator') and self.load_indicator:
             self.load_indicator.setStyleSheet(f"color: {self.accent_color}; font-size: 9pt;")
+        self._refresh_reader_mode_tabs()
 
     def apply_localization_ui(self):
         app = QApplication.instance()
@@ -2408,6 +2461,7 @@ class MainWindow(QMainWindow):
                 self.side_panel.notes_panel._update_count()
             except Exception:
                 pass
+        self._refresh_reader_mode_tabs()
 
     def eventFilter(self, obj, event):
         try:
@@ -4695,33 +4749,89 @@ class MainWindow(QMainWindow):
                 return candidate, self.site_automation_rules.get(candidate)
         return host, None
 
+    def _reader_mode_config(self):
+        is_dark = str(getattr(self, "theme", "dark")).lower() != "light"
+        lang_ja = str(getattr(self, "language", "ja")).lower().startswith("ja")
+        if is_dark:
+            cfg = {
+                "bg": "#11151b",
+                "text": "#e8edf4",
+                "muted": "#c7d4e3",
+                "metaBg": "rgba(14,18,24,.78)",
+                "tocBg": "rgba(14,18,24,.74)",
+                "border": "rgba(255,255,255,.08)",
+                "tocHead": "#eef5ff",
+                "link": "#9ed8ff",
+                "shadow": "rgba(0,0,0,.22)",
+            }
+        else:
+            cfg = {
+                "bg": "#f7f7fa",
+                "text": "#1c1c1e",
+                "muted": "#3a3f47",
+                "metaBg": "rgba(255,255,255,.88)",
+                "tocBg": "rgba(255,255,255,.86)",
+                "border": "rgba(0,0,0,.10)",
+                "tocHead": "#111318",
+                "link": "#0b63ce",
+                "shadow": "rgba(0,0,0,.10)",
+            }
+        accent = str(getattr(self, "accent_color", "#8bd3ff") or "#8bd3ff")
+        if not re.fullmatch(r"#[0-9a-fA-F]{3,8}", accent):
+            accent = "#8bd3ff"
+        cfg.update({
+            "accent": accent,
+            "metaPrefix": "リーダーモード  " if lang_ja else "Reader Mode  ",
+            "minuteSuffix": " 分" if lang_ja else " min read",
+            "tocTitle": "このページの目次" if lang_ja else "On this page",
+        })
+        return cfg
+
+    def _refresh_reader_mode_tabs(self):
+        if not hasattr(self, "tabs"):
+            return
+        for browser in list(getattr(self, "reader_mode_tabs", set())):
+            try:
+                if browser is not None and self.tabs.indexOf(browser) >= 0:
+                    self._set_reader_mode_for_browser(browser, True)
+            except Exception:
+                pass
+
     def _set_reader_mode_for_browser(self, browser, enabled):
         if not browser:
             return
         if bool(enabled):
-            js = """
+            cfg_js = json.dumps(self._reader_mode_config(), ensure_ascii=False)
+            js = (
+                """
                 (function() {
+                    const cfg = """
+                + cfg_js
+                + """;
                     const styleId = '__verx_reader_mode_style__';
                     const shellId = '__verx_reader_mode_shell__';
                     const progressId = '__verx_reader_mode_progress__';
                     const tocId = '__verx_reader_mode_toc__';
                     const cleanupKey = '__verxReaderCleanup__';
-                    if (!document.getElementById(styleId)) {
-                        const style = document.createElement('style');
+                    let style = document.getElementById(styleId);
+                    if (!style) {
+                        style = document.createElement('style');
                         style.id = styleId;
-                        style.textContent = `
-                            html { scroll-behavior: smooth !important; }
-                            body { max-width: 860px !important; margin: 0 auto !important; padding: 36px 24px 96px !important; line-height: 1.9 !important; font-size: 18px !important; color: #e8edf4 !important; background: #11151b !important; }
-                            p, li, blockquote { font-size: 1em !important; letter-spacing: 0.01em !important; }
-                            h1, h2, h3, h4 { line-height: 1.25 !important; margin-top: 1.6em !important; }
-                            img, video, iframe { max-width: 100% !important; border-radius: 12px !important; }
-                            nav, aside, form, footer, header [role="banner"], .sidebar, .ads, .advertisement { display: none !important; }
-                        `;
                         document.head.appendChild(style);
                     }
+                    style.textContent = `
+                        html { scroll-behavior: smooth !important; background: ${cfg.bg} !important; }
+                        body { max-width: 860px !important; margin: 0 auto !important; padding: 36px 24px 96px !important; line-height: 1.9 !important; font-size: 18px !important; color: ${cfg.text} !important; background: ${cfg.bg} !important; }
+                        p, li, blockquote { font-size: 1em !important; letter-spacing: 0.01em !important; }
+                        h1, h2, h3, h4 { line-height: 1.25 !important; margin-top: 1.6em !important; color: ${cfg.text} !important; }
+                        a { color: ${cfg.link} !important; }
+                        img, video, iframe { max-width: 100% !important; border-radius: 12px !important; }
+                        nav, aside, form, footer, header [role="banner"], [role="navigation"], [role="complementary"], .sidebar, .ads, .advertisement, .cookie-banner { display: none !important; }
+                    `;
                     const articleText = (document.body.innerText || '').trim();
-                    const words = articleText ? articleText.split(/\\s+/).filter(Boolean).length : 0;
-                    const minutes = Math.max(1, Math.round(words / 220));
+                    const latinWords = (articleText.match(/[A-Za-z0-9_]+/g) || []).length;
+                    const cjkChars = (articleText.match(/[\\u3040-\\u30ff\\u3400-\\u9fff]/g) || []).length;
+                    const minutes = Math.max(1, Math.round(latinWords / 220 + cjkChars / 500));
                     let shell = document.getElementById(shellId);
                     if (!shell) {
                         shell = document.createElement('div');
@@ -4733,17 +4843,18 @@ class MainWindow(QMainWindow):
                     if (!progress) {
                         progress = document.createElement('div');
                         progress.id = progressId;
-                        progress.style.cssText = 'position:fixed;top:0;left:0;height:3px;width:0;background:linear-gradient(90deg,#8bd3ff,#5ef0c7);z-index:2147483647;transition:width .12s ease;';
+                        progress.style.cssText = 'position:fixed;top:0;left:0;height:3px;width:0;z-index:2147483647;transition:width .12s ease;';
                         document.body.appendChild(progress);
                     }
+                    progress.style.background = 'linear-gradient(90deg,' + cfg.accent + ',' + cfg.link + ')';
                     let meta = shell.querySelector('[data-verx-reader-meta]');
                     if (!meta) {
                         meta = document.createElement('div');
                         meta.setAttribute('data-verx-reader-meta', '1');
-                        meta.style.cssText = 'padding:10px 14px;border-radius:14px;background:rgba(14,18,24,.78);backdrop-filter:blur(12px);color:#d9e3ee;font:12px/1.4 -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;border:1px solid rgba(255,255,255,.08);box-shadow:0 10px 30px rgba(0,0,0,.22);';
                         shell.appendChild(meta);
                     }
-                    meta.textContent = 'Reader Mode  ' + minutes + ' min read';
+                    meta.style.cssText = 'padding:10px 14px;border-radius:14px;background:' + cfg.metaBg + ';backdrop-filter:blur(12px);color:' + cfg.muted + ';font:12px/1.4 -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;border:1px solid ' + cfg.border + ';box-shadow:0 10px 30px ' + cfg.shadow + ';';
+                    meta.textContent = cfg.metaPrefix + minutes + cfg.minuteSuffix;
                     const headings = Array.from(document.querySelectorAll('h1, h2, h3')).slice(0, 10);
                     headings.forEach((el, idx) => {
                         if (!el.id) el.id = 'verx-reader-heading-' + idx;
@@ -4752,10 +4863,10 @@ class MainWindow(QMainWindow):
                     if (!toc) {
                         toc = document.createElement('div');
                         toc.id = tocId;
-                        toc.style.cssText = 'max-width:260px;padding:10px 12px;border-radius:14px;background:rgba(14,18,24,.74);backdrop-filter:blur(12px);color:#c7d4e3;font:12px/1.45 -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;border:1px solid rgba(255,255,255,.08);box-shadow:0 10px 30px rgba(0,0,0,.22);';
                         shell.appendChild(toc);
                     }
-                    toc.innerHTML = headings.length ? '<div style="font-weight:600;margin-bottom:6px;color:#eef5ff;">On this page</div>' + headings.map((el) => '<div style="margin:4px 0;"><a href="#' + el.id + '" style="color:#9ed8ff;text-decoration:none;">' + (el.textContent || '').trim() + '</a></div>').join('') : '';
+                    toc.style.cssText = 'max-width:260px;padding:10px 12px;border-radius:14px;background:' + cfg.tocBg + ';backdrop-filter:blur(12px);color:' + cfg.muted + ';font:12px/1.45 -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;border:1px solid ' + cfg.border + ';box-shadow:0 10px 30px ' + cfg.shadow + ';';
+                    toc.innerHTML = headings.length ? '<div style="font-weight:600;margin-bottom:6px;color:' + cfg.tocHead + ';">' + cfg.tocTitle + '</div>' + headings.map((el) => '<div style="margin:4px 0;"><a href="#' + el.id + '" style="color:' + cfg.link + ';text-decoration:none;">' + (el.textContent || '').trim() + '</a></div>').join('') : '';
                     const onScroll = function() {
                         const doc = document.documentElement;
                         const max = Math.max(1, doc.scrollHeight - window.innerHeight);
@@ -4773,6 +4884,7 @@ class MainWindow(QMainWindow):
                     return 'on';
                 })();
             """
+            )
             browser.page().runJavaScript(js)
             self.reader_mode_tabs.add(browser)
             return
@@ -7122,9 +7234,13 @@ class MainWindow(QMainWindow):
         current_browser = self.tabs.currentWidget()
         if current_browser:
             current_browser.findText("")
+        self.find_widget.match_label.setText("")
+        self.find_widget.match_label.setStyleSheet("color: #a0a0a0; font-size: 9pt;")
         self.find_widget.hide()
 
     def find_text(self, text):
+        if not str(text or "").strip():
+            self.find_widget.match_label.setText("")
         current_browser = self.tabs.currentWidget()
         if current_browser:
             current_browser.findText(text)
@@ -7138,6 +7254,26 @@ class MainWindow(QMainWindow):
         current_browser = self.tabs.currentWidget()
         if current_browser:
             current_browser.findText(self.find_widget.find_input.text(), QWebEnginePage.FindFlag.FindBackward)
+
+    def _on_find_text_finished(self, browser, result):
+        if not hasattr(self, "find_widget"):
+            return
+        if browser is not self.tabs.currentWidget():
+            return
+        if not self.find_widget.isVisible():
+            return
+        try:
+            total = int(result.numberOfMatches())
+            active = int(result.activeMatch())
+        except Exception:
+            total = 0
+            active = 0
+        if total <= 0:
+            self.find_widget.match_label.setText("0 / 0")
+            self.find_widget.match_label.setStyleSheet("color: #ff453a; font-size: 9pt;")
+        else:
+            self.find_widget.match_label.setText(f"{active} / {total}")
+            self.find_widget.match_label.setStyleSheet("color: #a0a0a0; font-size: 9pt;")
 
     def open_dev_tools(self):
         if not self.require_tool_feature('dev_tools', "開発者ツール"):
@@ -7389,8 +7525,10 @@ class MainWindow(QMainWindow):
             "sleep_at": datetime.now().isoformat(),
         }
 
-        # サムネイルをキャプチャ
-        thumbnail_base64 = self._capture_tab_thumbnail(browser)
+        # サムネイルをキャプチャ（設定で無効な場合は取得しない）
+        thumbnail_base64 = None
+        if bool(getattr(self, "tab_sleep_show_thumbnail", True)):
+            thumbnail_base64 = self._capture_tab_thumbnail(browser)
         if thumbnail_base64:
             snapshot["thumbnail"] = thumbnail_base64
 
@@ -7733,6 +7871,12 @@ class MainWindow(QMainWindow):
 
     def _connect_browser_signals(self, browser, track_history=True):
         browser.page().titleChanged.connect(lambda title, b=browser: self.handle_title_change(title, b))
+        try:
+            browser.page().findTextFinished.connect(
+                lambda result, b=browser: self._on_find_text_finished(b, result)
+            )
+        except Exception:
+            pass
         browser.urlChanged.connect(lambda url, b=browser: self.update_url_bar(url, b))
         browser.urlChanged.connect(lambda url, b=browser: self.update_status_url(url, b))
         browser.urlChanged.connect(lambda url, b=browser: self.apply_site_preferences(b, url))
